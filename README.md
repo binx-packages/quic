@@ -327,6 +327,8 @@ let memory = quic.memory(1_000)          // servers that are remembered
 let who = quic.Client(protocols: ["cafe"], memory: memory, early: true)
 ```
 
+Coming back shows no certificates, so the client looks again at the ones it remembers, with its own `roots`, `name` and `check`, before it sends anything. So several clients can share a memory, and one with stricter rules doesn't inherit what another accepted.
+
 The server says `early: true` too. **Early data can be sent twice**: somebody on the way records it and sends it again, and no protocol can keep that from working against another server with the same keys. So:
 
 - it's off on both sides until you turn it on;

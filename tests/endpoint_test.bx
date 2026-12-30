@@ -584,6 +584,46 @@ fn test_coming_back() -> ! {
   finish(server)
 }
 
+// A memory can be shared by clients with different rules: what one of them accepted says
+// nothing about the others.
+fn test_coming_back_keeps_a_clients_own_rules() -> ! {
+  let p = kit.papers()
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_047), cafe(p)?)
+  spawn server.each(echo)
+  let memory = quic.memory(10)
+  let learn = fn() -> ! {
+    var v = visitor(p)
+    v.memory = memory
+    let c = quic.connect("127.0.0.1", 21_047, v)
+    assert_eq(ask(c, "a")?, "aa")
+    time.sleep(50)
+    c.close(0, "")
+  }
+
+  // Other authorities.
+  learn()
+  var v = visitor(p)
+  v.memory = memory
+  v.early = true
+  v.roots = [kit.papers_of("Another CA")?.root]
+  let refused = why(quic.connect("127.0.0.1", 21_047, v))
+  assert(refused.contains("authority") or refused.contains("CA"), refused)
+
+  // A check of its own.
+  learn()
+  v = visitor(p)
+  v.memory = memory
+  v.check = fn(_) => Forbidden("not this certificate")
+  assert(why(quic.connect("127.0.0.1", 21_047, v)).contains("not this certificate"), "its own check says no")
+
+  // With the same rules, it still comes back faster.
+  learn()
+  v = visitor(p)
+  v.memory = memory
+  assert(quic.connect("127.0.0.1", 21_047, v)?.report()?.resumed, "nothing changed")
+  finish(server)
+}
+
 fn test_a_proof_for_later() -> ! {
   let p = kit.papers()
   var s = cafe(p)

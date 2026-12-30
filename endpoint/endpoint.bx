@@ -9,7 +9,7 @@ import endpoint.hub.{Hub, Service, Stray, Totals}
 import endpoint.server.{Server}
 import endpoint.socket.{Place, look_up, pair_of}
 import tls.handshake
-import tls.identity.{system_roots}
+import tls.identity.{check_chain, system_roots}
 import tls.tickets.{Remembered}
 import transport.connection
 import time
@@ -77,7 +77,7 @@ type Endpoint {
     var again = false
     while true {
       let server = "{name}:{port}"
-      let known = ticket_of(c, server)
+      let known = ticket_of(c, server, name, roots)
       let tls = client_tls(c, name, roots, known)
       if self.ties {
         self.hub.socket.tie(to)
@@ -302,11 +302,31 @@ private fn preferred(places: List[String]) -> Preferred?! {
 
 // ================================================================ a client's beginning
 
-// What is remembered about the server, once.
-private fn ticket_of(c: Client, server: String) -> Remembered? {
-  match c.memory {
+/*
+  What is remembered about the server, once. Coming back shows no certificates, so those
+  of the first time are looked at again, before anything is sent: they may have ended
+  meanwhile, and another client may have learned this, with other authorities or without
+  this one's check. When they don't pass, it's a whole handshake, as with a stranger.
+*/
+private fn ticket_of(c: Client, server: String, name: String, roots: List[x509.Certificate]) -> Remembered? {
+  let known = match c.memory {
     some(m) -> m.take_ticket(server, c.protocols, time.now_ms())
     none -> none
+  }
+  match known {
+    some(k) -> match passes(c, k.chain, name, roots) {
+      ok -> known
+      err(_) -> none
+    }
+    none -> none
+  }
+}
+
+private fn passes(c: Client, chain: List[Bytes], name: String, roots: List[x509.Certificate]) -> ! {
+  let all = check_chain(chain, roots, name, x509.Server)?
+  match c.check {
+    some(f) -> f(all)?
+    none -> {}
   }
 }
 
