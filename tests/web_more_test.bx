@@ -244,13 +244,23 @@ fn test_a_site_that_closes_finishes_its_answers() -> ! {
   let web = quic.web(quic.Web(client: visitor(p)))
   let done: Channel[String] = channel()
   spawn fetch(web, "https://127.0.0.1:{site.port}/", done)
-  let _ = started.receive()
+  begun(started, done)
   let waited: Channel[Bool] = channel()
   spawn wait_for(site, waited)
   assert(site.stop(5), "it finished")
   assert_eq(done.receive(), "done")
   assert_eq(waited.receive(), true)
   web.close()
+}
+
+private fn begun(started: Channel[Bool], done: Channel[String]) {
+  match started.receive_within(20_000) {
+    Message(_) -> {}
+    _ -> match done.receive_within(0) {
+      Message(how) -> panic("it never came: {how}")
+      _ -> panic("it never came, and nobody knows why")
+    }
+  }
 }
 
 private fn wait_for(site: quic.OpenSite, waited: Channel[Bool]) {
@@ -277,7 +287,7 @@ fn test_a_site_that_can_t_wait() -> ! {
   let web = quic.web(quic.Web(client: visitor(p)))
   let done: Channel[String] = channel()
   spawn fetch(web, "https://127.0.0.1:{site.port}/", done)
-  let _ = started.receive()
+  begun(started, done)
   assert(not site.stop(0), "something was cut")
   assert((done.receive() ?? "").starts_with("failed"))
   web.close()

@@ -355,7 +355,8 @@ fn test_secrets_stay_with_their_server() -> ! {
   let at = "https://127.0.0.1:{long.port}/"
   assert_eq(web.get(at)?.code, 200)
   match web.send(quic.Ask("GET", at, [http.Header("x", "z".repeat(600))])) {
-    ok(got) -> assert(false, "{got.code}")
+    // It may not have heard yet: then the server says it.
+    ok(got) -> assert_eq(got.code, 431)
     err(e) -> assert(e.message.contains("500 bytes at most"), e.message)
   }
   web.close()

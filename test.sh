@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the package's tests with coverage: ./test.sh [binx test arguments]
 #
-# Every line must run (100%). They use ports 21000 to 21199 and only this computer's own
+# Every line must run (100%). They use ports 21000 to 21399 and only this computer's own
 # address; ALL_ADDRESSES=1 also tries a server that the network can reach.
 set -eu
 cd "$(dirname "$0")"

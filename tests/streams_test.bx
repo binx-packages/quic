@@ -363,3 +363,18 @@ fn test_a_cut_is_not_an_end() -> ! {
   let how = l.server.read(id, 100, l.now)
   assert_eq(how, streams.Broken(3))
 }
+
+// Whether everything arrived: the bytes, and then the end.
+fn test_when_everything_arrived() -> ! {
+  var l = line.open_line(line.sides())
+  assert(l.client.is_settled(), "nothing was written")
+  let id = l.client.open(0) ?? panic("no room")
+  let _ = l.client.write(id, "a latte".to_bytes())?
+  assert(not l.client.is_settled(), "it didn't leave yet")
+  l.run(100)
+  assert(l.client.is_settled(), "it arrived")
+  l.client.finish_stream(id)
+  assert(not l.client.is_settled(), "the end didn't")
+  l.run(100)
+  assert(l.client.is_settled(), "now it did")
+}
