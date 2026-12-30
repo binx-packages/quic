@@ -1,0 +1,439 @@
+/*
+  tests/fuzz_test.bx: damaged, random and hostile bytes for everything that reads what a
+  stranger sent: an error at most, never a crash, and never much memory or time.
+
+    FUZZ=20000 ./test.sh --filter hostile        longer
+    SEED=5 FUZZ=20000 ./test.sh --filter hostile  other bytes
+
+  The same seed gives the same bytes: a crash can be tried again.
+*/
+
+import crypto
+import endpoint.tokens
+import env
+import h3.codes
+import h3.fields
+import h3.huffman
+import h3.qpack.{Decoder, Encoder, Field}
+import http
+import protection.keys
+import quic
+import tests.kit
+import tests.line.{Line}
+import tls.tickets
+import wire.frames.{Acked, Frame, Span}
+import wire.hex.{unhex}
+import wire.packets
+import wire.parameters
+import wire.reading.{nothing, Reader}
+import wire.writing.{Writer}
+import h3.frames as h3_frames
+
+// ================================================================ luck
+
+private fn number_from(name: String, other: Int) -> Int {
+  match env.get(name) {
+    some(text) -> text.to_int() ?? other
+    none -> other
+  }
+}
+
+private fn rounds() -> Int {
+  number_from("FUZZ", 1_500)
+}
+
+private type Dice {
+  luck: Int = 0
+
+  var fn below(self, most: Int) -> Int {
+    self.luck = (self.luck * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+    let high = self.luck >> 8
+    high % (most < 1 ? 1 : most)
+  }
+
+  // Numbers at the edges, where mistakes are, and any others.
+  var fn number(self) -> Int {
+    let edges = [0, 1, 2, 63, 64, 100, 16_383, 16_384, 65_535, 1_073_741_823, 1_073_741_824, 4_294_967_295, 4_611_686_018_427_387_903, 4_611_686_018_427_387_902]
+    let kind = self.below(3)
+    if kind == 0 {
+      return self.below(40)
+    }
+    if kind == 1 {
+      return self.below(1_000_000)
+    }
+    let i = self.below(edges.len())
+    edges[i]
+  }
+
+  var fn bytes(self, most: Int) -> Bytes {
+    var out: List[Byte] = []
+    let size = self.below(most + 1)
+    for _ in 0..size {
+      let b = self.below(256)
+      out.push(b)
+    }
+    out.to_bytes()
+  }
+
+  // Changes a few bytes, takes some away, puts some in, or repeats some.
+  var fn spoil(self, data: Bytes) -> Bytes {
+    var out = data.to_list()
+    let times = self.below(4)
+    for _ in 0..times + 1 {
+      let at = self.below(out.len())
+      let kind = self.below(6)
+      if out.len() == 0 or kind == 0 {
+        let more = self.bytes(8)
+        let rest = out.slice(at, out.len())
+        out.truncate(at)
+        out.append(more)
+        out.append(rest)
+      } else if kind == 1 {
+        out.truncate(at)
+      } else if kind == 2 {
+        let size = self.below(12)
+        let end = at + size > out.len() ? out.len() : at + size
+        let rest = out.slice(end, out.len())
+        out.truncate(at)
+        out.append(rest)
+      } else if kind == 3 {
+        let hard = [0, 1, 63, 64, 127, 128, 191, 192, 254, 255]
+        let i = self.below(hard.len())
+        out[at] = hard[i]
+      } else if kind == 4 {
+        let some_ = out.slice(at, out.len())
+        out.append(some_)
+      } else {
+        let b = self.below(256)
+        out[at] = b
+      }
+    }
+    if out.len() > 20_000 {
+      out.truncate(20_000)
+    }
+    out.to_bytes()
+  }
+
+  var fn one[T](self, all: List[T]) -> T {
+    let i = self.below(all.len())
+    all[i]
+  }
+}
+
+private fn dice(more: Int) -> Dice {
+  Dice(number_from("SEED", 1) * 1_000 + more)
+}
+
+// ================================================================ readers
+
+fn test_hostile_packets() {
+  var d = dice(1)
+  let id = unhex("0102030405060708")
+  let more = d.bytes(40)
+  let samples = [
+    packets.long_head(packets.Initial, "1", id, id, unhex("aabbcc"), 5, 2, 30).done() + more,
+    packets.long_head(packets.Handshake, "2", id, id, nothing(), 5, 2, 30).done() + more,
+    packets.retry("1", id, id, unhex("aabbcc")) + id + id,
+    packets.negotiation(id, id, ["1", "2"], 7),
+    unhex("44") + id + more,
+  ]
+  let k = keys.first_keys("1", id).client
+  for _ in 0..rounds() {
+    let sample = d.one(samples)
+    let data = d.spoil(sample)
+    var at = 0
+    // As a datagram is read: one packet after another, always further.
+    while at < data.len() {
+      let h = packets.head(data, at, 8) catch _ { break }
+      assert(h.end > at and h.end <= data.len(), "it goes on: {data.hex()} at {at}")
+      let _ = packets.offered(data, h) catch _ { [] }
+      // Those without a number have a seal of another kind, or none.
+      if h.kind != packets.Foreign and h.kind != packets.Negotiation and h.kind != packets.Retry {
+        match keys.unmask(k, data, h, 5) {
+          some(b) -> assert_eq(k.open(b.number, b.head, b.sealed), none)
+          none -> {}
+        }
+      }
+      at = h.end
+    }
+  }
+}
+
+private fn any_frame(from: Dice) -> Drawn {
+  var d = from
+  let a = d.number()
+  let b = d.number()
+  let c = d.number()
+  let e = d.number()
+  let small = d.bytes(30)
+  let kind = d.below(24)
+  let coin = d.below(2)
+  let yes = coin == 0
+  let stream = d.below(24)
+  let f = match kind {
+    0 -> frames.Padding(1 + a % 50)
+    1 -> frames.Ping
+    2 -> frames.ResetStream(stream, b, c, 0)
+    3 -> frames.ResetStream(a, b, c, e < c ? e : c)
+    4 -> frames.StopSending(stream, b)
+    5 -> frames.Crypto(a, small)
+    6 -> frames.Crypto(a % 200, small)
+    7 -> frames.NewToken(small + unhex("00"))
+    8, 9, 10 -> frames.StreamData(stream, a % 2_000, small, yes)
+    11 -> frames.StreamData(a, b, small, yes)
+    12 -> frames.MaxData(a)
+    13 -> frames.MaxStreamData(stream, b)
+    14 -> frames.MaxStreams(yes, a)
+    15 -> frames.DataBlocked(a)
+    16 -> frames.StreamsBlocked(yes, a)
+    17 -> frames.NewConnectionId(a % 12, b % 12, crypto.random_bytes(1 + c % 20), crypto.random_bytes(16))
+    18 -> frames.RetireConnectionId(a % 12)
+    19 -> frames.PathChallenge(crypto.random_bytes(8))
+    20 -> frames.PathResponse(crypto.random_bytes(8))
+    21 -> frames.Datagram(small)
+    22 -> frames.AckFrequency(a, b, c, e)
+    _ -> frames.HandshakeDone
+  }
+  Drawn(f, d)
+}
+
+private type Drawn {
+  frame: Frame
+  dice: Dice
+}
+
+fn test_hostile_frames() {
+  var d = dice(2)
+  for round in 0..rounds() {
+    var w = Writer()
+    for _ in 0..4 {
+      let one = any_frame(d)
+      d = one.dice
+      w.frame(one.frame)
+    }
+    w.frame(frames.Ack(Acked(9, 3, [Span(5, 9), Span(1, 2)])))
+    let honest = w.done()
+    let data = round % 7 == 0 ? d.bytes(100) : d.spoil(honest)
+    var r = Reader(data)
+    while not r.is_done() {
+      let before = r.left()
+      let _ = r.frame() catch _ { break }
+      assert(r.left() < before, "it goes on: {data.hex()}")
+    }
+  }
+}
+
+fn test_hostile_parameters_and_tokens() -> ! {
+  var d = dice(3)
+  let sealer = tickets.sealer(nothing(), tickets.DAY)
+  let me = unhex("1f90 7f000001")
+  let good = tokens.later_token(sealer, me, 1_000)
+  let retry = tokens.retry_token(sealer, me, tokens.Proof(unhex("aabb"), unhex("ccdd")), 1_000)
+  let sample = unhex("0104800075300504800800000604800800000704800800000408c0000000ffffffff080240640902406401048000ea600a01030b01190e01080f0801020304050607080c00")
+  for _ in 0..rounds() {
+    let data = d.spoil(sample)
+    let _ = parameters.parameters(data, true) catch _ { parameters.Parameters() }
+    let _ = parameters.parameters(data, false) catch _ { parameters.Parameters() }
+    let one = d.spoil(good)
+    assert(one == good or not tokens.is_good_later(sealer, one, me, 1_000, 5_000), "a token that nobody gave: {one.hex()}")
+    let two = d.spoil(retry)
+    assert(two == retry or gives_none(tokens.open_retry(sealer, two, me, 1_000, 5_000)), "a proof that nobody gave: {two.hex()}")
+  }
+}
+
+private fn gives_none[T](x: T?) -> Bool {
+  match x {
+    some(_) -> false
+    none -> true
+  }
+}
+
+// ================================================================ headers
+
+fn test_hostile_headers() {
+  var d = dice(4)
+  let some_ = [Field(":method", "GET"), Field(":path", "/menu?a=1"), Field("x-one", "Zoé"), Field("cookie", "a=1"), Field("content-length", "12")]
+  let alone = qpack.write_alone(some_)
+  var e = Encoder(4_096)
+  e.most_blocked = 16
+  e.allow(4_096, 4_096)
+  let with_table = e.section(0, some_)
+  let told = e.take()
+  for round in 0..rounds() {
+    let data = d.spoil(alone)
+    match qpack.read_alone(data, 1_000) {
+      ok(some(s)) -> {
+        assert(s.too_large or s.size <= 1_000, "larger than it may be")
+        let _ = fields.read_request(s.fields) catch _ { fields.Asked("") }
+        let _ = fields.read_answer(s.fields) catch _ { fields.Answered(0, [], 0) }
+        let _ = fields.read_trailers(s.fields) catch _ { [] }
+      }
+      _ -> {}
+    }
+
+    // The table, in pieces, and headers that count on it.
+    var side = Decoder(4_096)
+    let table = round % 2 == 0 ? told : d.spoil(told)
+    let cut = d.below(table.len())
+    side.instructions(table.slice(0, cut)) catch _ {}
+    side.instructions(table.slice(cut, table.len())) catch _ {}
+    let section = d.spoil(with_table)
+    let _ = side.section(4, section, 1_000) catch _ { none }
+    assert(side.table.size <= 4_096, "a table of {side.table.size}")
+
+    // What the other side says about ours.
+    var ours = e
+    let answers = d.bytes(12)
+    ours.answers(answers) catch _ {}
+
+    let coded = d.bytes(60)
+    let text = huffman.decode(coded, 50) catch _ { [] }
+    assert(text.len() <= 52, "{text.len()} characters")
+    let _ = h3_frames.read_terms(data) catch _ { h3_frames.Terms() }
+    let _ = h3_frames.read_number(coded) catch _ { 0 }
+  }
+}
+
+// ================================================================ whole connections
+
+// One packet with anything inside, sealed with the right keys: what only the other side of
+// a finished handshake can send.
+private fn sealed(l: Line, from_client: Bool, number: Int, plain: Bytes) -> Bytes {
+  let mine = from_client ? l.client : l.server
+  let other = from_client ? l.server : l.client
+  let k = mine.mine[2] ?? panic("no keys")
+  var head = Writer()
+  head.byte((mine.phase == 1 ? 0x44 : 0x40) | 3)
+  head.raw(other.my_ids[0].id)
+  head.number(number, 4)
+  var w = Writer()
+  w.seal(k, number, 4, head.done(), plain)
+  w.done()
+}
+
+fn test_a_hostile_other_side() -> ! {
+  var d = dice(5)
+  let fresh = line.open_line(line.sides()?)
+  let count = rounds() / 5
+  for round in 0..count {
+    var l = fresh
+    let to_server = round % 2 == 0
+    let from = to_server ? l.client_at : unhex(line.SERVER_AT)
+    let open = l.server.open(0) ?? panic("no room")
+    let _ = l.server.write(open, "a menu of the day".to_bytes())?
+    for i in 0..12 {
+      var w = Writer()
+      let times = d.below(5)
+      for _ in 0..times + 1 {
+        let one = any_frame(d)
+        d = one.dice
+        w.frame(one.frame)
+      }
+      var plain = w.done()
+      let coin = d.below(4)
+      if coin == 0 {
+        plain = d.spoil(plain)
+      }
+      let step = d.below(3)
+      let data = sealed(l, to_server, 1_000 + i * (1 + step), plain)
+      if to_server {
+        l.server.receive(l.now, 0, from, data, 0)
+      } else {
+        l.client.receive(l.now, 0, from, data, 0)
+      }
+      if i % 4 == 3 {
+        l.run(30)
+      }
+    }
+    // Reading what came is safe too.
+    for id in [0, 1, 2, 3, 4, 5] {
+      let _ = l.server.read(id, 1_000, l.now)
+      let _ = l.client.read(id, 1_000, l.now)
+    }
+    l.run(200)
+    let held = l.server.streams.len() + l.client.streams.len()
+    assert(held <= 402, "{held} streams")
+  }
+}
+
+// First packets, which anybody can seal, with anything inside: before a server knows who
+// it is, and for a client that waits for its server.
+fn test_a_hostile_beginning() -> ! {
+  var d = dice(6)
+  let sides = line.sides()
+  for round in 0..rounds() / 10 {
+    var l = line.line(sides)
+    let to_server = round % 2 == 0
+    if round % 3 == 0 {
+      l.step(l.now + 5_000)
+    }
+    for i in 0..6 {
+      var w = Writer()
+      for _ in 0..3 {
+        let one = any_frame(d)
+        d = one.dice
+        w.frame(one.frame)
+      }
+      let honest = w.done()
+      let spoiled = d.spoil(honest)
+      let plain = spoiled + unhex("00000000")
+      let pair = keys.first_keys("1", l.client.original)
+      let to = to_server ? l.client.original : l.client.my_ids[0].id
+      let head = packets.long_head(packets.Initial, "1", to, unhex("0102030405060708"), nothing(), 50 + i, 1, 1 + plain.len() + keys.SEAL)
+      var out = Writer()
+      out.seal(to_server ? pair.client : pair.server, 50 + i, 1, head.done(), plain)
+      if to_server {
+        l.server.receive(l.now, 0, l.client_at, out.done(), 0)
+      } else {
+        l.client.receive(l.now, 0, unhex(line.SERVER_AT), out.done(), 0)
+      }
+      l.step(l.now + 2_000)
+    }
+    l.run(100)
+  }
+}
+
+// ================================================================ HTTP/3 over real UDP
+
+private fn hello(_req: http.Request) -> http.Response {
+  http.text("hello")
+}
+
+private fn hostile_request(from: Dice, valid: Bytes) -> Bytes {
+  var d = from
+  let kind = d.below(5)
+  if kind == 0 {
+    return d.bytes(200)
+  }
+  d.spoil(valid)
+}
+
+fn test_hostile_requests() -> ! {
+  var d = dice(7)
+  let p = kit.papers()
+  let site = quic.site_at(quic.Place(address: "127.0.0.1"), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(hello, head_time: 200, body_time: 200))
+  let client = quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example")
+  let valid = h3_frames.frame(1, qpack.write_alone([Field(":method", "POST"), Field(":scheme", "https"), Field(":authority", "shop.example"), Field(":path", "/"), Field("content-length", "5")])) + unhex("0005 6c61747465")
+  let control = unhex("00") + h3_frames.write_terms(h3_frames.Terms(table: 100), 1) + unhex("800f0700 04 00 753d31")
+  for round in 0..rounds() / 30 {
+    let c = quic.connect("127.0.0.1", site.port, client)
+    for i in 0..5 {
+      let s = i == 0 ? c.open_one_way() catch _ { break } : c.open() catch _ { break }
+      let data = i == 0 ? d.spoil(control) : hostile_request(d, valid)
+      let _ = d.below(2)
+      if i % 2 == 0 {
+        s.write(data) catch _ {}
+      } else {
+        s.write_last(data) catch _ {}
+      }
+    }
+    let _ = c.wait_closed_within(round % 10 == 0 ? 50 : 5)
+    c.close(codes.NO_ERROR, "")
+  }
+
+  // Everybody else is served as before.
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  assert_eq(web.get("https://127.0.0.1:{site.port}/")?.body, "hello")
+  web.close()
+  assert(site.stop(5), "it couldn't end")
+}
