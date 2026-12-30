@@ -179,7 +179,9 @@ private fn any_frame(from: Dice) -> Drawn {
     5 -> frames.Crypto(a, small)
     6 -> frames.Crypto(a % 200, small)
     7 -> frames.NewToken(small + unhex("00"))
-    8, 9, 10 -> frames.StreamData(stream, a % 2_000, small, yes)
+    8, 9 -> frames.StreamData(stream, a % 2_000, small, yes)
+    // An end, or nothing at all, somewhere in the stream.
+    10 -> frames.StreamData(stream, a % 2_000, nothing(), yes)
     11 -> frames.StreamData(a, b, small, yes)
     12 -> frames.MaxData(a)
     13 -> frames.MaxStreamData(stream, b)
@@ -340,6 +342,14 @@ fn test_a_hostile_other_side() -> ! {
         l.server.receive(l.now, 0, from, data, 0)
       } else {
         l.client.receive(l.now, 0, from, data, 0)
+      }
+      // Some streams are read in any order, from some moment on.
+      let loose = d.below(4)
+      for id in loose * 4..loose * 4 + 4 {
+        l.server.loosen(id)
+        l.client.loosen(id)
+        let _ = l.server.read(id, 10, l.now)
+        let _ = l.client.read(id, 10, l.now)
       }
       if i % 4 == 3 {
         l.run(30)
