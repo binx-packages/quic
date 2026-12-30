@@ -9,7 +9,7 @@
 
 import endpoint.client.{Client}
 import endpoint.conn.{Conn, Stream}
-import endpoint.endpoint.{Endpoint, endpoint}
+import endpoint.endpoint.{Endpoint, endpoint_for_one}
 import endpoint.socket.{Place}
 import gzip
 import h3.codes
@@ -308,7 +308,7 @@ fn web(w: Web) -> OpenWeb! {
 fn web_at(place: Place, w: Web) -> OpenWeb! {
   let kept: shared.Table[String, Channel[Kept]] = shared.table()
   kept.limit(w.max_servers, 100)
-  OpenWeb(w, endpoint(place)?, kept)
+  OpenWeb(w, endpoint_for_one(place)?, kept)
 }
 
 private fn client_of(w: Web) -> Client {

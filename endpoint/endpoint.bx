@@ -23,6 +23,9 @@ let MOST_USED = 100_000
 
 type Endpoint {
   private hub: Hub
+  // Whether it's only for connections to one server, as a rule, and the program didn't name
+  // an address.
+  private ties: Bool = false
   port: Int
 
   // ================================================================ a server
@@ -76,6 +79,9 @@ type Endpoint {
       let server = "{name}:{port}"
       let known = ticket_of(c, server)
       let tls = client_tls(c, name, roots, known)
+      if self.ties {
+        self.hub.socket.tie(to)
+      }
       let conn = start(self.hub, to, server, tls, c, version, again)?
       if tls.early {
         return conn
@@ -166,6 +172,13 @@ fn listen_at(place: Place, s: Server) -> Endpoint! {
   e
 }
 
+// For somebody who mostly connects to one server.
+fn endpoint_for_one(place: Place) -> Endpoint! {
+  var e = open(place, false, 1)?
+  e.ties = place.address == ""
+  e
+}
+
 /*
   A connection to a server, from a port of its own:
 
@@ -176,8 +189,17 @@ fn listen_at(place: Place, s: Server) -> Endpoint! {
     shop.close(0, "")
 */
 fn connect(host: String, port: Int, c: Client) -> Conn! {
-  let to = look_up(host, port)?
-  let e = open(Place(address: socket.beside(to)), false, 1)?
+  connect_from(Place(), host, port, c)?
+}
+
+// The same with settings for its port.
+fn connect_from(place: Place, host: String, port: Int, c: Client) -> Conn! {
+  var from = place
+  if place.address == "" {
+    from.address = socket.beside(look_up(host, port)?)
+  }
+  var e = open(from, false, 1)?
+  e.ties = place.address == ""
   let conn = e.connect(host, port, c) catch why {
     e.stop()
     return why
@@ -206,7 +228,7 @@ private fn open(place: Place, local: Bool, waiting: Int) -> Endpoint! {
   }
   let s = socket.open(place, local)?
   let h = hub.hub(s, place, waiting)?
-  Endpoint(h, s.port)
+  Endpoint(hub: h, port: s.port)
 }
 
 // The best of ours that the other side speaks too.

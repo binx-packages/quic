@@ -109,16 +109,16 @@ fn test_other_protocols() -> ! {
 
   // Too large, and cut short.
   let large = web.open(quic.Ask("CONNECT", at, protocol: "capsules"))
-  large.write(unhex("05 4401"))
   assert_eq(large.answer()?.code, 200)
+  large.write(unhex("05 4401"))
   match large.receive_capsule(100) {
     ok(_) -> assert(false)
     err(e) -> assert_eq(quic.app_code(e), codes.EXCESSIVE_LOAD)
   }
   let short = web.open(quic.Ask("CONNECT", at, protocol: "capsules"))
+  assert_eq(short.answer()?.code, 200)
   short.write(unhex("05 05 61"))
   short.finish()
-  assert_eq(short.answer()?.code, 200)
   match short.receive_capsule(100) {
     ok(_) -> assert(false)
     err(e) -> assert_eq(quic.app_code(e), codes.MESSAGE_ERROR)

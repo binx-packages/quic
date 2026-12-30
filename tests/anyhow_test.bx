@@ -5,6 +5,7 @@
 
 import crypto
 import endpoint.socket
+import http
 import net
 import quic
 import tests.kit.{Papers}
@@ -13,7 +14,7 @@ import time
 import transport.incoming.{Incoming}
 import transport.streams
 import wire.hex.{unhex}
-import wire.reading.{nothing}
+import wire.reading.{nothing, Reader}
 
 private fn cafe(p: Papers) -> quic.Server! {
   quic.Server(protocols: ["cafe"], identities: [p.server(["shop.example"])?])
@@ -292,4 +293,123 @@ fn test_strangers_a_second() -> ! {
   let silent = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_123, tell_versions: false), cafe(p)?)
   assert_eq(answers(21_123, 1)?, 0)
   finish(silent)
+}
+
+// ================================================================ a socket for one other side
+
+private fn next_from(s: socket.Socket) -> Bytes {
+  let w = s.waiter() catch _ { return nothing() }
+  for _ in 0..50 {
+    match s.receive() {
+      some(all) -> {
+        var r = Reader(all)
+        let one = r.record() catch e { panic(e.message) }
+        return one.data
+      }
+      none -> {}
+    }
+    let _ = w.readable_within(20)
+  }
+  nothing()
+}
+
+fn test_a_socket_for_one_other_side() -> ! {
+  let ours = socket.open(quic.Place(address: "127.0.0.1"), false)
+  let one = socket.open(quic.Place(address: "127.0.0.1", port: 21_124), false)
+  let two = socket.open(quic.Place(address: "127.0.0.1", port: 21_125), false)
+  let to_one = socket.look_up("127.0.0.1", 21_124)?
+  let to_two = socket.look_up("127.0.0.1", 21_125)?
+  let back = socket.look_up("127.0.0.1", ours.port)?
+  ours.tie(to_one)
+  assert(not ours.tie(to_two), "once")
+
+  // What goes to somebody else gets there too, and what comes from there is heard.
+  for round in 0..3 {
+    assert_eq(ours.send(to_one, text("a{round}"), 1_200, 0), 2)
+    assert_eq(next_from(one), text("a{round}"))
+    let _ = one.send(back, text("back"), 1_200, 0)
+    assert_eq(next_from(ours), text("back"))
+  }
+  let _ = ours.send(to_two, text("b"), 1_200, 0)
+  assert_eq(next_from(two), text("b"))
+  let _ = two.send(back, text("from two"), 1_200, 0)
+  assert_eq(next_from(ours), text("from two"))
+  let _ = ours.send(to_one, text("again"), 1_200, 0)
+  assert_eq(next_from(one), text("again"))
+  assert(not ours.tie(to_one), "never again")
+  one.close()
+  two.close()
+  ours.close()
+
+  // The system uses the number again: it starts from the beginning.
+  let next = socket.open(quic.Place(address: "127.0.0.1"), false)
+  let _ = next.send(to_one, text("nobody"), 1_200, 0)
+  next.close()
+}
+
+// The answer that nobody listens there doesn't end anything: a server may only be starting.
+fn test_a_server_that_starts_late() -> ! {
+  let p = kit.papers()
+  let got: Channel[String] = channel()
+  spawn come_early(visitor(p), got)
+  time.sleep(300)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_126), cafe(p)?)
+  assert_eq(got.receive(), "in")
+  finish(server)
+}
+
+private fn come_early(c: quic.Client, got: Channel[String]) {
+  let conn = quic.connect("127.0.0.1", 21_126, c) catch e {
+    got.send(e.message)
+    return
+  }
+  got.send("in")
+  conn.close(0, "")
+}
+
+// One client of HTTP/3 with two servers.
+fn test_two_servers() -> ! {
+  let p = kit.papers()
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  var sites: List[quic.OpenSite] = []
+  for name in ["latte", "bagel"] {
+    let s = quic.Server(identities: [p.server(["shop.example"])?])
+    sites.push(quic.site_at(quic.Place(address: "127.0.0.1"), s, quic.Site(fn(_r: http.Request) => http.text(name)))?)
+  }
+  for _ in 0..2 {
+    assert_eq(web.get("https://127.0.0.1:{sites[0].port}/")?.body, "latte")
+    assert_eq(web.get("https://127.0.0.1:{sites[1].port}/")?.body, "bagel")
+  }
+  web.close()
+  for one in sites {
+    one.stop(1)
+  }
+}
+
+// ================================================================ waiting for what never arrives
+
+private fn wait_settled(c: quic.Conn, told: Channel[String]) {
+  c.settle(5_000) catch e {
+    told.send(e.message)
+    return
+  }
+  told.send("it arrived")
+}
+
+fn test_waiting_when_it_ends() -> ! {
+  let p = kit.papers()
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_127), cafe(p)?)
+  let c = quic.connect("127.0.0.1", 21_127, visitor(p))
+  let there = server.accept() ?? panic("nobody came")
+
+  // The server is deaf from now on.
+  server.hub.routes.clear()
+  c.open()?.write_text("anybody there?")
+  let told: Channel[String] = channel()
+  spawn wait_settled(c, told)
+  time.sleep(50)
+  c.close(3, "enough")
+  assert((told.receive() ?? "").contains("the connection ended"), "it waits no longer")
+  there.close(0, "")
+  finish(server)
 }

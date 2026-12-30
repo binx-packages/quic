@@ -11,8 +11,9 @@ for line in open(sys.argv[1]):
     times.setdefault(what, {}).setdefault(who, []).append(float(took))
 
 names = {
-    "one": ("one stream, MB/s", lambda ms: f"{256_000 / ms:,.0f}"),
-    "many": ("64 streams at once, MB/s", lambda ms: f"{256_000 / ms:,.0f}"),
+    "one": ("one stream to the server, MB/s", lambda ms: f"{64_000 / ms:,.0f}"),
+    "down": ("one stream from the server, MB/s", lambda ms: f"{64_000 / ms:,.0f}"),
+    "many": ("64 streams at once, MB/s", lambda ms: f"{64_000 / ms:,.0f}"),
     "connect": ("new connections a second", lambda ms: f"{500_000 / ms:,.0f}"),
     "requests": ("small HTTP/3 requests a second", lambda ms: f"{20_000_000 / ms:,.0f}"),
     "hold": ("memory of a quiet connection, KB", lambda kb: f"{kb / 1000:,.0f}"),

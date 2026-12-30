@@ -5,8 +5,9 @@
     speed papers FOLDER            makes the certificates
     speed serve PORT FOLDER        a server; HTTP/3 on the next port
     speed WORK PORT FOLDER         prints how many milliseconds it took:
-      one       one stream with 256 MB
-      many      64 streams at once with 4 MB each
+      one       one stream with 64 MB to the server
+      down      one stream with 64 MB from the server
+      many      64 streams at once with 1 MB each
       connect   500 connections, 8 at a time, each with a whole handshake
       requests  20,000 small questions over HTTP/3, 64 at a time, on one connection
       hold      opens 500 connections, says "held", and keeps them
@@ -39,7 +40,7 @@ fn main() -> ! {
   match args[0] {
     "serve" -> serve(port, dir)
     "hold" -> hold(port, dir)
-    "one", "many", "connect", "requests" -> {
+    "one", "down", "many", "connect", "requests" -> {
       let took = work(args[0], port, dir)
       print("{took.to_float() / 1_000_000.0}")
     }
@@ -97,7 +98,7 @@ private fn visit(c: quic.Conn) {
   }
 }
 
-// Answers with how many bytes came.
+// Answers with how many bytes came; a single one asks for 64 MB.
 private fn count(s: quic.Stream) {
   var total = 0
   while true {
@@ -106,6 +107,14 @@ private fn count(s: quic.Stream) {
       some(data) -> total += data.len()
       none -> break
     }
+  }
+  if total == 1 {
+    let block = "x".repeat(BLOCK).to_bytes()
+    for _ in 0..256 {
+      s.write(block) catch _ { return }
+    }
+    s.finish() catch _ {}
+    return
   }
   s.write_last("{total}".to_bytes()) catch _ {}
 }
@@ -129,7 +138,9 @@ private fn work(what: String, port: Int, dir: String) -> Int! {
       time.now_ns() - from
     }
     "requests" -> {
-      let web = quic.web_at(place(0), quic.Web(client: c))
+      var asker = c
+      asker.protocols = ["h3"]
+      let web = quic.web_at(quic.Place(fast: tuned()), quic.Web(client: asker))
       let _ = web.get("https://127.0.0.1:{port + 1}/")
       let from = time.now_ns()
       for i in 0..MANY {
@@ -139,12 +150,17 @@ private fn work(what: String, port: Int, dir: String) -> Int! {
       time.now_ns() - from
     }
     _ -> {
-      let line = quic.endpoint(place(0))?.connect("127.0.0.1", port, c)
+      let line = quic.connect_from(quic.Place(fast: tuned()), "127.0.0.1", port, c)
+      if what == "down" {
+        let from = time.now_ns()
+        take(line)
+        return time.now_ns() - from
+      }
       let streams = what == "one" ? 1 : MANY
       let block = "x".repeat(BLOCK).to_bytes()
       let from = time.now_ns()
       for _ in 0..streams {
-        spawn send(line, block, 1_024 / streams, done)
+        spawn send(line, block, 256 / streams, done)
       }
       wait(done, streams)
       time.now_ns() - from
@@ -155,6 +171,22 @@ private fn work(what: String, port: Int, dir: String) -> Int! {
 private fn wait(done: Channel[Bool!], n: Int) -> ! {
   for _ in 0..n {
     let _ = (done.receive() ?? true)?
+  }
+}
+
+private fn take(c: quic.Conn) -> ! {
+  let s = c.open()
+  s.write_last("1".to_bytes())
+  var total = 0
+  while true {
+    let got = s.read()
+    match got {
+      some(data) -> total += data.len()
+      none -> break
+    }
+  }
+  if total != BLOCK * 256 {
+    return Invalid("only {total} bytes came")
   }
 }
 

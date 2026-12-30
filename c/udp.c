@@ -139,8 +139,51 @@ int64_t quic_udp_port(int64_t fd) {
     return ntohs(((struct sockaddr_in *)&at)->sin_port);
 }
 
+/*
+  macOS looks up the way and its rules again for each datagram of a socket that may send
+  anywhere, which can take many times as long as sending it. A socket with only one other
+  side is tied to it. What each number is: 0 never tied, 1 tied, 2 untied for good.
+*/
+#if defined(__APPLE__)
+#include <stdatomic.h>
+#define TIES 65536
+static _Atomic uint8_t ties[TIES];
+
+static bool is_tied(int fd) {
+    return fd >= 0 && fd < TIES && atomic_load_explicit(&ties[fd], memory_order_acquire) == 1;
+}
+
+/* The answer of the system is an error also when it worked. An address that the socket
+   was bound to is forgotten by this, its port isn't. */
+static void untie(int fd) {
+    struct sockaddr_storage none;
+    memset(&none, 0, sizeof none);
+    none.ss_family = AF_UNSPEC;
+    none.ss_len = sizeof(struct sockaddr_in6);
+    atomic_store_explicit(&ties[fd], 2, memory_order_release);
+    (void)connect(fd, (struct sockaddr *)&none, sizeof(struct sockaddr_in6));
+}
+
+/* Whether the other side is who this socket is tied to. */
+static bool same(int fd, const struct sockaddr_storage *name) {
+    struct sockaddr_storage peer;
+    socklen_t len = sizeof peer;
+    memset(&peer, 0, sizeof peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &len) != 0 || peer.ss_family != name->ss_family) return false;
+    if (peer.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)&peer, *b = (const struct sockaddr_in6 *)name;
+        return a->sin6_port == b->sin6_port && memcmp(&a->sin6_addr, &b->sin6_addr, 16) == 0;
+    }
+    const struct sockaddr_in *a = (const struct sockaddr_in *)&peer, *b = (const struct sockaddr_in *)name;
+    return a->sin_port == b->sin_port && a->sin_addr.s_addr == b->sin_addr.s_addr;
+}
+#endif
+
 /* Only when nobody uses the number any more: the system gives it to the next one. */
 void quic_udp_close(int64_t fd) {
+#if defined(__APPLE__)
+    if (fd >= 0 && fd < TIES) atomic_store_explicit(&ties[fd], 0, memory_order_release);
+#endif
     (void)close((int)fd);
 }
 
@@ -465,6 +508,25 @@ static size_t prepare(int fd, binx_bytes to, int64_t mark, int64_t segment, stru
     return used;
 }
 
+/* Ties a socket that never was to one other side, where that helps. From then on only what
+   comes from there reaches it. The first datagram for somebody else unties it. */
+bool quic_udp_tie(int64_t fd, binx_bytes to) {
+#if defined(__APPLE__)
+    struct sockaddr_storage name;
+    socklen_t name_len = 0;
+    uint8_t control[CONTROL] __attribute__((aligned(8)));
+    if (to.len < 6 || fd < 0 || fd >= TIES || atomic_load(&ties[fd]) != 0) return false;
+    (void)prepare((int)fd, to, 0, 0, &name, &name_len, control);
+    if (connect((int)fd, (struct sockaddr *)&name, name_len) != 0) return false;
+    atomic_store_explicit(&ties[fd], 1, memory_order_release);
+    return true;
+#else
+    (void)fd;
+    (void)to;
+    return false;
+#endif
+}
+
 /*
   Sends `data` as datagrams of `size` bytes, the last one maybe shorter. Gives how many
   bytes left: fewer when the system has no room now. One that can't be sent (too large for
@@ -477,7 +539,19 @@ int64_t quic_udp_send(int64_t fd, binx_bytes to, binx_bytes data, int64_t size, 
     if (to.len < 6 || size <= 0) return -EINVAL;
     size_t used = prepare((int)fd, to, mark, 0, &name, &name_len, control);
     size_t at = 0;
+    void *who = &name;
     (void)fast;
+#if defined(__APPLE__)
+    bool tied = is_tied((int)fd);
+    if (tied && !same((int)fd, &name)) {
+        untie((int)fd);
+        tied = false;
+    }
+    if (tied) {
+        who = NULL;
+        name_len = 0;
+    }
+#endif
 
 #if defined(__linux__)
     static __thread bool no_segments;
@@ -513,7 +587,7 @@ int64_t quic_udp_send(int64_t fd, binx_bytes to, binx_bytes data, int64_t size, 
                 size_t len = data.len - from < (size_t)size ? data.len - from : (size_t)size;
                 parts[count].iov_base = (void *)(data.data + from);
                 parts[count].iov_len = len;
-                all[count].msg_name = &name;
+                all[count].msg_name = who;
                 all[count].msg_namelen = name_len;
                 all[count].msg_iov = &parts[count];
                 all[count].msg_iovlen = 1;
@@ -538,7 +612,7 @@ int64_t quic_udp_send(int64_t fd, binx_bytes to, binx_bytes data, int64_t size, 
         struct iovec part = {(void *)(data.data + at), len};
         struct msghdr m;
         memset(&m, 0, sizeof m);
-        m.msg_name = &name;
+        m.msg_name = who;
         m.msg_namelen = name_len;
         m.msg_iov = &part;
         m.msg_iovlen = 1;
@@ -547,6 +621,14 @@ int64_t quic_udp_send(int64_t fd, binx_bytes to, binx_bytes data, int64_t size, 
         if (sendmsg((int)fd, &m, 0) < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) return (int64_t)at;
+#if defined(__APPLE__)
+            /* Nobody listened there a moment ago, or it's too large: lost. Anything else may
+               come from the tie, as when the computer moved to another network. */
+            if (tied && errno != ECONNREFUSED && errno != EMSGSIZE) {
+                untie((int)fd);
+                return at + quic_udp_send(fd, to, (binx_bytes){(uint8_t *)data.data + at, data.len - at}, size, mark, fast);
+            }
+#endif
         }
         at += len;
     }

@@ -80,6 +80,15 @@ async fn serve(port: u16, dir: &str) -> Result<(), Failure> {
                     while let Some(chunk) = from.read_chunk(usize::MAX, true).await? {
                         total += chunk.bytes.len();
                     }
+                    if total == 1 {
+                        let block = vec![0u8; BLOCK];
+                        for _ in 0..256 {
+                            out.write_all(&block).await?;
+                        }
+                        out.finish()?;
+                        let _ = out.stopped().await;
+                        return Ok(());
+                    }
                     out.write_all(total.to_string().as_bytes()).await?;
                     out.finish()?;
                     let _ = out.stopped().await;
@@ -152,6 +161,20 @@ async fn work(what: &str, port: u16, dir: &str) -> Result<Duration, Failure> {
         }
         _ => {
             let c = client(dir, b"speed")?.connect(at(port), "shop.example")?.await?;
+            if what == "down" {
+                from = Instant::now();
+                let (mut out, mut back) = c.open_bi().await?;
+                out.write_all(b"1").await?;
+                out.finish()?;
+                let mut total = 0;
+                while let Some(chunk) = back.read_chunk(usize::MAX, true).await? {
+                    total += chunk.bytes.len();
+                }
+                if total != 256 * BLOCK {
+                    return Err("less came".into());
+                }
+                return Ok(from.elapsed());
+            }
             let streams = if what == "one" { 1 } else { MANY };
             let block = Arc::new(vec![0u8; BLOCK]);
             from = Instant::now();
@@ -160,12 +183,12 @@ async fn work(what: &str, port: u16, dir: &str) -> Result<Duration, Failure> {
                 let block = block.clone();
                 all.spawn(async move {
                     let (mut out, mut back) = c.open_bi().await?;
-                    for _ in 0..1024 / streams {
+                    for _ in 0..256 / streams {
                         out.write_all(&block).await?;
                     }
                     out.finish()?;
                     let told = back.read_to_end(100).await?;
-                    if told != (1024 / streams * BLOCK).to_string().as_bytes() {
+                    if told != (256 / streams * BLOCK).to_string().as_bytes() {
                         return Err("the server counted something else".into());
                     }
                     Ok(())

@@ -73,6 +73,16 @@ func serve(port int, dir string) {
 				}
 				go func() {
 					n, err := io.Copy(io.Discard, s)
+					if n == 1 {
+						data := make([]byte, block)
+						for range 256 {
+							if _, err := s.Write(data); err != nil {
+								return
+							}
+						}
+						_ = s.Close()
+						return
+					}
 					if err == nil {
 						_, _ = fmt.Fprint(s, n)
 						_ = s.Close()
@@ -147,6 +157,20 @@ func work(what string, port int, dir string) time.Duration {
 	}
 	c, err := transport().Dial(context.Background(), to, conf, nil)
 	check(err)
+	if what == "down" {
+		from := time.Now()
+		s, err := c.OpenStreamSync(context.Background())
+		check(err)
+		_, err = s.Write([]byte("1"))
+		check(err)
+		check(s.Close())
+		n, err := io.Copy(io.Discard, s)
+		check(err)
+		if n != 256*block {
+			check(fmt.Errorf("only %d bytes came", n))
+		}
+		return time.Since(from)
+	}
 	streams := many
 	if what == "one" {
 		streams = 1
@@ -157,14 +181,14 @@ func work(what string, port int, dir string) time.Duration {
 		all.Go(func() {
 			s, err := c.OpenStreamSync(context.Background())
 			check(err)
-			for range 1024 / streams {
+			for range 256 / streams {
 				_, err = s.Write(data)
 				check(err)
 			}
 			check(s.Close())
 			told, err := io.ReadAll(s)
 			check(err)
-			if string(told) != strconv.Itoa(1024/streams*block) {
+			if string(told) != strconv.Itoa(256/streams*block) {
 				check(fmt.Errorf("the server counted %s", told))
 			}
 		})

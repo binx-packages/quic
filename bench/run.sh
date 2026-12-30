@@ -9,13 +9,13 @@
 #   KEEP=folder ./run.sh                      programs and results stay there
 #
 # "binx" is the package as it comes. "tuned" is the same program built with
-# `--profile rust --unchecked`, with `fast: true` and wide windows (see speed.bx).
+# `--profile rust`, with `fast: true` and wide windows (see speed.bx).
 set -eu
 cd "$(dirname "$0")"
 
 binx=${BINX:-binx}
 turns=${TURNS:-5}
-works=${WORKS:-one many connect requests hold}
+works=${WORKS:-one down many connect requests hold}
 programs=${PROGRAMS:-binx tuned rust go}
 port=${PORT:-21700}
 dir=$(mktemp -d)
@@ -26,7 +26,7 @@ serve=
 trap '[ -z "$serve" ] || kill "$serve" 2>/dev/null; rm -rf "$dir"' EXIT
 
 $binx build speed.bx -o "$keep/binx" >/dev/null
-$binx build --profile rust --unchecked speed.bx -o "$keep/tuned" >/dev/null
+$binx build --profile rust speed.bx -o "$keep/tuned" >/dev/null
 [ -x "$keep/go" ] || (cd go && nice go build -o "$keep/go" .)
 [ -x "$keep/rust" ] || {
   (cd rust && nice cargo build -j2 --release --quiet --target-dir "$target")

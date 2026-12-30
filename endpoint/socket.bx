@@ -11,6 +11,7 @@ import x509
 extern fn quic_udp_open(host: Bytes, port: Int, local: Bool, buffer: Int, share: Bool) -> Int
 extern fn quic_udp_port(fd: Int) -> Int
 extern fn quic_udp_close(fd: Int)
+extern fn quic_udp_tie(fd: Int, to: Bytes) -> Bool
 extern fn quic_udp_receive(fd: Int, local: Bool, fast: Bool) -> Bytes?
 extern fn quic_udp_send(fd: Int, to: Bytes, data: Bytes, size: Int, mark: Int, fast: Bool) -> Int
 
@@ -61,6 +62,14 @@ type Socket {
   // system has no room at this moment.
   fn send(self, to: Bytes, data: Bytes, size: Int, mark: Int) -> Int {
     quic_udp_send(self.fd, to, data, size, mark, self.fast)
+  }
+
+  // For a socket with one other side: sending gets faster where the system looks up the
+  // way for each datagram otherwise (macOS). Sending to somebody else still works, and ends
+  // this. Whether it was done.
+  @ignorable
+  fn tie(self, to: Bytes) -> Bool {
+    quic_udp_tie(self.fd, to)
   }
 
   // For waiting until something comes.

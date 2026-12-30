@@ -19,7 +19,7 @@
 export congestion.congestion.{Algorithm, Arrival, Congestion}
 export endpoint.client.{Client}
 export endpoint.conn.{Conn, Stream}
-export endpoint.endpoint.{Endpoint, connect, endpoint, listen, listen_at}
+export endpoint.endpoint.{Endpoint, connect, connect_from, endpoint, listen, listen_at}
 export endpoint.errors.{app_code, timed_out}
 export endpoint.hub.{Stray, Totals}
 export endpoint.mail.{Piece, Report, StreamReport}

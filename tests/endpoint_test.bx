@@ -685,6 +685,11 @@ fn test_a_server_that_has_forgotten() -> ! {
   s.settings.idle_timeout = 1_000
   let server = quic.listen_at(place, s)
   let c = quic.connect("127.0.0.1", 21_021, visitor(p))
+  // Until the server confirmed the handshake, a client's packets begin with one that nobody
+  // may answer like that: something from there has to have come first.
+  let there = server.accept() ?? panic("nobody came")
+  there.open()?.write_last("welcome".to_bytes())
+  assert_eq((c.accept() ?? panic("no stream")).read_all(100)?.to_string(), "welcome")
   assert_eq(ask_without_answer(c), "sent")
 
   server.hub.routes.clear()

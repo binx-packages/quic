@@ -244,7 +244,7 @@ A `Visitor` has `address`, `proven` (whether it showed that it receives packets 
 
 ## Connecting
 
-`quic.connect(host, port, quic.Client(...))` waits until both sides know each other.
+`quic.connect(host, port, quic.Client(...))` waits until both sides know each other. `quic.connect_from(place, host, port, client)` does it with settings for its [port](#a-server-of-your-own).
 
 | Setting of `Client` | | If you say nothing |
 |---|---|---|

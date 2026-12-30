@@ -21,6 +21,9 @@ import wire.reading.{Reader}
 
 // Messages that are taken before it looks at what has to be sent.
 let AT_ONCE = 64
+// How often the others go first before something is sent.
+let ROUNDS = 16
+let QUIET = 2
 
 // How long a process sleeps at most, in milliseconds.
 let LONG = 3_600_000
@@ -93,7 +96,9 @@ type Keeper {
         Message(m) -> self.take(m)
         _ -> {}
       }
-      self.take_more(AT_ONCE)
+      let _ = self.take_more(AT_ONCE)
+      self.news()
+      self.gather()
       self.after()
     }
     for i, reader in self.readers {
@@ -102,12 +107,31 @@ type Keeper {
     }
   }
 
-  private var fn take_more(self, most: Int) {
-    for _ in 0..most {
+  // Takes what is there already, and says whether there was anything.
+  private var fn take_more(self, most: Int) -> Bool {
+    for i in 0..most {
       match self.inbox.receive_within(0) {
         Message(m) -> self.take(m)
-        _ -> return
+        _ -> return i > 0
       }
+    }
+    true
+  }
+
+  // Whoever got something just now has mostly something to say: they go first, for as long
+  // as they do, so that much leaves together instead of a packet for each.
+  private var fn gather(self) {
+    let turn: Channel[Bool] = channel(1)
+    var quiet = 0
+    for _ in 0..ROUNDS {
+      spawn pass(turn)
+      let _ = turn.receive()
+      let more = self.take_more(AT_ONCE)
+      quiet = more ? 0 : quiet + 1
+      if quiet >= QUIET {
+        return
+      }
+      self.news()
     }
   }
 
@@ -133,7 +157,7 @@ type Keeper {
         some(b) -> {
           let sent = self.sockets[b.socket].send(b.to, b.data, b.size, b.mark)
           self.unsent = rest_of(b, sent)
-          self.take_more(4)
+          let _ = self.take_more(AT_ONCE)
         }
         none -> return
       }
@@ -861,4 +885,8 @@ private fn listen_on(socket: Socket, number: Int, inbox: Channel[Mail], fate: Fa
 private fn close_at_the_end(waiter: os.Descriptor, fate: Fate) {
   let _ = fate.wait()
   waiter.close()
+}
+
+private fn pass(turn: Channel[Bool]) {
+  turn.send(true)
 }
