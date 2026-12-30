@@ -1,0 +1,694 @@
+/*
+  h3/qpack.bx: headers in few bytes (RFC 9204). The usual ones are a number in a table that
+  both sides know; others are written out, in a code that shortens text.
+
+  Both sides may also keep a table of headers that came before. That table belongs to the
+  whole connection, and a request may have to wait for it: so a server or client of this
+  package lets the other side use it, with limits, and uses it itself only when asked to
+  (`compress`).
+*/
+
+import h3.codes.{DECODER_STREAM_ERROR, DECOMPRESSION_FAILED, ENCODER_STREAM_ERROR, foul}
+import h3.huffman
+import h3.tables.{NAMES, VALUES, place_of, place_with}
+
+// A header, as HTTP/3 has them: its name in small letters.
+type Field {
+  name: String
+  value: String
+}
+
+// What an entry of a table counts for, besides its text.
+let ENTRY = 32
+
+// How many bytes a header counts for in the limits.
+fn size_of(name: String, value: String) -> Int {
+  name.len() + value.len() + ENTRY
+}
+
+// ================================================================ numbers and texts
+
+type Block {
+  data: Bytes
+  at: Int = 0
+  // What a failure is called.
+  code: Int = DECOMPRESSION_FAILED
+
+  fn left(self) -> Int {
+    self.data.len() - self.at
+  }
+
+  fn peek(self) -> Int {
+    self.data.byte(self.at)
+  }
+
+  // A number whose first part is the last `bits` bits of this byte.
+  var fn number(self, bits: Int) -> Int! {
+    if self.left() < 1 {
+      return self.cut()
+    }
+    let top = (1 << bits) - 1
+    let first = self.data.byte(self.at) & top
+    self.at += 1
+    if first < top {
+      return first
+    }
+    var n = top
+    for i in 0..9 {
+      if self.left() < 1 {
+        return self.cut()
+      }
+      let b = self.data.byte(self.at)
+      self.at += 1
+      if i == 8 and b > 63 {
+        break
+      }
+      n += (b & 127) << (i * 7)
+      if b < 128 {
+        return n
+      }
+    }
+    return foul(self.code, "a number that is too large")
+  }
+
+  // A text whose length begins in the last `bits` bits of this byte; the bit before them
+  // says whether it's in the Huffman code.
+  var fn text(self, bits: Int, most: Int) -> String! {
+    if self.left() < 1 {
+      return self.cut()
+    }
+    let coded = (self.peek() >> bits) & 1 == 1
+    let size = self.number(bits)?
+    if size > self.left() {
+      return self.cut()
+    }
+    let raw = self.data.slice(self.at, self.at + size)
+    self.at += size
+    if coded {
+      return huffman.decode(raw, most)?.to_bytes().to_string_lossy()
+    }
+    if size > most {
+      return foul(self.code, "a text that is longer than it may be")
+    }
+    raw.to_string_lossy()
+  }
+
+  private fn cut(self) -> Error {
+    foul(self.code, "headers that are cut short")
+  }
+}
+
+// Headers and instructions as they are written.
+type Lines {
+  out: List[Byte] = []
+
+  // A number, after the bits `first`.
+  var fn number(self, first: Int, bits: Int, n: Int) {
+    let top = (1 << bits) - 1
+    if n < top {
+      self.out.push(first | n)
+      return
+    }
+    self.out.push(first | top)
+    var rest = n - top
+    while rest >= 128 {
+      self.out.push((rest & 127) | 128)
+      rest = rest >> 7
+    }
+    self.out.push(rest)
+  }
+
+  // A text, in whichever way is shorter.
+  var fn text(self, first: Int, bits: Int, text: String) {
+    let raw = text.to_bytes()
+    let size = huffman.encoded_size(raw)
+    if size < raw.len() {
+      self.number(first | (1 << bits), bits, size)
+      self.out.append(huffman.encode(raw))
+    } else {
+      self.number(first, bits, raw.len())
+      self.out.append(raw)
+    }
+  }
+
+  // A header that needs nothing but the table that everybody knows.
+  var fn known(self, f: Field) {
+    let exact = place_with(f.name, f.value)
+    if exact >= 0 {
+      self.number(0xC0, 6, exact)
+      return
+    }
+    let secret = is_secret(f.name)
+    let place = place_of(f.name)
+    if place >= 0 {
+      self.number(secret ? 0x70 : 0x50, 4, place)
+    } else {
+      self.text(secret ? 0x30 : 0x20, 3, f.name)
+    }
+    self.text(0, 7, f.value)
+  }
+
+  var fn take(self) -> Bytes {
+    let all = self.out.to_bytes()
+    self.out = []
+    all
+  }
+}
+
+// ================================================================ the table of what came before
+
+type Table {
+  names: List[String] = []
+  values: List[String] = []
+  // How many were taken out: the number of the first that is still there.
+  gone: Int = 0
+  size: Int = 0
+  capacity: Int = 0
+
+  // How many ever came in.
+  fn count(self) -> Int {
+    self.gone + self.names.len()
+  }
+
+  fn has(self, number: Int) -> Bool {
+    number >= self.gone and number < self.count()
+  }
+
+  fn field(self, number: Int) -> Field {
+    Field(self.names[number - self.gone], self.values[number - self.gone])
+  }
+
+  // Lets the oldest go until `room` more bytes fit.
+  var fn make_room(self, room: Int) {
+    var out = 0
+    while out < self.names.len() and self.size + room > self.capacity {
+      self.size -= size_of(self.names[out], self.values[out])
+      out += 1
+    }
+    if out > 0 {
+      self.names = self.names.slice(out, self.names.len())
+      self.values = self.values.slice(out, self.values.len())
+      self.gone += out
+    }
+  }
+
+  // Whether it fits at all.
+  var fn add(self, f: Field) -> Bool {
+    let size = size_of(f.name, f.value)
+    if size > self.capacity {
+      return false
+    }
+    self.make_room(size)
+    self.names.push(f.name)
+    self.values.push(f.value)
+    self.size += size
+    true
+  }
+}
+
+// ================================================================ reading
+
+// The headers of one message.
+type Section {
+  fields: List[Field]
+  // What they count for in the limit, and whether that was too much: then the rest wasn't
+  // read.
+  size: Int = 0
+  too_large: Bool = false
+}
+
+/*
+  Reads headers that need nothing but the table that everybody knows: nearly all do, and
+  then each request can be read without waiting for anybody. `none` when they need more.
+*/
+fn read_alone(data: Bytes, most: Int) -> Section?! {
+  if data.len() > 0 and data.byte(0) != 0 {
+    return none
+  }
+  read_with(data, Table(), 0, most)?
+}
+
+// How many entries have to be in the table before these headers can be read.
+fn needs(data: Bytes, table: Table, most_capacity: Int) -> Int! {
+  var b = Block(data)
+  let written = b.number(8)?
+  required(written, table.count(), most_capacity)
+}
+
+// The count is written in a circle, twice as large as the table can hold (4.5.1.1).
+private fn required(written: Int, count: Int, most_capacity: Int) -> Int! {
+  if written == 0 {
+    return 0
+  }
+  let most = most_capacity / ENTRY
+  let full = 2 * most
+  if written > full {
+    return foul(DECOMPRESSION_FAILED, "headers that count on more than the table holds")
+  }
+  let highest = count + most
+  let wrapped = highest / full * full
+  var n = wrapped + written - 1
+  if n > highest {
+    if n <= full {
+      return foul(DECOMPRESSION_FAILED, "headers that count on what can't be there")
+    }
+    n -= full
+  }
+  if n == 0 {
+    return foul(DECOMPRESSION_FAILED, "headers that count on nothing")
+  }
+  n
+}
+
+fn read_with(data: Bytes, table: Table, most_capacity: Int, most: Int) -> Section! {
+  var b = Block(data)
+  let written = b.number(8)?
+  let count = required(written, table.count(), most_capacity)?
+  if b.left() < 1 {
+    return foul(DECOMPRESSION_FAILED, "headers that are cut short")
+  }
+  let below = b.peek() >= 128
+  let delta = b.number(7)?
+  let base = below ? count - delta - 1 : count + delta
+  if base < 0 {
+    return foul(DECOMPRESSION_FAILED, "headers that begin before the table")
+  }
+
+  var out = Section([])
+  while b.left() > 0 {
+    let first = b.peek()
+    var f = Field("", "")
+    if first >= 128 {
+      // Name and value from a table.
+      let i = b.number(6)?
+      f = first & 64 != 0 ? fixed(i)? : entry(table, base - i - 1, count)?
+    } else if first >= 64 {
+      // The name from a table.
+      let i = b.number(4)?
+      let name = first & 16 != 0 ? fixed(i)?.name : entry(table, base - i - 1, count)?.name
+      let value = b.text(7, most)?
+      f = Field(name, value)
+    } else if first >= 32 {
+      let name = b.text(3, most)?
+      let value = b.text(7, most)?
+      f = Field(name, value)
+    } else if first >= 16 {
+      let i = b.number(4)?
+      f = entry(table, base + i, count)?
+    } else {
+      let i = b.number(3)?
+      let value = b.text(7, most)?
+      f = Field(entry(table, base + i, count)?.name, value)
+    }
+    out.size += size_of(f.name, f.value)
+    if out.size > most {
+      out.too_large = true
+      return out
+    }
+    out.fields.push(f)
+  }
+  out
+}
+
+private fn fixed(i: Int) -> Field! {
+  if i >= NAMES.len() {
+    return foul(DECOMPRESSION_FAILED, "a header {i} that no table has")
+  }
+  Field(NAMES[i], VALUES[i])
+}
+
+private fn entry(table: Table, number: Int, count: Int) -> Field! {
+  if number >= count or not table.has(number) {
+    return foul(DECOMPRESSION_FAILED, "a header {number} that the table doesn't have")
+  }
+  table.field(number)
+}
+
+/*
+  The side that reads: the table that the other side fills, and what to tell it. The other
+  side's instructions come on a stream of their own, and may be cut anywhere.
+*/
+type Decoder {
+  // The most that the other side may use of the table.
+  most: Int
+  table: Table = Table()
+  private rest: Bytes = "".to_bytes()
+  // What to send back, and how many entries the other side knows to be here.
+  private out: Lines = Lines()
+  private told: Int = 0
+
+  // Instructions for the table.
+  var fn instructions(self, data: Bytes) -> ! {
+    let all = self.rest.len() == 0 ? data : self.rest + data
+    var b = Block(all, 0, ENCODER_STREAM_ERROR)
+    var done = 0
+    while b.left() > 0 {
+      if not whole(all, done) {
+        // An instruction can't be longer than what the table holds.
+        if all.len() - done > self.most + 64 {
+          return foul(ENCODER_STREAM_ERROR, "an entry that is larger than the table")
+        }
+        break
+      }
+      self.one(b)?
+      done = end_of(all, done)
+      b.at = done
+    }
+    self.rest = all.slice(done, all.len())
+  }
+
+  private var fn one(self, block: Block) -> ! {
+    var b = block
+    let first = b.peek()
+    if first >= 128 {
+      let i = b.number(6)?
+      let name = first & 64 != 0 ? fixed_here(i)? : self.back(i)?.name
+      let value = b.text(7, self.most)?
+      return self.insert(Field(name, value))
+    }
+    if first >= 64 {
+      let name = b.text(5, self.most)?
+      let value = b.text(7, self.most)?
+      return self.insert(Field(name, value))
+    }
+    if first >= 32 {
+      let capacity = b.number(5)?
+      if capacity > self.most {
+        return foul(ENCODER_STREAM_ERROR, "a table that is larger than was allowed")
+      }
+      self.table.capacity = capacity
+      self.table.make_room(0)
+      return
+    }
+    let i = b.number(5)?
+    self.insert(self.back(i)?)
+  }
+
+  private var fn insert(self, f: Field) -> ! {
+    let fits = self.table.add(f)
+    if not fits {
+      return foul(ENCODER_STREAM_ERROR, "an entry that is larger than the table")
+    }
+  }
+
+  // The entry `i` before the newest.
+  private fn back(self, i: Int) -> Field! {
+    let number = self.table.count() - i - 1
+    if not self.table.has(number) {
+      return foul(ENCODER_STREAM_ERROR, "an entry that the table doesn't have")
+    }
+    self.table.field(number)
+  }
+
+  // The headers of the message on this stream, or `none`: what they need isn't here yet.
+  var fn section(self, stream: Int, data: Bytes, most: Int) -> Section?! {
+    let count = needs(data, self.table, self.most)?
+    if count > self.table.count() {
+      return none
+    }
+    let s = read_with(data, self.table, self.most, most)?
+    if count > 0 {
+      self.out.number(0x80, 7, stream)
+      self.told = count > self.told ? count : self.told
+    }
+    s
+  }
+
+  // Nobody will read this stream's headers any more.
+  var fn cancel(self, stream: Int) {
+    if self.most > 0 {
+      self.out.number(0x40, 6, stream)
+    }
+  }
+
+  // What to send to the other side now.
+  var fn take(self) -> Bytes {
+    if self.table.count() > self.told {
+      self.out.number(0, 6, self.table.count() - self.told)
+      self.told = self.table.count()
+    }
+    self.out.take()
+  }
+}
+
+private fn fixed_here(i: Int) -> String! {
+  if i >= NAMES.len() {
+    return foul(ENCODER_STREAM_ERROR, "a header {i} that no table has")
+  }
+  NAMES[i]
+}
+
+// Where the instruction ends that begins at `at`, or -1 when it isn't all there.
+private fn end_of(data: Bytes, at: Int) -> Int {
+  let first = data.byte(at)
+  if first >= 128 {
+    return past_text(data, past_number(data, at, 6), 7)
+  }
+  if first >= 64 {
+    return past_text(data, past_text(data, at, 5), 7)
+  }
+  past_number(data, at, 5)
+}
+
+private fn whole(data: Bytes, at: Int) -> Bool {
+  end_of(data, at) >= 0
+}
+
+private fn past_number(data: Bytes, at: Int, bits: Int) -> Int {
+  if at < 0 or at >= data.len() {
+    return -1
+  }
+  let top = (1 << bits) - 1
+  if data.byte(at) & top < top {
+    return at + 1
+  }
+  var i = at + 1
+  while i < data.len() {
+    // One that never ends is a mistake, which reading it says.
+    if data.byte(i) < 128 or i - at > 9 {
+      return i + 1
+    }
+    i += 1
+  }
+  -1
+}
+
+private fn past_text(data: Bytes, at: Int, bits: Int) -> Int {
+  let from = past_number(data, at, bits)
+  if from < 0 {
+    return -1
+  }
+  var b = Block(data, at)
+  let size = b.number(bits) catch _ { return from }
+  let end = from + size
+  end > data.len() ? -1 : end
+}
+
+// ================================================================ writing
+
+// Whether a header is somebody's secret: it goes into no table, here nor on the way
+// (7.1.3), where another visitor could find it out by trying.
+fn is_secret(name: String) -> Bool {
+  match name {
+    "authorization", "cookie", "set-cookie", "proxy-authorization" -> true
+    _ -> false
+  }
+}
+
+// Headers written with nothing but the table that everybody knows.
+fn write_alone(fields: List[Field]) -> Bytes {
+  var w = Lines([0, 0])
+  for f in fields {
+    w.known(f)
+  }
+  w.take()
+}
+
+// What a message that was sent counts on: the other side has to have read it before
+// these entries may go.
+private type Waiting {
+  required: Int
+  least: Int
+}
+
+/*
+  The side that writes, with a table that the other side keeps too.
+*/
+type Encoder {
+  // How many messages may wait for the table at the other side.
+  most_blocked: Int
+  table: Table = Table()
+  // The most that the table may hold there: how the count is written depends on it.
+  private most: Int = 0
+  // How many entries the other side is known to have.
+  private known: Int = 0
+  private waiting: Map[Int, List[Waiting]] = {}
+  private out: Lines = Lines()
+  private rest: Bytes = "".to_bytes()
+
+  // The other side lets it use so many bytes; this side wants to use at most `mine`.
+  var fn allow(self, theirs: Int, mine: Int) {
+    self.most = theirs
+    self.table.capacity = theirs < mine ? theirs : mine
+    if self.table.capacity > 0 {
+      self.out.number(0x20, 5, self.table.capacity)
+    }
+  }
+
+  // The headers of one message, and what goes into the table first is in `take`.
+  var fn section(self, stream: Int, fields: List[Field]) -> Bytes {
+    let may_wait = self.waiting.has(stream) or self.blocked() < self.most_blocked
+    let base = self.table.count()
+    var required = 0
+    var least = base
+    var w = Lines()
+    for f in fields {
+      if place_with(f.name, f.value) >= 0 or is_secret(f.name) {
+        w.known(f)
+        continue
+      }
+      var number = self.find(f)
+      if number < 0 and may_wait and self.can_add(f, least) {
+        self.insert(f)
+        number = self.table.count() - 1
+      }
+      if number < 0 or (number >= self.known and not may_wait) {
+        w.known(f)
+        continue
+      }
+      required = number + 1 > required ? number + 1 : required
+      least = number < least ? number : least
+      if number < base {
+        w.number(0x80, 6, base - number - 1)
+      } else {
+        w.number(0x10, 4, number - base)
+      }
+    }
+    if required == 0 {
+      var alone = Lines([0, 0])
+      alone.out.append(w.out)
+      return alone.take()
+    }
+
+    var list = self.waiting[stream] ?? []
+    list.push(Waiting(required, least))
+    self.waiting[stream] = list
+    let full = 2 * (self.most / ENTRY)
+    var head = Lines()
+    head.number(0, 8, required % full + 1)
+    if required > base {
+      head.number(0x80, 7, required - base - 1)
+    } else {
+      head.number(0, 7, base - required)
+    }
+    head.out.append(w.out)
+    head.take()
+  }
+
+  // An entry with exactly this, the newest one, or -1.
+  private fn find(self, f: Field) -> Int {
+    var i = self.table.names.len() - 1
+    while i >= 0 {
+      if self.table.values[i] == f.value and self.table.names[i] == f.name {
+        return self.table.gone + i
+      }
+      i -= 1
+    }
+    -1
+  }
+
+  // Whether there's room without taking out what a message still counts on, or what the
+  // other side may not have yet.
+  private fn can_add(self, f: Field, least: Int) -> Bool {
+    let size = size_of(f.name, f.value)
+    if size > self.table.capacity / 2 {
+      return false
+    }
+    var keep = least < self.known ? least : self.known
+    for list in self.waiting.values() {
+      for w in list {
+        keep = w.least < keep ? w.least : keep
+      }
+    }
+    var free = self.table.capacity - self.table.size
+    var i = 0
+    while free < size and i < self.table.names.len() and self.table.gone + i < keep {
+      free += size_of(self.table.names[i], self.table.values[i])
+      i += 1
+    }
+    free >= size
+  }
+
+  private var fn insert(self, f: Field) {
+    let place = place_of(f.name)
+    if place >= 0 {
+      self.out.number(0xC0, 6, place)
+    } else {
+      self.out.text(0x40, 5, f.name)
+    }
+    self.out.text(0, 7, f.value)
+    let _ = self.table.add(f)
+  }
+
+  // How many messages may be waiting for the table now.
+  fn blocked(self) -> Int {
+    var count = 0
+    for list in self.waiting.values() {
+      for w in list {
+        if w.required > self.known {
+          count += 1
+          break
+        }
+      }
+    }
+    count
+  }
+
+  // What the other side says about its table.
+  var fn answers(self, data: Bytes) -> ! {
+    let all = self.rest.len() == 0 ? data : self.rest + data
+    var at = 0
+    while at < all.len() {
+      let first = all.byte(at)
+      let bits = first >= 128 ? 7 : 6
+      let end = past_number(all, at, bits)
+      if end < 0 {
+        break
+      }
+      var b = Block(all, at, DECODER_STREAM_ERROR)
+      let n = b.number(bits)?
+      if first >= 128 {
+        self.read_there(n)?
+      } else if first >= 64 {
+        self.waiting.remove(n)
+      } else {
+        if n == 0 or self.known + n > self.table.count() {
+          return foul(DECODER_STREAM_ERROR, "more entries than were sent")
+        }
+        self.known += n
+      }
+      at = end
+    }
+    self.rest = all.slice(at, all.len())
+  }
+
+  private var fn read_there(self, stream: Int) -> ! {
+    var list = self.waiting[stream] ?? []
+    if list.len() == 0 {
+      return foul(DECODER_STREAM_ERROR, "an answer about headers that were never sent")
+    }
+    let w = list[0]
+    list.remove_at(0)
+    if list.len() == 0 {
+      self.waiting.remove(stream)
+    } else {
+      self.waiting[stream] = list
+    }
+    self.known = w.required > self.known ? w.required : self.known
+  }
+
+  // Instructions for the other side's table, to be sent before the headers.
+  var fn take(self) -> Bytes {
+    self.out.take()
+  }
+}

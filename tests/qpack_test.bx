@@ -1,0 +1,318 @@
+/*
+  Headers in few bytes: the examples of RFC 9204, appendix B, texts in the Huffman code,
+  and two sides that keep a table together.
+*/
+
+import h3.codes
+import h3.huffman
+import h3.qpack.{Field}
+import h3.tables
+import wire.hex.{unhex}
+import wire.reading.{nothing}
+
+private fn code_of(f: fn() -> !) -> Int {
+  match f() {
+    ok -> 0
+    err(e) -> codes.h3_code(e) ?? -1
+  }
+}
+
+// ================================================================ the RFC's examples
+
+fn test_the_examples() -> ! {
+  // B.1
+  let one = qpack.read_alone(unhex("0000 510b 2f69 6e64 6578 2e68 746d 6c"), 1_000)? ?? panic("alone")
+  assert_eq(one.fields, [Field(":path", "/index.html")])
+
+  // B.2
+  var d = qpack.Decoder(220)
+  let second = unhex("0381 10 11")
+  match qpack.read_alone(second, 1_000)? {
+    some(_) -> panic("it needs the table")
+    none -> {}
+  }
+  match d.section(4, second, 1_000)? {
+    some(_) -> panic("the table is empty")
+    none -> {}
+  }
+  d.instructions(unhex("3fbd01 c00f 7777 772e 6578 616d 706c 652e 636f 6d c10c 2f73 616d 706c 652f 7061 7468"))
+  assert_eq(d.table.size, 106)
+  let s = d.section(4, second, 1_000)
+  assert_eq((s ?? panic("it's there")).fields, [Field(":authority", "www.example.com"), Field(":path", "/sample/path")])
+  let said = d.take()
+  assert_eq(said, unhex("84"))
+
+  // B.3, in two halves
+  d.instructions(unhex("4a63 7573 746f 6d2d 6b65"))
+  d.instructions(unhex("790c 6375 7374 6f6d 2d76 616c 7565"))
+  assert_eq(d.table.size, 160)
+  let more = d.take()
+  assert_eq(more, unhex("01"))
+
+  // B.4
+  let fourth = unhex("0500 80 c1 81")
+  match d.section(8, fourth, 1_000)? {
+    some(_) -> panic("not yet")
+    none -> {}
+  }
+  d.cancel(8)
+  let given_up = d.take()
+  assert_eq(given_up, unhex("48"))
+  d.instructions(unhex("02"))
+  assert_eq(d.table.size, 217)
+  let late = d.section(8, fourth, 1_000)
+  assert_eq((late ?? panic("it's there")).fields, [Field(":authority", "www.example.com"), Field(":path", "/"), Field("custom-key", "custom-value")])
+
+  // B.5
+  d.instructions(unhex("810d 6375 7374 6f6d 2d76 616c 7565 32"))
+  assert_eq(d.table.size, 215)
+  assert_eq(d.table.gone, 1)
+}
+
+// ================================================================ text
+
+fn test_huffman() -> ! {
+  // RFC 7541, C.4 and C.6.
+  assert_eq(huffman.encode("www.example.com".to_bytes()).to_bytes(), unhex("f1e3 c2e5 f23a 6ba0 ab90 f4ff"))
+  assert_eq(huffman.encode("Mon, 21 Oct 2013 20:13:21 GMT".to_bytes()).to_bytes(), unhex("d07a be94 1054 d444 a820 0595 040b 8166 e082 a62d 1bff"))
+
+  // Every byte, alone and between others.
+  var all: List[Byte] = []
+  for c in 0..256 {
+    let one = Bytes.from_list([c]) ?? nothing()
+    for text in [one, "a".to_bytes() + one, one + "Québec".to_bytes(), one + one + one] {
+      let coded = huffman.encode(text)
+      assert_eq(coded.len(), huffman.encoded_size(text))
+      assert_eq(huffman.decode(coded.to_bytes(), 100)?.to_bytes(), text)
+    }
+    all.push(c)
+  }
+  let whole = all.to_bytes()
+  assert_eq(huffman.decode(huffman.encode(whole).to_bytes(), 256)?.to_bytes(), whole)
+  assert_eq(huffman.decode(nothing(), 0)?.len(), 0)
+
+  // Too long, filled with zeros, filled with too much, the end's own code, and cut short.
+  assert_eq(code_of(fn() -> ! { let _ = huffman.decode(huffman.encode(whole).to_bytes(), 255)? }), codes.DECOMPRESSION_FAILED)
+  for bad in ["f1e3 c2e5 f23a 6ba0 ab90 f4fe", "18", "ff", "f8ff ff", "ffff ffff", "ffff fffc"] {
+    match huffman.decode(unhex(bad), 100) {
+      ok(text) -> panic("{bad} is {text.to_bytes().hex()}")
+      err(e) -> assert_eq(codes.h3_code(e) ?? 0, codes.DECOMPRESSION_FAILED)
+    }
+  }
+}
+
+// ================================================================ the table that everybody knows
+
+fn test_the_static_table() -> ! {
+  for i, name in tables.NAMES {
+    let f = Field(name, tables.VALUES[i])
+    assert_eq(tables.place_with(f.name, f.value), i)
+    assert_eq(tables.place_with(f.name, "maple"), -1)
+    let place = tables.place_of(name)
+    assert(place >= 0 and tables.NAMES[place] == name, name)
+    let got = qpack.read_alone(qpack.write_alone([f, Field(name, "maple")]), 1_000)? ?? panic("alone")
+    assert_eq(got.fields, [f, Field(name, "maple")])
+  }
+  assert_eq(tables.place_of("x-maple"), -1)
+  assert_eq(tables.place_with("x-maple", ""), -1)
+}
+
+// ================================================================ both sides
+
+private fn dice(n: Int) -> Int {
+  ((n * 1_103_515_245 + 12_345) >> 8) & 0xFFFF
+}
+
+fn test_without_a_table() -> ! {
+  let fields = [
+    Field(":method", "GET"),
+    Field(":status", "418"),
+    Field("authorization", "Bearer maple"),
+    Field("x-ville", "Montréal"),
+    Field("cookie", "a=1"),
+    Field("x", ""),
+    Field("content-type", "text/html; charset=utf-8"),
+    Field("x-long", "0123456789".repeat(100)),
+  ]
+  let written = qpack.write_alone(fields)
+  let got = qpack.read_alone(written, 10_000)? ?? panic("alone")
+  assert_eq(got.fields, fields)
+
+  // Secrets are marked as such, for whoever passes them on.
+  assert_eq(qpack.write_alone([fields[2]]).slice(0, 4), unhex("0000 7f45"))
+  assert_eq(qpack.write_alone([Field("proxy-authorization", "x")]).byte(2) & 0xF0, 0x30)
+
+  // More than was allowed isn't kept.
+  let half = qpack.read_alone(written, 300)? ?? panic("alone")
+  assert(half.too_large, "it's too large")
+  assert(half.fields.len() < fields.len(), "the rest wasn't read")
+}
+
+fn test_two_sides_with_a_table() -> ! {
+  for luck in 0..20 {
+    var e = qpack.Encoder(luck % 4 == 0 ? 0 : 5)
+    var d = qpack.Decoder(luck % 3 == 0 ? 300 : 4_096)
+    e.allow(d.most, luck % 5 == 0 ? 200 : 4_096)
+    var on_way: List[Bytes] = []
+    var blocked: List[Int] = []
+    var written: Map[Int, Bytes] = {}
+    var sent: Map[Int, List[Field]] = {}
+    var n = luck * 7_919
+    for stream in 0..200 {
+      n = dice(n + stream)
+      let fields = [
+        Field(":path", "/orders/{n % 7}"),
+        Field("user-agent", "till {n % 3}, Montréal"),
+        Field("x-city-{n % 5}", "Laval {n % 11}"),
+        Field("authorization", "Bearer {n}"),
+        Field("x-new-{stream}", "{n}"),
+      ]
+      let head = e.section(stream, fields)
+      written[stream] = head
+      sent[stream] = fields
+      let told = e.take()
+      if told.len() > 0 {
+        on_way.push(told)
+      }
+
+      // The table's stream comes later than the headers, now and then in pieces.
+      if n % 3 == 0 {
+        for piece in on_way {
+          let cut = n % piece.len()
+          d.instructions(piece.slice(0, cut))
+          d.instructions(piece.slice(cut, piece.len()))
+        }
+        on_way = []
+      }
+
+      blocked.push(stream)
+      let all = blocked
+      blocked = []
+      for one in all {
+        if n % 17 == 0 {
+          d.cancel(one)
+          continue
+        }
+        let got = d.section(one, written[one] ?? nothing(), 10_000)
+        match got {
+          some(s) -> assert_eq(s.fields, sent[one] ?? [])
+          none -> blocked.push(one)
+        }
+      }
+      let answer = d.take()
+      let cut = n % (answer.len() + 1)
+      e.answers(answer.slice(0, cut))
+      e.answers(answer.slice(cut, answer.len()))
+      assert(e.blocked() <= 5, "{e.blocked()} wait")
+    }
+    assert(blocked.len() <= 5, "{blocked.len()}")
+    if luck == 1 {
+      assert(e.table.gone > 0 and e.table.size <= 4_096, "it was full")
+    }
+  }
+}
+
+fn test_a_table_saves_bytes() -> ! {
+  var e = qpack.Encoder(16)
+  e.allow(4_096, 4_096)
+  let fields = [Field(":path", "/orders/today"), Field("user-agent", "till 4, Montreal"), Field("x-shop", "Rue Saint-Denis")]
+  let first = e.section(0, fields)
+  let again = e.section(4, fields)
+  assert(first.len() < 10 and again.len() < 10, "{first.len()} {again.len()}")
+  assert(qpack.write_alone(fields).len() > 40, "without it")
+
+  // What would fill half of the table stays out of it.
+  let large = e.section(8, [Field("x-large", "0123456789".repeat(250))])
+  assert(large.len() > 1_000, "{large.len()}")
+
+  // Two messages on one stream are answered one after the other.
+  let _ = e.section(4, fields)
+  e.answers(unhex("84 84"))
+  assert(not e.waiting.has(4) and e.waiting.has(0), "only that one")
+}
+
+// ================================================================ what makes no sense
+
+fn test_headers_that_make_no_sense() -> ! {
+  var d = qpack.Decoder(220)
+  d.instructions(unhex("3fbd01 4a63 7573 746f 6d2d 6b65 790c 6375 7374 6f6d 2d76 616c 7565"))
+  let table = d.table
+  for bad in [
+    "",
+    "00",
+    "0000 ff24",
+    "0000 5f55 00",
+    "0000 51",
+    "0000 5105 2f",
+    "0000 2f",
+    "0000 80",
+    "0200 81",
+    "0280 80",
+    "02ff ffff ffff ffff ffff ffff 80",
+    "0201 11",
+    "0201 05",
+    "0a00 80",
+    "0100 80",
+    "0205 80",
+    "0281 80",
+    "0200 11",
+    "0f00 80",
+    "0500 80",
+    "0e00 80",
+    "00ff ffff ffff ffff ffff ffff ffff",
+    "0000 5183 ffff ffff",
+  ] {
+    match qpack.read_with(unhex(bad), table, 220, 1_000) {
+      ok(s) -> panic("{bad}: {s.fields.len()}")
+      err(e) -> assert_eq(codes.h3_code(e) ?? 0, codes.DECOMPRESSION_FAILED)
+    }
+  }
+  // The name of an entry behind the base.
+  assert_eq(qpack.read_with(unhex("0280 00 0161"), table, 220, 1_000)?.fields, [Field("custom-key", "a")])
+
+  // A text longer than all headers may be.
+  assert_eq(code_of(fn() -> ! { let _ = qpack.read_with(qpack.write_alone([Field("x", "|".repeat(50))]), table, 220, 20)? }), codes.DECOMPRESSION_FAILED)
+  assert_eq(code_of(fn() -> ! { let _ = qpack.read_with(qpack.write_alone([Field("x", "a".repeat(50))]), table, 220, 20)? }), codes.DECOMPRESSION_FAILED)
+}
+
+fn test_instructions_that_make_no_sense() {
+  for bad in [
+    "3fbe01",
+    "c00f 7777 772e 6578 616d 706c 652e 636f 6d",
+    "3f05 c00f 7777 772e 6578 616d 706c 652e 636f 6d",
+    "ff24 0161",
+    "80 0161",
+    "05",
+    "3f05 4161 0561 6263 6465",
+    "1fff ffff ffff ffff ffff ffff ffff",
+  ] {
+    var d = qpack.Decoder(220)
+    match d.instructions(unhex(bad)) {
+      ok -> panic(bad)
+      err(e) -> assert_eq(codes.h3_code(e) ?? 0, codes.ENCODER_STREAM_ERROR)
+    }
+  }
+
+  // One that promises much more than the table holds isn't waited for.
+  var d = qpack.Decoder(220)
+  match d.instructions(unhex("3fbd01 c0 7fff7f") + "a".repeat(300).to_bytes()) {
+    ok -> panic("it's kept")
+    err(e) -> assert_eq(codes.h3_code(e) ?? 0, codes.ENCODER_STREAM_ERROR)
+  }
+
+  // Without a table there is nothing to give up either.
+  d = qpack.Decoder(0)
+  d.cancel(4)
+  let said = d.take()
+  assert_eq(said, nothing())
+}
+
+fn test_answers_that_make_no_sense() {
+  for bad in ["84", "00", "01", "3fff ffff ffff ffff ffff ffff"] {
+    var e = qpack.Encoder(5)
+    match e.answers(unhex(bad)) {
+      ok -> panic(bad)
+      err(x) -> assert_eq(codes.h3_code(x) ?? 0, codes.DECODER_STREAM_ERROR)
+    }
+  }
+}

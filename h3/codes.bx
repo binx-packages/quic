@@ -1,0 +1,45 @@
+/*
+  h3/codes.bx: the numbers HTTP/3 has for what went wrong (RFC 9114, 8.1; RFC 9204, 6;
+  RFC 9297, 5.2). A failure carries its number, and whether it ends the whole connection or only one
+  request.
+*/
+
+let DATAGRAM_ERROR = 0x33
+let NO_ERROR = 0x100
+let GENERAL_PROTOCOL_ERROR = 0x101
+let INTERNAL_ERROR = 0x102
+let STREAM_CREATION_ERROR = 0x103
+let CLOSED_CRITICAL_STREAM = 0x104
+let FRAME_UNEXPECTED = 0x105
+let FRAME_ERROR = 0x106
+let EXCESSIVE_LOAD = 0x107
+let ID_ERROR = 0x108
+let SETTINGS_ERROR = 0x109
+let MISSING_SETTINGS = 0x10A
+let REQUEST_REJECTED = 0x10B
+let REQUEST_CANCELLED = 0x10C
+let REQUEST_INCOMPLETE = 0x10D
+let MESSAGE_ERROR = 0x10E
+let CONNECT_ERROR = 0x10F
+let DECOMPRESSION_FAILED = 0x200
+let ENCODER_STREAM_ERROR = 0x201
+let DECODER_STREAM_ERROR = 0x202
+
+// What ends the connection.
+fn foul(code: Int, why: String) -> Error {
+  Invalid(why, {"h3": "{code}"})
+}
+
+// What ends only this request.
+fn wrong(code: Int, why: String) -> Error {
+  Invalid(why, {"h3": "{code}", "h3_only": "yes"})
+}
+
+fn is_only_here(e: Error) -> Bool {
+  (e.fields["h3_only"] ?? "") != ""
+}
+
+// The number that a failure carries, or none: then it's something of the connection's.
+fn h3_code(e: Error) -> Int? {
+  (e.fields["h3"] ?? "").to_int()
+}
