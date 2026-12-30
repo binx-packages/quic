@@ -4,6 +4,8 @@
 
     side serve PORT FOLDER [retry] [ask]      a server; the certificates are in FOLDER
     side client PORT FOLDER [2] [cert]        a client that says how each step went
+    side serve-web PORT FOLDER                the same for HTTP/3
+    side web PORT FOLDER [few]
     side papers FOLDER                        makes the certificates
     side relay PORT TO [bad]                  passes packets on, `bad`: loses, doubles
                                               and swaps some of them
@@ -13,7 +15,9 @@ import crypto
 import fs
 import net
 import os
+import pages
 import quic
+import steps.{attempt}
 import x509
 
 private fn settings() -> quic.Settings {
@@ -27,6 +31,8 @@ fn main() -> ! {
     "papers" -> papers(args[1])
     "serve" -> serve(port, args[2], args)
     "client" -> client(port, args[2], args)
+    "serve-web" -> pages.serve(port, quic.identity_files("{args[2]}/server.pem", "{args[2]}/server.key")?)
+    "web" -> pages.client(port, root(args[2])?, args.contains("few"))
     "relay" -> relay(port, args[2].to_int() ?? 0, args.contains("bad"))
     _ -> panic("what is \"{args[0]}\"?")
   }
@@ -112,13 +118,6 @@ private fn answer(c: quic.Conn, s: quic.Stream) {
 }
 
 // ================================================================ the client
-
-private fn attempt(name: String, f: fn() -> !) {
-  match f() {
-    ok -> print("ok {name}")
-    err(e) -> print("FAILED {name}: {e.message}")
-  }
-}
 
 private fn send(s: quic.Stream, data: Bytes) {
   s.write_last(data) catch _ {}

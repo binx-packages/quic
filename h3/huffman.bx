@@ -3,7 +3,7 @@
   characters of headers take 5 to 8 bits instead of 8.
 */
 
-import h3.codes.{DECOMPRESSION_FAILED, foul}
+import h3.codes.{DECOMPRESSION_FAILED, foul, too_long}
 import h3.tables.{CODES, COUNTS, FAST, FIRSTS, PLACES, SIZES, SYMBOLS}
 
 // How many bytes `encode` makes.
@@ -66,7 +66,7 @@ fn decode(data: Bytes, most: Int) -> List[Byte]! {
       bits -= slow & 31
     }
     if out.len() > most {
-      return foul(DECOMPRESSION_FAILED, "a text that is longer than it may be")
+      return too_long(DECOMPRESSION_FAILED)
     }
   }
 

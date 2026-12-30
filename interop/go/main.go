@@ -312,6 +312,14 @@ func client() {
 
 func main() {
 	flag.Parse()
+	switch flag.Arg(0) {
+	case "serve-web":
+		serveWeb()
+		return
+	case "web":
+		webClient()
+		return
+	}
 	if *ca != "" && flag.Arg(0) != "serve" {
 		client()
 	} else {

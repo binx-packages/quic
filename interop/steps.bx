@@ -1,0 +1,10 @@
+/*
+  interop/steps.bx: tries one thing, and says how it went.
+*/
+
+fn attempt(name: String, f: fn() -> !) {
+  match f() {
+    ok -> print("ok {name}")
+    err(e) -> print("FAILED {name}: {e.message}")
+  }
+}

@@ -146,20 +146,21 @@ type OpenWeb {
   }
 
   private fn once(self, a: Ask, unpacks: Bool) -> http.Response! {
-    let e = match self.try_once(a, unpacks, false) {
+    let x = self.ask(a, false, a.body.len() <= flow.TOGETHER)?
+    let e = match self.finish(x, a, unpacks) {
       ok(r) -> return r
       err(e) -> e
     }
-    // It never looked at this one, or the connection had ended meanwhile.
-    let unseen = codes.is_rejected(e) or (codes.is_lost(e) and fields.is_safe(a.method))
+    // The server never looked at this one, or a kept connection had ended meanwhile.
+    let was_kept = x.flow.stream.id > 0
+    let unseen = codes.is_rejected(e) or (was_kept and codes.is_lost(e) and fields.is_safe(a.method))
     if not unseen {
       return e
     }
-    self.try_once(a, unpacks, true)?
+    self.finish(self.ask(a, true, a.body.len() <= flow.TOGETHER)?, a, unpacks)?
   }
 
-  private fn try_once(self, a: Ask, unpacks: Bool, fresh: Bool) -> http.Response! {
-    let x = self.ask(a, fresh, a.body.len() <= flow.TOGETHER)?
+  private fn finish(self, x: Exchange, a: Ask, unpacks: Bool) -> http.Response! {
     if a.body.len() > flow.TOGETHER {
       // The server may answer before it has read all of it.
       spawn send_body(x, a.body)
@@ -188,9 +189,11 @@ type OpenWeb {
       let head = x.answer()
       let first = x.read()
       x.close()
+
+    An `Ask` with a `body` is already whole: only its answer comes in pieces then.
   */
   fn open(self, a: Ask) -> Exchange! {
-    self.ask(a, false, false)?
+    self.ask(a, false, a.body.len() > 0)?
   }
 
   private fn ask(self, a: Ask, fresh: Bool, whole: Bool) -> Exchange! {
@@ -315,7 +318,7 @@ type Talk {
   link: Link
 
   fn open(self, a: Ask) -> Exchange! {
-    begin(self.link, self.web, a, url.parse(a.url)?, false)?
+    begin(self.link, self.web, a, url.parse(a.url)?, a.body.len() > 0)?
   }
 
   // Whether the server speaks CONNECT for other protocols, and takes datagrams: waits until
@@ -392,12 +395,26 @@ type Exchange {
 
   // The next piece of the body, `none` at its end.
   fn read(self) -> Bytes?! {
-    self.flow.read(262_144, self.web.body_time)?
+    let piece = self.flow.read(262_144, self.web.body_time)?
+    match piece {
+      some(_) -> {}
+      none -> self.over()
+    }
+    piece
   }
 
   // All of it, or a failure when it's more than `limit` bytes.
   fn read_all(self, limit: Int) -> Bytes! {
-    self.flow.read_all(limit, self.web.body_time)?
+    let all = self.flow.read_all(limit, self.web.body_time)?
+    self.over()
+    all
+  }
+
+  // Its connection may be closed now, as far as this request matters.
+  private fn over(self) {
+    if self.running.swap(1, 0) {
+      let _ = self.flow.link.running.add(-1)
+    }
   }
 
   // The headers after the body, once it was read to its end.
@@ -440,9 +457,7 @@ type Exchange {
   fn close(self) {
     self.flow.stream.stop(codes.REQUEST_CANCELLED) catch _ {}
     self.flow.done()
-    if self.running.swap(1, 0) {
-      let _ = self.flow.link.running.add(-1)
-    }
+    self.over()
   }
 
   // Gives it up, in both directions.
@@ -464,7 +479,7 @@ private fn begin(l: Link, w: Web, a: Ask, u: url.Url, whole: Bool) -> Exchange! 
   if a.protocol != "" and not l.terms(w.answer_time)?.connect {
     return Invalid("the server doesn't speak other protocols after a CONNECT")
   }
-  if whole and (a.body.len() > 0 or needs_length(a.method)) and not has(a.headers, "content-length") {
+  if (a.body.len() > 0 or (whole and needs_length(a.method))) and not has(a.headers, "content-length") {
     asked.headers.push(http.Header("content-length", "{a.body.len()}"))
   }
   let all = fields.write_request(asked)?

@@ -8,7 +8,7 @@
   (`compress`).
 */
 
-import h3.codes.{DECODER_STREAM_ERROR, DECOMPRESSION_FAILED, ENCODER_STREAM_ERROR, foul}
+import h3.codes.{DECODER_STREAM_ERROR, DECOMPRESSION_FAILED, ENCODER_STREAM_ERROR, foul, too_long}
 import h3.huffman
 import h3.tables.{NAMES, place_of, place_with, VALUES}
 
@@ -88,7 +88,7 @@ type Block {
       return huffman.decode(raw, most)?.to_bytes().to_string_lossy()
     }
     if size > most {
-      return foul(self.code, "a text that is longer than it may be")
+      return too_long(self.code)
     }
     raw.to_string_lossy()
   }
@@ -261,6 +261,15 @@ private fn required(written: Int, count: Int, most_capacity: Int) -> Int! {
 }
 
 fn read_with(data: Bytes, table: Table, most_capacity: Int, most: Int) -> Section! {
+  read_fields(data, table, most_capacity, most) catch e {
+    if e.fields.has("too_long") {
+      return Section([], most + 1, true)
+    }
+    return e
+  }
+}
+
+private fn read_fields(data: Bytes, table: Table, most_capacity: Int, most: Int) -> Section! {
   var b = Block(data)
   let written = b.number(8)?
   let count = required(written, table.count(), most_capacity)?
@@ -691,4 +700,13 @@ type Encoder {
   var fn take(self) -> Bytes {
     self.out.take()
   }
+}
+
+// What headers count for, together (RFC 9114, 4.2.2).
+fn size_of_all(fields: List[Field]) -> Int {
+  var sum = 0
+  for f in fields {
+    sum += size_of(f.name, f.value)
+  }
+  sum
 }

@@ -31,6 +31,9 @@ serve() { # program port options
   p=$2
   case $1 in
   binx) exec "$keep/binx-side" serve "$2" "$dir" $3 ;;
+  binx-web) exec "$keep/binx-side" serve-web "$2" "$dir" ;;
+  go-web) exec "$keep/go-side" -port "$2" -cert "$dir/server.pem" -key "$dir/server.key" serve-web ;;
+  rust-web) exec "$keep/rust-side" serve-web "port=$2" "cert=$dir/server.pem" "key=$dir/server-ring.key" ;;
   go) o=; for x in $3; do o="$o -$x"; done; [ "$3" != 2 ] || o="-version 2"
       exec "$keep/go-side" -port "$2" -cert "$dir/server.pem" -key "$dir/server.key" -ca "$dir/ca.pem" $o serve ;;
   rust) o=; for x in $3; do o="$o $x"; done
@@ -41,6 +44,10 @@ serve() { # program port options
 client() { # program port options
   case $1 in
   binx) "$keep/binx-side" client "$2" "$dir" $3 ;;
+  # h3 has no answers before the answer, and no protocols of one's own.
+  binx-web) "$keep/binx-side" web "$2" "$dir" $3 ;;
+  go-web) "$keep/go-side" -port "$2" -ca "$dir/ca.pem" web ;;
+  rust-web) "$keep/rust-side" web "port=$2" "ca=$dir/ca.pem" ;;
   go) o=; [ "$3" != 2 ] || o="-version 2"; [ "$3" != cert ] || o="-cert $dir/client.pem -key $dir/client.key"
       "$keep/go-side" -port "$2" -ca "$dir/ca.pem" $o ;;
   rust) o=; [ "$3" != 2 ] || o=version=2; [ "$3" != cert ] || o="cert=$dir/client.pem key=$dir/client-ring.key" 2>/dev/null
@@ -59,6 +66,7 @@ wait_for() { # file
 port=${PORT:-21800}
 all=$dir/all.txt
 turn() { # client server name server-options client-options network
+  case ${ONLY:-}$1 in web*-web) ;; web*) return 0 ;; esac
   port=$((port + 2))
   serve "$2" $port "$4" > "$dir/serve.txt" 2>&1 &
   a=$!; running="$running $a"
@@ -80,6 +88,7 @@ turn() { # client server name server-options client-options network
   wait $a $b 2>/dev/null || true
 }
 
+# ONLY=web tries only HTTP/3.
 for other in ${OTHERS:-go rust}; do
   for pair in "binx $other" "$other binx"; do
     set -- $pair
@@ -90,6 +99,9 @@ for other in ${OTHERS:-go rust}; do
     v=; [ "$2" != go ] || v=2
     [ "$other" = rust ] || turn "$1" "$2" "version 2" "$v" "2" ""
     turn "$1" "$2" "a bad network" "" "" bad
+    few=; [ "$2" != rust ] || few=few
+    turn "$1-web" "$2-web" "HTTP/3" "" "$few" ""
+    turn "$1-web" "$2-web" "HTTP/3, a bad network" "" "$few" bad
   done
 done
 echo

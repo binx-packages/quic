@@ -165,16 +165,24 @@ fn serve_with(port: Int, cert_file: String, key_file: String, server: Server, s:
   }
   var udp = server
   udp.identities.push(identity_files(cert_file, key_file)?)
-  let open = site(port, udp, s)?
+  let tcp = fn(all: fn(http.Request) -> http.Response) -> ! { http.serve_tls_with(port, cert_file, key_file, all, shutdown)? }
   let seconds = match shutdown {
     Graceful(n) -> n
     Immediate -> 0
   }
-  http.serve_tls_with(port, cert_file, key_file, open.announced(handler), shutdown) catch e {
-    open.stop(0)
-    return e
-  }
+  together(Place(port: port), udp, s, handler, seconds, tcp)?
+}
+
+// HTTP/3 beside a server over TCP, for as long as that one runs.
+private fn together(place: Place, server: Server, s: Site, handler: fn(http.Request) -> http.Response, seconds: Int, tcp: fn(fn(http.Request) -> http.Response) -> !) -> ! {
+  let open = site_at(place, server, s)?
+  var trouble: Error? = none
+  tcp(open.announced(handler)) catch e { trouble = e }
   open.stop(seconds)
+  match trouble {
+    some(e) -> return e
+    none -> {}
+  }
 }
 
 // Answers the requests of one connection, that some other endpoint accepted, until it's
@@ -553,7 +561,13 @@ private fn respond(f: Flow, site: Site, method: String, r: http.Response) -> ! {
   }
   var says_length = false
   for h in r.headers {
-    says_length = says_length or h.name.lower() == "content-length"
+    // The length is counted here; an answer to HEAD may say one of its own.
+    if h.name.lower() == "content-length" {
+      if r.body.len() > 0 {
+        continue
+      }
+      says_length = true
+    }
     headers.push(http.Header(h.name, clean(h.value)))
   }
 

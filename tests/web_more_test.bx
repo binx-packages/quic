@@ -1,0 +1,346 @@
+/*
+  tests/web_more_test.bx: what else HTTP/3 carries: other protocols after a CONNECT,
+  datagrams, capsules, streams of other kinds; and how connections begin and end.
+*/
+
+import h3.codes
+import http
+import quic
+import tests.kit.{Papers}
+import time
+import wire.hex.{unhex}
+
+private fn local() -> quic.Place {
+  quic.Place(address: "127.0.0.1")
+}
+
+private fn server(p: Papers) -> quic.Server! {
+  quic.Server(identities: [p.server(["shop.example"])?])
+}
+
+private fn visitor(p: Papers) -> quic.Client {
+  quic.Client(roots: [p.root], name: "shop.example")
+}
+
+private fn why[T](what: T!) -> String {
+  match what {
+    ok(_) -> "it worked"
+    err(e) -> e.message
+  }
+}
+
+// ================================================================ other protocols
+
+// Says what it hears back, by datagrams, capsules or plain bytes.
+private fn parrot(r: quic.Incoming) {
+  parrot_it(r) catch _ {}
+}
+
+private fn parrot_it(r: quic.Incoming) -> ! {
+  r.start(200, [])
+  match r.protocol {
+    "datagrams" -> while true {
+      let data = r.receive_message(5_000)
+      match data {
+        some(d) -> r.send_message("back: ".to_bytes() + d)
+        none -> return
+      }
+    }
+    "capsules" -> while true {
+      let c = r.receive_capsule(1_000)
+      match c {
+        some(one) -> r.send_capsule(quic.Capsule(one.kind + 1, one.data))
+        none -> return
+      }
+    }
+    _ -> {
+      assert_eq(r.stream().id, 0)
+      assert(r.connection().is_server)
+      while true {
+        let data = r.read()
+        match data {
+          some(d) -> r.write(d)
+          none -> return
+        }
+      }
+    }
+  }
+}
+
+fn test_other_protocols() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), server(p)?, quic.Site(incoming: parrot, connect: true, datagrams: true))
+  let web = quic.web(quic.Web(client: visitor(p), datagrams: true))
+  let at = "https://127.0.0.1:{site.port}/talk"
+
+  let plain = web.open(quic.Ask("CONNECT", at, protocol: "echo"))
+  assert_eq(plain.answer()?.code, 200)
+  plain.write_text("bonjour")
+  assert_eq((plain.read()? ?? "".to_bytes()).to_string(), "bonjour")
+  assert(not plain.connection().is_server and plain.stream().id == 0)
+  plain.finish()
+  let end = plain.read()
+  assert_eq(end, none)
+  plain.close()
+
+  let d = web.open(quic.Ask("CONNECT", at, protocol: "datagrams"))
+  assert_eq(d.answer()?.code, 200)
+  d.send_message("one".to_bytes())
+  let back = d.receive_message(3_000)
+  assert_eq((back ?? "".to_bytes()).to_string(), "back: one")
+  let nothing_more = d.receive_message(50)
+  assert_eq(nothing_more, none)
+
+  let c = web.open(quic.Ask("CONNECT", at, protocol: "capsules"))
+  c.send_capsule(quic.Capsule(5, "a".to_bytes()))
+  // Two at once, and one in two parts.
+  c.write(unhex("0701620801"))
+  c.write(unhex("63"))
+  assert_eq(c.answer()?.code, 200)
+  for want in [quic.Capsule(6, "a".to_bytes()), quic.Capsule(8, "b".to_bytes()), quic.Capsule(9, "c".to_bytes())] {
+    let one = c.receive_capsule(100)
+    assert_eq(one, want)
+  }
+  c.finish()
+  let last = c.receive_capsule(100)
+  assert_eq(last, none)
+  c.close()
+
+  // Too large, and cut short.
+  let large = web.open(quic.Ask("CONNECT", at, protocol: "capsules"))
+  large.write(unhex("05 4401"))
+  assert_eq(large.answer()?.code, 200)
+  match large.receive_capsule(100) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(quic.app_code(e), codes.EXCESSIVE_LOAD)
+  }
+  let short = web.open(quic.Ask("CONNECT", at, protocol: "capsules"))
+  short.write(unhex("05 05 61"))
+  short.finish()
+  assert_eq(short.answer()?.code, 200)
+  match short.receive_capsule(100) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(quic.app_code(e), codes.MESSAGE_ERROR)
+  }
+
+  // Datagrams that wait for ever end with the connection.
+  let left: Channel[Bool] = channel()
+  spawn wait_for_messages(d, left)
+  web.close()
+  assert_eq(left.receive(), true)
+  site.stop(1)
+}
+
+private fn wait_for_messages(x: quic.Exchange, left: Channel[Bool]) {
+  let got = x.receive_message(0) catch _ { none }
+  match got {
+    some(_) -> left.send(false)
+    none -> left.send(true)
+  }
+}
+
+fn test_what_isn_t_allowed() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), server(p)?, quic.Site(incoming: parrot))
+  let web = quic.web(quic.Web(client: visitor(p)))
+  let at = "https://127.0.0.1:{site.port}"
+  assert_eq(why(web.open(quic.Ask("CONNECT", at, protocol: "echo"))), "the server doesn't speak other protocols after a CONNECT")
+  assert_eq(why(web.get("http://127.0.0.1/")), "HTTP/3 needs an address that begins with https://")
+  assert(why(web.get("https://")) != "it worked")
+  assert_eq(why(web.send(quic.Ask("GET", at, [http.Header("a b", "")]))), "the header \"a b\" has a name or a value that headers can't have")
+  let x = web.open(quic.Ask("GET", at))
+  match x.send_message("a".to_bytes()) {
+    ok -> assert(false)
+    err(e) -> assert_eq(e.message, "datagrams: both sides have to allow them")
+  }
+  assert_eq(why(x.receive_message(5)), "datagrams: this side doesn't allow them")
+  assert_eq(why(x.trailers()), "what comes after a body is known once it was read to its end")
+  assert_eq(why(quic.site(0, quic.Server(), quic.Site())), "a site needs a `handler` or `incoming`")
+  match quic.serve_with(0, "", "", quic.Server(), quic.Site(incoming: parrot), http.Immediate) {
+    ok -> assert(false)
+    err(e) -> assert_eq(e.message, "HTTPS and HTTP/3 together need a `handler`")
+  }
+  web.close()
+  assert_eq(why(web.get(at)), "the endpoint is closed")
+  site.stop(1)
+}
+
+// ================================================================ a connection of one's own
+
+private fn note_stream(told: Channel[String], c: quic.Conn, kind: Int, s: quic.Stream) {
+  let data = s.read_all_within(100, 2_000) catch _ { return }
+  told.send("{c.is_server} {kind} {data.to_string_lossy()}")
+}
+
+fn test_one_s_own_connections() -> ! {
+  let p = kit.papers()
+  let told: Channel[String] = channel()
+  let note = fn(c: quic.Conn, kind: Int, s: quic.Stream) { note_stream(told, c, kind, s) }
+  let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  let s = quic.Site(fn(r: http.Request) => http.text(r.path), other_streams: note, more_terms: {0x4D44: 1})
+  spawn e.each(fn(c) => quic.attend(c, s))
+
+  let conn = quic.connect("127.0.0.1", e.port, quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example"))
+  let talk = quic.speak_to(conn, quic.Web(other_streams: note))
+  assert_eq(talk.terms(3_000)?.others[0x4D44], 1)
+  let x = talk.open(quic.Ask("GET", "https://shop.example/menu"))
+  x.finish()
+  assert_eq(x.answer()?.code, 200)
+  assert_eq(x.read_all(100)?.to_string(), "/menu")
+
+  let one = conn.open_one_way()
+  one.write_last(unhex("4054") + "hello".to_bytes())
+  assert_eq(told.receive(), "true 84 hello")
+  // Without a kind it's nothing at all.
+  let two = conn.open_one_way()
+  two.finish()
+  two.arrived_within(1_000)
+  time.sleep(20)
+  assert_eq(x.connection().is_open(), true)
+  conn.close(codes.NO_ERROR, "")
+  e.close(0, "")
+}
+
+// Kinds that nobody here knows are refused, and what is said early about how urgent an
+// answer is counts when its request comes.
+fn test_unknown_streams_and_early_priorities() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), server(p)?, quic.Site(fn(r: http.Request) => http.text("z".repeat(100_000))))
+  let conn = quic.connect("127.0.0.1", site.port, quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example"))
+  let talk = quic.speak_to(conn, quic.Web())
+  let odd = conn.open_one_way()
+  odd.write(unhex("4054") + "hello".to_bytes())
+  match odd.arrived_within(3_000) {
+    ok -> odd.write_text("more")
+    err(_) -> {}
+  }
+  time.sleep(50)
+  let code = odd.stopped()
+  assert_eq(code, codes.STREAM_CREATION_ERROR)
+
+  let x = talk.open(quic.Ask("GET", "https://shop.example/", [http.Header("priority", "u=6")]))
+  x.finish()
+  let y = talk.open(quic.Ask("GET", "https://shop.example/", [http.Header("priority", "u=0, i")]))
+  y.finish()
+  assert_eq(y.answer()?.code, 200)
+  assert_eq(y.read_all(100_000)?.len(), 100_000)
+  assert_eq(x.answer()?.code, 200)
+  conn.close(codes.NO_ERROR, "")
+  site.stop(1)
+}
+
+// ================================================================ how it ends
+
+private fn slow(started: Channel[Bool], _r: http.Request) -> http.Response {
+  started.send(true)
+  time.sleep(300)
+  http.text("done")
+}
+
+fn test_a_site_that_closes_finishes_its_answers() -> ! {
+  let p = kit.papers()
+  let started: Channel[Bool] = channel()
+  let site = quic.site_at(local(), server(p)?, quic.Site(fn(r: http.Request) => slow(started, r)))
+  let web = quic.web(quic.Web(client: visitor(p)))
+  let done: Channel[String] = channel()
+  spawn fetch(web, "https://127.0.0.1:{site.port}/", done)
+  let _ = started.receive()
+  let waited: Channel[Bool] = channel()
+  spawn wait_for(site, waited)
+  assert(site.stop(5), "it finished")
+  assert_eq(done.receive(), "done")
+  assert_eq(waited.receive(), true)
+  web.close()
+}
+
+private fn wait_for(site: quic.OpenSite, waited: Channel[Bool]) {
+  site.wait()
+  waited.send(true)
+}
+
+private fn fetch(web: quic.OpenWeb, url: String, done: Channel[String]) {
+  match web.get(url) {
+    ok(r) -> done.send(r.body)
+    err(e) -> done.send("failed: {e.message}")
+  }
+}
+
+fn test_a_site_that_can_t_wait() -> ! {
+  let p = kit.papers()
+  let started: Channel[Bool] = channel()
+  let never = fn(_r: http.Request) -> http.Response {
+    started.send(true)
+    time.sleep(20_000)
+    http.text("")
+  }
+  let site = quic.site_at(local(), server(p)?, quic.Site(never))
+  let web = quic.web(quic.Web(client: visitor(p)))
+  let done: Channel[String] = channel()
+  spawn fetch(web, "https://127.0.0.1:{site.port}/", done)
+  let _ = started.receive()
+  assert(not site.stop(0), "something was cut")
+  assert((done.receive() ?? "").starts_with("failed"))
+  web.close()
+}
+
+// A client that kept its connection goes on with a new one, and the server says no to what
+// comes after its goodbye.
+fn test_going_on_after_a_goodbye() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), server(p)?, quic.Site(fn(_r: http.Request) => http.text("one")))
+  let web = quic.web(quic.Web(client: visitor(p), max_servers: 2))
+  let at = "https://127.0.0.1:{site.port}/"
+  assert_eq(web.get(at)?.body, "one")
+  site.stop(5)
+  let again = quic.site_at(quic.Place(address: "127.0.0.1", port: site.port), server(p)?, quic.Site(fn(_r: http.Request) => http.text("two")))
+  assert_eq(web.get(at)?.body, "two")
+  assert_eq(web.get(at)?.body, "two")
+  web.close_idle()
+  web.close_idle()
+  assert_eq(web.get(at)?.body, "two")
+  time.sleep(50)
+  assert_eq(again.totals().accepted, 2)
+  let x = web.open(quic.Ask("GET", at))
+  web.close_idle()
+  x.finish()
+  assert_eq(x.answer()?.code, 200)
+  x.give_up(codes.REQUEST_CANCELLED)
+  web.close()
+  again.stop(1)
+}
+
+// The first request goes with the first packet, except those that change something.
+fn test_early_requests() -> ! {
+  let p = kit.papers()
+  var s = server(p)?
+  s.early = true
+  let who = fn(r: quic.Incoming) {
+    r.answer(http.text("{r.method} {r.early}")) catch _ {}
+  }
+  let site = quic.site_at(local(), s, quic.Site(incoming: who))
+  var c = visitor(p)
+  c.memory = quic.memory(10)
+  c.early = true
+  let web = quic.web(quic.Web(client: c))
+  let at = "https://127.0.0.1:{site.port}/"
+  assert_eq(web.get(at)?.body, "GET false")
+  time.sleep(100)
+  web.close_idle()
+  assert_eq(web.get(at)?.body, "GET true")
+  time.sleep(100)
+  web.close_idle()
+  assert_eq(web.post(at, 1)?.body, "POST false")
+  web.close()
+  site.stop(1)
+}
+
+fn test_https_and_http3_together() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), server(p)?, quic.Site(fn(_r: http.Request) => http.text("")))
+  assert_eq(site.alt_svc(60), "h3=\":{site.port}\"; ma=60")
+  let told = site.announced(fn(_r: http.Request) => http.text("over TCP"))
+  let r = told(http.incoming("GET", "/"))
+  assert_eq(r.header_of("alt-svc"), "h3=\":{site.port}\"; ma=86400")
+  assert_eq(r.body, "over TCP")
+  site.stop(0)
+}

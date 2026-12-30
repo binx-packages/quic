@@ -3,12 +3,16 @@
   ones have to end the connection or the request with the right number, and never more.
 */
 
+import h3.coder
 import h3.codes
+import h3.flow
 import h3.frames.{Terms}
+import h3.inlet
 import h3.qpack.{Encoder, Field}
 import http
 import quic
 import tests.kit.{Papers}
+import time
 import wire.hex.{unhex}
 
 private fn local() -> quic.Place {
@@ -136,6 +140,13 @@ fn test_requests_that_make_no_sense() -> ! {
       ok(data) -> assert(false, "{one.name}: {data.hex()}")
       err(e) -> assert_eq("{one.name}: {quic.app_code(e) ?? 0}", "{one.name}: {one.code}")
     }
+  }
+
+  // Too many headers, by what they count for and by what they take.
+  for long in ["e".repeat(1_100), "|".repeat(1_100)] {
+    let s = c.open()
+    s.write_last(asked([Field("x", long)]))
+    assert(answer_of(s)?.starts_with("431"))
   }
 
   // Unknown frames are passed over, wherever they are; a CONNECT isn't for routes.
@@ -279,7 +290,7 @@ fn test_servers_that_make_no_sense() -> ! {
   ]
   let ends: Channel[Int] = channel()
   spawn raw_server(e, all, ends)
-  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example"), max_head: 4_000))
   for one in all {
     let _ = web.post("https://127.0.0.1:{e.port}/", 1) catch _ { http.text("") }
     assert_eq("{one.name}: {ends.receive() ?? 0}", "{one.name}: {one.code}")
@@ -288,13 +299,14 @@ fn test_servers_that_make_no_sense() -> ! {
   // Answers that are wrong by themselves.
   let few = [
     Said("no code", ok, frames.frame(1, qpack.write_alone([Field("x", "1")])), 0),
+    Said("large headers", ok, status(200, [Field("x", "|".repeat(5_000))]), 0),
     Said("too many before it", ok, repeated(status(103, []), 40), 0),
   ]
   for one in few {
     spawn raw_server(e, [one], ends)
     match web.post("https://127.0.0.1:{e.port}/", 1) {
       ok(r) -> assert(false, "{one.name}: {r.code}")
-      err(why) -> assert(why.message.contains("a code") or why.message.contains("before the answer"), why.message)
+      err(why) -> assert(why.message.contains("a code") or why.message.contains("max_head") or why.message.contains("before the answer"), why.message)
     }
     web.close_idle()
     assert_eq(ends.receive(), codes.NO_ERROR)
@@ -309,4 +321,162 @@ private fn repeated(data: Bytes, times: Int) -> Bytes {
     out.append(data)
   }
   out.to_bytes()
+}
+
+// ================================================================ smaller things
+
+fn test_datagrams_and_priorities_by_hand() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(hello, datagrams: true))
+  var known = quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example")
+  known.settings.datagrams = true
+  let c = quic.connect("127.0.0.1", site.port, known)
+  c.send_message(unhex("05 61"))
+  let control = c.open_one_way()
+  // A frame that means nothing, and how urgent the first and the third request are.
+  control.write(settings() + unhex("21 01 00 800f0700 04 00 753d31 800f0700 04 08 753d36"))
+  for _ in 0..3 {
+    let s = c.open()
+    s.write_last(asked([]))
+    assert_eq(answer_of(s)?, "200 hello , 0 bytes")
+  }
+  control.write(unhex("800f0700 04 00 753d37"))
+  c.send_message(unhex("40"))
+  assert_eq(end_of(c), codes.DATAGRAM_ERROR)
+
+  // The table's stream has to stay too.
+  let d = quic.connect("127.0.0.1", site.port, known)
+  let s = d.open_one_way()
+  s.write_last(unhex("02"))
+  assert_eq(end_of(d), codes.CLOSED_CRITICAL_STREAM)
+  let _ = site.stop(1)
+}
+
+fn test_requests_after_a_goodbye() -> ! {
+  let p = kit.papers()
+  let started: Channel[Bool] = channel()
+  let slow = fn(_r: http.Request) -> http.Response {
+    started.send(true)
+    time.sleep(500)
+    http.text("done")
+  }
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(slow))
+  let c = raw_client(p, site.port)
+  let first = c.open()
+  first.write_last(asked([]))
+  let _ = started.receive()
+  spawn stop_site(site)
+  time.sleep(100)
+  let late = c.open()
+  late.write_last(asked([]))
+  match late.read_within(3_000) {
+    ok(_) -> assert(false, "it's going away")
+    err(e) -> assert_eq(quic.app_code(e), codes.REQUEST_REJECTED)
+  }
+  assert_eq(answer_of(first)?, "200 done")
+  assert_eq(end_of(c), codes.NO_ERROR)
+}
+
+private fn stop_site(site: quic.OpenSite) {
+  let _ = site.stop(5)
+}
+
+// What changes something isn't done before the client has shown that it's there.
+fn test_an_early_post() -> ! {
+  let p = kit.papers()
+  var s = quic.Server(identities: [p.server(["shop.example"])?])
+  s.early = true
+  let site = quic.site_at(local(), s, quic.Site(hello))
+  let known = quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example", memory: quic.memory(10), early: true)
+  let c = quic.connect("127.0.0.1", site.port, known)
+  time.sleep(100)
+  c.close(codes.NO_ERROR, "")
+  let d = quic.connect("127.0.0.1", site.port, known)
+  let one = d.open()
+  let post = [Field(":method", "POST"), Field(":scheme", "https"), Field(":authority", "shop.example"), Field(":path", "/")]
+  one.write_last(frames.frame(1, qpack.write_alone(post)))
+  assert_eq(answer_of(one)?, "200 hello , 0 bytes")
+  assert(d.report()?.early, "it came early")
+  let _ = site.stop(1)
+}
+
+// Servers that say nothing, or that end at once.
+fn test_a_connection_that_is_over() -> ! {
+  let p = kit.papers()
+  let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  let c = raw_client(p, e.port)
+  let l = flow.link(c, Terms(table: 4_096), true, none)
+  match l.terms(50) {
+    ok(_) -> assert(false)
+    err(why) -> assert_eq(why.message, "waiting for the other side's settings took too long")
+  }
+  var i = inlet.Inlet(c.open()?, until: 1)
+  let n = i.varint() catch why {
+    assert(why.message.contains("took too long"))
+    5
+  }
+  assert_eq(n, 5)
+  c.close(0, "")
+  let _ = c.wait_closed()
+  time.sleep(1_100)
+  match l.read_section(0, unhex("020080"), 0) {
+    ok(_) -> assert(false)
+    err(why) -> assert_eq(why.message, "the connection ended")
+  }
+  for _ in 0..65 {
+    l.note(coder.Drop(0))
+  }
+  e.close(0, "")
+}
+
+private fn hang_up(e: quic.Endpoint, times: Int) {
+  for _ in 0..times {
+    match e.accept() {
+      some(c) -> {
+        c.ready() catch _ {}
+        c.close(codes.NO_ERROR, "")
+      }
+      none -> return
+    }
+  }
+}
+
+fn test_a_server_that_hangs_up() -> ! {
+  let p = kit.papers()
+  let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  spawn hang_up(e, 3)
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  match web.open(quic.Ask("CONNECT", "https://127.0.0.1:{e.port}/", protocol: "echo")) {
+    ok(_) -> assert(false)
+    err(_) -> {}
+  }
+  assert_eq(e.totals().accepted, 3)
+  web.close()
+  e.close(0, "")
+}
+
+// A server that didn't look at a request says so, and it's asked once more, also when it
+// changes something.
+fn test_asking_again() -> ! {
+  let p = kit.papers()
+  let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  spawn reject_first(e)
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  assert_eq(web.post("https://127.0.0.1:{e.port}/", 1)?.code, 200)
+  web.close()
+  e.close(0, "")
+}
+
+private fn reject_first(e: quic.Endpoint) {
+  for i in 0..2 {
+    let c = e.accept() ?? panic("closed")
+    let s = c.accept() ?? panic("closed")
+    if i == 0 {
+      s.reset(codes.REQUEST_REJECTED) catch _ {}
+      s.stop(codes.REQUEST_REJECTED) catch _ {}
+    } else {
+      let _ = s.read_all_within(1_000, 3_000) catch _ { return }
+      s.write_last(status(200, [])) catch _ {}
+    }
+  }
 }

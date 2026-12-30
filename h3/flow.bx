@@ -76,6 +76,17 @@ type Link {
     }
   }
 
+  // The same when they are there already.
+  fn terms_now(self) -> Terms? {
+    match self.theirs.receive_within(0) {
+      Message(t) -> {
+        self.theirs.send(t)
+        t
+      }
+      _ -> none
+    }
+  }
+
   fn heard_terms(self, t: Terms) {
     self.theirs.send(t)
     if self.mine.table > 0 or self.compress {
@@ -233,8 +244,14 @@ private fn hear(l: Link, s: Stream, taken: shared.Table[Int, Bool], more: (fn(In
 }
 
 private fn hear_one(l: Link, s: Stream, taken: shared.Table[Int, Bool], more: (fn(Int, Stream))?) -> ! {
-  var i = Inlet(s)
-  let kind = i.varint()? ?? -1
+  // Only the number for its kind: the rest may be for somebody else.
+  let start = s.read_most(1)? ?? nothing()
+  if start.len() == 0 {
+    return
+  }
+  var r = Reader(start + s.read_exact((1 << (start.byte(0) >> 6)) - 1)?)
+  let kind = r.varint()
+  let i = Inlet(s)
   match kind {
     0, 2, 3 -> {
       let first = taken.add(kind, true)
@@ -252,7 +269,6 @@ private fn hear_one(l: Link, s: Stream, taken: shared.Table[Int, Bool], more: (f
       return foul(codes.CLOSED_CRITICAL_STREAM, "a stream that has to stay was closed")
     }
     1 -> return foul(l.conn.is_server ? codes.STREAM_CREATION_ERROR : codes.ID_ERROR, "an answer that nobody asked for")
-    -1 -> {}
     _ -> match more {
       some(f) -> f(kind, s)
       none -> s.stop(codes.STREAM_CREATION_ERROR)?
@@ -583,8 +599,14 @@ type Flow {
 
   // ---- writing
 
-  // Headers, and what follows them at once.
+  // Headers; with `last` also the whole body, and the end.
   fn write_head(self, all: List[Field], body: Bytes, last: Bool) -> ! {
+    match self.link.terms_now() {
+      some(t) -> if t.most_head >= 0 and qpack.size_of_all(all) > t.most_head {
+        return Invalid("the other side takes headers of {t.most_head} bytes at most, and these are {qpack.size_of_all(all)}")
+      }
+      none -> {}
+    }
     let section = self.link.write_section(self.stream.id, all)?
     var w = Writer()
     w.varint(frames.HEADERS)
@@ -604,8 +626,6 @@ type Flow {
     self.stream.write(w.done())?
     if last {
       self.stream.write_last(body)?
-    } else if not together {
-      self.stream.write(body)?
     }
   }
 

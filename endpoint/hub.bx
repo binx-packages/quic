@@ -262,6 +262,9 @@ type Hub {
 
   // Starts the process of a connection.
   fn start(self, start: connection.Start, number: Int, memory: Memory?, server: String, first: Bytes) -> Conn! {
+    if self.numbers.closing.get() > 0 {
+      return Unavailable("the endpoint is closed")
+    }
     let core = connection.connection(start, time.now_ns() / 1_000)
     let inbox: Channel[Mail] = channel(INBOX)
     let f = mail.fate()

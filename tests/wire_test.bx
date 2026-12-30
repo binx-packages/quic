@@ -10,7 +10,7 @@ import wire.hex.{unhex}
 import wire.packets
 import wire.parameters
 import wire.reading.{Reader}
-import wire.writing.{Writer, varint_size}
+import wire.writing.{varint_size, Writer}
 
 // RFC 9000, A.1.
 fn test_the_numbers_of_the_rfc() -> ! {

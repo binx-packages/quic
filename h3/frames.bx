@@ -7,22 +7,17 @@ import h3.codes.{foul, FRAME_ERROR, SETTINGS_ERROR}
 import wire.reading.{Reader}
 import wire.writing.{Writer}
 
-// ---- kinds of streams with one direction
+// ---- kinds of streams with one direction: 1 would be an answer that nobody asked for
 let CONTROL = 0
-let PUSH = 1
 let ENCODER = 2
 let DECODER = 3
 
-// ---- kinds of frames
+// ---- kinds of frames that are written; `control` in flow.bx reads others too
 let DATA = 0
 let HEADERS = 1
-let CANCEL_PUSH = 3
 let SETTINGS = 4
 let PUSH_PROMISE = 5
 let GOAWAY = 7
-let MAX_PUSH_ID = 13
-let PRIORITY_REQUEST = 0xF0700
-let PRIORITY_PUSH = 0xF0701
 
 // ---- settings
 let TABLE_SIZE = 1

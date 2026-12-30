@@ -1,0 +1,199 @@
+/*
+  interop/pages.bx: HTTP/3 with other programs on the other side: a site with a few pages,
+  and a client that asks for each.
+*/
+
+import http
+import quic
+import steps.{attempt}
+import x509
+
+private fn settings() -> quic.Settings {
+  quic.Settings(datagrams: true, max_streams: 200, idle_timeout: 10_000)
+}
+
+private fn big() -> Bytes {
+  "0123456789abcdef".repeat(327_680).to_bytes()
+}
+
+// ================================================================ the site
+
+fn serve(port: Int, id: quic.Identity) -> ! {
+  let server = quic.Server(identities: [id], early: true, settings: settings())
+  let site = quic.site_at(quic.Place(address: "127.0.0.1", port: port), server, quic.Site(incoming: page, connect: true, datagrams: true))
+  print("ready")
+  site.wait()
+}
+
+private fn page(r: quic.Incoming) {
+  answer(r) catch e { print("{r.path}: {e.message}") }
+}
+
+private fn answer(r: quic.Incoming) -> ! {
+  match r.path {
+    "/hello" -> r.answer(http.text("hello {r.header("x-name") ?? ""}"))
+    "/big" -> r.answer(http.bytes(big(), "text/plain"))
+    "/echo" -> {
+      r.start(200, [])
+      copy(r)
+    }
+    "/after" -> {
+      r.start(200, [http.Header("trailer", "x-sum")])
+      let size = r.read_all(1_000_000)?.len()
+      var sum = ""
+      for h in r.trailers() {
+        sum = h.value
+      }
+      r.write_text("body")
+      r.finish_with([http.Header("x-sum", "{size} {sum}")])
+    }
+    "/informed" -> {
+      r.inform(103, [http.Header("link", "</style.css>; rel=preload")])
+      r.answer(http.text("page"))
+    }
+    "/talk" -> if r.protocol == "" {
+      r.answer(http.text("CONNECT, please").status(400))
+    } else {
+      r.start(200, [])
+      spawn datagrams(r)
+      copy(r)
+    }
+    _ -> r.answer(http.text("nothing here").status(404))
+  }
+}
+
+private fn copy(r: quic.Incoming) -> ! {
+  while true {
+    let piece = r.read()
+    match piece {
+      some(data) -> r.write(data)
+      none -> return
+    }
+  }
+}
+
+private fn datagrams(r: quic.Incoming) {
+  while true {
+    let got = r.receive_message(5_000) catch _ { none }
+    match got {
+      some(data) -> r.send_message(data) catch _ {}
+      none -> return
+    }
+  }
+}
+
+// ================================================================ the client
+
+private fn expect(r: http.Response, code: Int, body: String) -> ! {
+  if r.code != code or r.body != body {
+    return error("got {r.code} with {r.body.len()} bytes")
+  }
+}
+
+private fn ask(web: quic.OpenWeb, method: String, url: String, body: Bytes) -> http.Response! {
+  web.send(quic.Ask(method, url, [http.Header("X-Name", "Zoé")], body))?
+}
+
+private fn many(web: quic.OpenWeb, at: String) -> ! {
+  let done: Channel[String] = channel(300)
+  for _ in 0..300 {
+    spawn one_of(web, at, done)
+  }
+  for _ in 0..300 {
+    let how = done.receive() ?? ""
+    if how != "200 hello Zoé" {
+      return error(how)
+    }
+  }
+}
+
+private fn one_of(web: quic.OpenWeb, at: String, done: Channel[String]) {
+  match ask(web, "GET", "{at}/hello", "".to_bytes()) {
+    ok(r) -> done.send("{r.code} {r.body}")
+    err(e) -> done.send(e.message)
+  }
+}
+
+private fn after(web: quic.OpenWeb, at: String) -> ! {
+  let x = web.open(quic.Ask("POST", "{at}/after"))
+  x.write_text("abc")
+  x.finish_with([http.Header("x-sum", "42")])
+  let _ = x.answer()
+  let _ = x.read_all(100)
+  for h in x.trailers() {
+    if h.value == "3 42" {
+      return
+    }
+  }
+  return error("they didn't come")
+}
+
+private fn informed(web: quic.OpenWeb, at: String) -> ! {
+  let x = web.open(quic.Ask("GET", "{at}/informed"))
+  x.finish()
+  let first = x.next_head()
+  let then = x.next_head()
+  if first.code != 103 or then.code != 200 or first.headers != [http.Header("link", "</style.css>; rel=preload")] {
+    return error("got {first.code} and {then.code}")
+  }
+  x.close()
+}
+
+private fn another_protocol(web: quic.OpenWeb, at: String) -> ! {
+  let x = web.open(quic.Ask("CONNECT", "{at}/talk", protocol: "echo"))
+  if x.answer()?.code != 200 {
+    return error("it doesn't want to")
+  }
+  x.send_message("datagram".to_bytes())
+  let back = x.receive_message(5_000)
+  if (back ?? "".to_bytes()) != "datagram".to_bytes() {
+    return error("no datagram came back")
+  }
+  x.write_text("bytes")
+  x.finish()
+  if x.read_all(100)? != "bytes".to_bytes() {
+    return error("other bytes")
+  }
+}
+
+private fn early(web: quic.OpenWeb, at: String) -> ! {
+  web.close_idle()
+  let x = web.open(quic.Ask("GET", "{at}/hello"))
+  x.finish()
+  if x.answer()?.code != 200 {
+    return error("no answer")
+  }
+  x.connection().ready()
+  let r = x.connection().report()
+  if not r.resumed or not r.early {
+    return error("resumed {r.resumed}, early {r.early}")
+  }
+}
+
+fn client(port: Int, roots: List[x509.Certificate], few: Bool) -> ! {
+  let c = quic.Client(roots: roots, name: "shop.example", memory: quic.memory(4), early: true, settings: settings())
+  let web = quic.web(quic.Web(client: c, datagrams: true))
+  let at = "https://127.0.0.1:{port}"
+  let none_at_all = "".to_bytes()
+  attempt("a question", fn() => expect(ask(web, "GET", "{at}/hello", none_at_all)?, 200, "hello Zoé"))
+  attempt("only the head", fn() => expect(ask(web, "HEAD", "{at}/hello", none_at_all)?, 200, ""))
+  attempt("a body back", fn() => expect(ask(web, "POST", "{at}/echo", "bonjour".to_bytes())?, 200, "bonjour"))
+  attempt("5 MB back", fn() => expect(ask(web, "POST", "{at}/echo", big())?, 200, big().to_string_lossy()))
+  attempt("5 MB", fn() => expect(ask(web, "GET", "{at}/big", none_at_all)?, 200, big().to_string_lossy()))
+  attempt("not found", fn() => found_nothing(web, at))
+  attempt("300 questions", fn() => many(web, at))
+  attempt("headers after the body", fn() => after(web, at))
+  if not few {
+    attempt("news before the answer", fn() => informed(web, at))
+    attempt("another protocol", fn() => another_protocol(web, at))
+  }
+  attempt("coming back with an early question", fn() => early(web, at))
+  web.close()
+}
+
+private fn found_nothing(web: quic.OpenWeb, at: String) -> ! {
+  let code = web.get("{at}/nothing")?.code
+  if code != 404 {
+    return error("got {code}")
+  }
+}

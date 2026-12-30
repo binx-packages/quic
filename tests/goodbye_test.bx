@@ -5,7 +5,7 @@
 
 import protection.keys
 import tests.line.{Line}
-import transport.connection.{Cause, End}
+import transport.connection.{End}
 import wire.codes
 import wire.hex.{unhex}
 import wire.packets

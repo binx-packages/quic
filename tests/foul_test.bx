@@ -4,7 +4,7 @@
 */
 
 import tests.line
-import transport.connection.{Cause}
+import transport.connection
 import wire.codes
 import wire.frames.{Acked, Frame, Span}
 import wire.hex.{unhex}

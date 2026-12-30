@@ -28,6 +28,12 @@ fn foul(code: Int, why: String) -> Error {
   Invalid(why, {"h3": "{code}"})
 }
 
+// A text beyond a limit: in the headers of a message that's an answer 431, and not a
+// mistake.
+fn too_long(code: Int) -> Error {
+  Invalid("a text that is longer than it may be", {"h3": "{code}", "too_long": "yes"})
+}
+
 // What ends only this request.
 fn wrong(code: Int, why: String) -> Error {
   Invalid(why, {"h3": "{code}", "h3_only": "yes"})

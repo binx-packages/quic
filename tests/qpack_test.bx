@@ -271,8 +271,8 @@ fn test_headers_that_make_no_sense() -> ! {
   assert_eq(qpack.read_with(unhex("0280 00 0161"), table, 220, 1_000)?.fields, [Field("custom-key", "a")])
 
   // A text longer than all headers may be.
-  assert_eq(code_of(fn() -> ! { let _ = qpack.read_with(qpack.write_alone([Field("x", "|".repeat(50))]), table, 220, 20)? }), codes.DECOMPRESSION_FAILED)
-  assert_eq(code_of(fn() -> ! { let _ = qpack.read_with(qpack.write_alone([Field("x", "a".repeat(50))]), table, 220, 20)? }), codes.DECOMPRESSION_FAILED)
+  assert(qpack.read_with(qpack.write_alone([Field("x", "|".repeat(50))]), table, 220, 20)?.too_large)
+  assert(qpack.read_with(qpack.write_alone([Field("x", "a".repeat(50))]), table, 220, 20)?.too_large)
 }
 
 fn test_instructions_that_make_no_sense() {

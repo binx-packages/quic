@@ -10,6 +10,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+mod web;
+
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 fn transport() -> Arc<TransportConfig> {
@@ -43,7 +45,7 @@ fn versions(arg: &str) -> EndpointConfig {
 
 // ================================================================ the server
 
-async fn serve(args: &HashMap<String, String>) -> Result<(), Failure> {
+fn server_tls(args: &HashMap<String, String>) -> Result<rustls::ServerConfig, Failure> {
     let builder = rustls::ServerConfig::builder();
     let builder = if args.contains_key("ask") {
         let check = rustls::server::WebPkiClientVerifier::builder(roots(&args["ca"])).build()?;
@@ -52,8 +54,13 @@ async fn serve(args: &HashMap<String, String>) -> Result<(), Failure> {
         builder.with_no_client_auth()
     };
     let mut tls = builder.with_single_cert(chain(&args["cert"]), PrivateKeyDer::from_pem_file(&args["key"])?)?;
-    tls.alpn_protocols = vec![b"cafe".to_vec()];
     tls.max_early_data_size = u32::MAX;
+    Ok(tls)
+}
+
+async fn serve(args: &HashMap<String, String>) -> Result<(), Failure> {
+    let mut tls = server_tls(args)?;
+    tls.alpn_protocols = vec![b"cafe".to_vec()];
     let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(transport());
     let at: SocketAddr = format!("127.0.0.1:{}", args["port"]).parse()?;
@@ -145,13 +152,21 @@ async fn ping(c: &Connection, data: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn client(args: &HashMap<String, String>) -> Result<(), Failure> {
-    let builder = rustls::ClientConfig::builder().with_root_certificates(roots(&args["ca"]));
-    let mut tls = if args.contains_key("cert") {
+fn roots_of(args: &HashMap<String, String>) -> Arc<rustls::RootCertStore> {
+    roots(&args["ca"])
+}
+
+fn client_tls(args: &HashMap<String, String>, roots: Arc<rustls::RootCertStore>) -> Result<rustls::ClientConfig, Failure> {
+    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    Ok(if args.contains_key("cert") {
         builder.with_client_auth_cert(chain(&args["cert"]), PrivateKeyDer::from_pem_file(&args["key"])?)?
     } else {
         builder.with_no_client_auth()
-    };
+    })
+}
+
+async fn client(args: &HashMap<String, String>) -> Result<(), Failure> {
+    let mut tls = client_tls(args, roots_of(args))?;
     tls.alpn_protocols = vec![b"cafe".to_vec()];
     tls.enable_early_data = true;
     let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
@@ -260,5 +275,9 @@ async fn main() -> Result<(), Failure> {
         let (k, v) = a.trim_start_matches('-').split_once('=').map(|(k, v)| (k.to_string(), v.to_string())).unwrap_or((a.trim_start_matches('-').to_string(), String::new()));
         args.insert(k, v);
     }
-    if args.contains_key("serve") { serve(&args).await } else { client(&args).await }
+    if args.contains_key("serve-web") {
+        web::serve(&args).await
+    } else if args.contains_key("web") {
+        web::client(&args).await
+    } else if args.contains_key("serve") { serve(&args).await } else { client(&args).await }
 }

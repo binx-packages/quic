@@ -3,10 +3,15 @@
   same routes that BinX's own web server has, and everything that goes in pieces.
 */
 
+import fs
 import gzip
+import h3.codes
+import h3.site
 import http
 import quic
 import tests.kit.{Papers}
+import time
+import x509
 
 private type Both {
   site: quic.OpenSite
@@ -75,10 +80,27 @@ private fn routes() -> http.Routes {
     .get('/round', fn(_r: http.Request) => http.redirect("/round"))
     .post('/moved', fn(_r: http.Request) => http.redirect("/orders/6"))
     .get('/crash', fn(_r: http.Request) -> http.Response { panic("on purpose") })
+    .get('/for_ever', for_ever)
+    .get('/length', fn(r: http.Request) => r.method == "HEAD" ? http.text("").with_header("Content-Length", "99") : http.text(""))
+    .get('/lies', fn(_r: http.Request) => http.text("abc").with_header("Content-Length", "99"))
     .get('/empty', fn(_r: http.Request) => http.text("").status(204))
     .get('/bytes', fn(_r: http.Request) => http.bytes(Bytes.from_list([0, 200, 0, 7]) ?? "".to_bytes(), "image/png"))
     .get('/packed', packed)
     .get('/upgrade', fn(_r: http.Request) => http.upgrade("chat", fn(_u: http.Upgraded) {}))
+}
+
+private fn for_ever(_req: http.Request) -> http.Response {
+  http.stream("text/plain", fn(s: http.Stream) {
+    let _ = s.write("more ")
+    while s.alive() {
+      time.sleep(5)
+    }
+    // Nobody reads it: also a write says so.
+    while s.write("more ") {
+      time.sleep(5)
+    }
+    time.sleep(1)
+  })
 }
 
 private fn packed(req: http.Request) -> http.Response {
@@ -117,6 +139,14 @@ fn test_routes_work_unchanged() -> ! {
   assert_eq(b.web.get("{b.at}/empty")?.code, 204)
   assert_eq(b.web.get("{b.at}/bytes")?.body.to_bytes().hex(), "00c80007")
   assert_eq(b.web.get("{b.at}/upgrade")?.code, 501)
+  assert_eq(b.web.get("{b.at}/lies")?.body, "abc")
+  assert_eq(b.web.head("{b.at}/length")?.header_of("content-length"), "99")
+  assert_eq(b.web.send(quic.Ask("POST", "{b.at}/orders"))?.code, 422)
+  let x = b.web.open(quic.Ask("GET", "{b.at}/for_ever"))
+  x.finish()
+  assert_eq(x.answer()?.code, 200)
+  x.close()
+  time.sleep(100)
 
   // A handler that stops is that request's end, and nobody else's.
   match b.web.get("{b.at}/crash") {
@@ -181,9 +211,6 @@ fn test_what_is_too_large_or_too_slow() -> ! {
   assert_eq(x.answer()?.code, 413)
   x.close()
 
-  let head = b.web.send(quic.Ask("GET", "{b.at}/hello", [http.Header("x-long", "z".repeat(3_000))]))
-  assert_eq(head.code, 431)
-
   // Nothing more comes.
   let slow = b.web.open(quic.Ask("POST", "{b.at}/orders"))
   slow.write_text("half")
@@ -203,7 +230,8 @@ private fn check_body(c: Both, e: Error) -> ! {
   let d = open_both(quic.Site(fn(_r: http.Request) => http.text("z").with_header("X-Long", "z".repeat(3_000))), quic.Web(max_head: 1_000))
   match d.web.get("{d.at}/") {
     ok(r) -> assert(false, "{r.code}")
-    err(why) -> assert(why.message.contains("max_head") or why.message.contains("headers"), why.message)
+    // The server knew that it may not send them, or this side didn't take them.
+    err(why) -> assert_eq(quic.app_code(why) ?? codes.INTERNAL_ERROR, codes.INTERNAL_ERROR)
   }
   d.finish()
 }
@@ -258,8 +286,12 @@ private fn serve_pieces(r: quic.Incoming) -> ! {
       r.answer(http.text("fine"))
     }
     "/later" -> {
+      let all = r.read_all(100)
+      r.start(200, [])
       r.prioritize(quic.Priority(7, true))
-      r.write_text("never")?
+      r.write_text("")
+      r.write_text("{all.len()} bytes")
+      r.finish()
     }
     _ -> r.give_up(5)
   }
@@ -288,6 +320,7 @@ fn test_bodies_in_pieces() -> ! {
   assert_eq(b.web.get("{b.at}/open")?.code, 200)
   assert_eq(b.web.get("{b.at}/twice")?.body, "one")
   assert_eq(b.web.get("{b.at}/wrong")?.body, "fine")
+  assert_eq(b.web.put("{b.at}/later", "abc")?.body, "5 bytes")
   match b.web.get("{b.at}/gone") {
     ok(r) -> assert(false, "{r.code}")
     err(e) -> assert_eq(quic.app_code(e), 5)
@@ -303,4 +336,66 @@ private fn read_body(x: quic.Exchange, kept: Channel[Bytes!]) {
 private fn read_it(x: quic.Exchange) -> Bytes! {
   assert_eq(x.answer()?.code, 200)
   x.read_all(1_000_000)?
+}
+
+// ================================================================ two sites, and TCP
+
+fn test_secrets_stay_with_their_server() -> ! {
+  let p = kit.papers()
+  let show_secret = fn(r: http.Request) => http.text("{r.header("authorization") ?? "no secret"}")
+  let other = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(show_secret))
+  let away = fn(_r: http.Request) => http.redirect_away("https://127.0.0.1:{other.port}/")
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(away))
+  let web = quic.web(client(p, quic.Web()))
+  let r = web.send(quic.Ask("GET", "https://127.0.0.1:{site.port}/", [http.Header("Authorization", "Bearer 1")]))
+  assert_eq(r.body, "no secret")
+
+  // Headers that the server said it wouldn't take don't even leave.
+  let long = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(show_secret, max_head: 500))
+  let at = "https://127.0.0.1:{long.port}/"
+  assert_eq(web.get(at)?.code, 200)
+  match web.send(quic.Ask("GET", at, [http.Header("x", "z".repeat(600))])) {
+    ok(got) -> assert(false, "{got.code}")
+    err(e) -> assert(e.message.contains("500 bytes at most"), e.message)
+  }
+  web.close()
+  site.stop(1)
+  other.stop(1)
+  long.stop(1)
+}
+
+fn test_a_whole_web_server_on_one_port() -> ! {
+  let p = kit.papers()
+  let folder = fs.temp_dir()
+  let one = p.server(["127.0.0.1", "shop.example"])?
+  let key = x509.generate_p256()
+  let cert = x509.issue(x509.server_template(["shop.example"], 30)?, key.public_key()?, p.root, p.root_key)
+  fs.write("{folder}/cert.pem", cert.pem())
+  fs.write("{folder}/key.pem", key.pem())
+
+  match quic.serve(70_000, "{folder}/cert.pem", "{folder}/key.pem", routes().answer) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("70000"), e.message)
+  }
+
+  match quic.serve_with(70_000, "{folder}/cert.pem", "{folder}/key.pem", quic.Server(), quic.Site(routes().answer), http.Immediate) {
+    ok -> assert(false)
+    err(e) -> assert(e.message.contains("70000"), e.message)
+  }
+
+  // Both at once, here without TLS for the part over TCP.
+  let over: Channel[String] = channel()
+  let udp = quic.Server(identities: [one])
+  let tcp = fn(all: fn(http.Request) -> http.Response) -> ! {
+    let r = all(http.incoming("GET", "/orders/3"))
+    over.send(r.header_of("alt-svc") ?? "")
+    return Unavailable("the end")
+  }
+  match site.together(quic.Place("127.0.0.1", 21_310), udp, quic.Site(routes().answer), routes().answer, 1, tcp) {
+    ok -> assert(false)
+    err(e) -> assert_eq(e.message, "the end")
+  }
+  assert_eq(over.receive(), "h3=\":21310\"; ma=86400")
+  let fine = fn(_all: fn(http.Request) -> http.Response) -> ! {}
+  site.together(quic.Place("127.0.0.1", 21_310), udp, quic.Site(routes().answer), routes().answer, 1, fine)
 }
