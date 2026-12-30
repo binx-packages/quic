@@ -1,0 +1,261 @@
+/*
+  Connections that go on from another address, and the ids that go with them.
+*/
+
+import tests.line.{Line}
+import transport.connection
+import transport.streams
+import transport.ways.{pack}
+import wire.codes
+import wire.frames
+import wire.hex.{unhex}
+import wire.parameters.{Preferred}
+import wire.reading.{nothing}
+
+private fn say(before: Line, text: String) -> Line! {
+  var l = before
+  let id = l.client.open(1) ?? panic("no room")
+  let _ = l.client.write(id, text.to_bytes())?
+  l.client.finish_stream(id)
+  l.run(200)
+  let got = l.server.read(id, 1_000, l.now)
+  assert_eq(got, streams.Got(text.to_bytes()))
+  l
+}
+
+fn test_a_client_behind_another_port() -> ! {
+  var l = line.open_line(line.sides()?)
+  l = say(l, "one")?
+  let before = l.server.path.id
+  l.client_at = unhex("2000 7f000001")
+  l = say(l, "two")?
+  l.run(500)
+  assert_eq(l.server.path.to, unhex("2000 7f000001"))
+  assert(l.server.path.proven, "it was asked")
+  assert(l.server.path.id != before, "under another name")
+  assert(l.server_events.contains(connection.Moved(l.client_at)), "it was said")
+  l = say(l, "three")?
+  assert_eq(l.server.others.len(), 0)
+}
+
+fn test_a_client_in_another_network() -> ! {
+  var l = line.open_line(line.sides()?)
+  l = say(l, "one")?
+  l.client_at = unhex("2000 0a000005")
+  l = say(l, "two")?
+  assert_eq(l.server.path.to, l.client_at)
+  l = say(l, "three")?
+}
+
+fn test_a_server_that_takes_nobody_who_moves() -> ! {
+  var s = line.sides()
+  s.server.migration = false
+  var l = line.open_line(s)
+  let home = l.client_at
+  l.client_at = unhex("2000 0a000005")
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, "two".to_bytes())?
+  l.run(100)
+  assert_eq(l.server.path.to, home)
+  assert_eq(l.server.streams.len(), 0)
+
+  let same = l.client.try_way(l.now, 1, unhex(line.SERVER_AT)) catch e {
+    assert_eq(e.message, "the server doesn't take clients that move")
+    -5
+  }
+  assert_eq(same, -5)
+}
+
+// Somebody copies a packet and sends it from elsewhere, before the real one comes: the
+// connection goes there, asks, and comes back.
+fn test_a_stolen_packet() -> ! {
+  var l = line.open_line(line.sides()?)
+  l = say(l, "one")?
+  let home = l.client_at
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, "two".to_bytes())?
+  l.client.finish_stream(id)
+  let batch = l.client.fill(l.now)
+  let stolen = match batch {
+    some(b) -> b.data
+    none -> panic("nothing to steal")
+  }
+  let thief = unhex("0bad 0b000001")
+  l.server.receive(l.now, 0, thief, stolen, 0)
+  assert_eq(l.server.path.to, thief)
+
+  // Only three times as much goes there as came from there.
+  l.server.ping = true
+  let _ = l.server.open(1)
+  let _ = l.server.write(1, "x".repeat(50_000).to_bytes()) catch _ { false }
+  l.deaf = [thief]
+  l.run(5_000)
+  assert_eq(l.server.path.to, home)
+  assert(l.server.is_alive(), "it goes on")
+  l = say(l, "three")?
+}
+
+// ================================================================ a client's own moves
+
+fn test_a_second_network() -> ! {
+  var l = line.open_line(line.sides()?)
+  l = say(l, "one")?
+  let way = l.client.try_way(l.now, 1, unhex(line.SERVER_AT))
+  assert_eq(match l.client.use_way(l.now, way) {
+    ok -> ""
+    err(e) -> e.message
+  }, "that way wasn't proven yet")
+  l.run(200)
+  assert(l.client_events.contains(connection.Tried(way, true)), "it works")
+
+  l.client.use_way(l.now, way)?
+  l = say(l, "two")?
+  assert_eq(l.client.path.socket, 1)
+  assert_eq(l.server.path.to, unhex("1f91 0a000001"))
+  l.run(300)
+  l = say(l, "three")?
+
+  let gone = match l.client.use_way(l.now, 77) {
+    ok -> ""
+    err(e) -> e.message
+  }
+  assert_eq(gone, "no way with the number 77")
+}
+
+fn test_a_second_network_that_leads_nowhere() -> ! {
+  var l = line.open_line(line.sides()?)
+  let way = l.client.try_way(l.now, 2, unhex("0050 0c000001"))
+  l.deaf = [unhex("1f92 0a000001")]
+  l.run(8_000)
+  assert(l.client_events.contains(connection.Tried(way, false)), "nothing came back")
+  assert_eq(l.client.others.len(), 0)
+  l = say(l, "still here")?
+
+  // One that is given up here.
+  let other = l.client.try_way(l.now, 3, unhex("0050 0c000001"))
+  l.client.forget_way(other)
+  l.client.forget_way(other)
+  assert_eq(l.client.others.len(), 0)
+}
+
+fn test_ways_that_cannot_be_tried() -> ! {
+  var l = line.open_line(line.sides()?)
+  let from_server = match l.server.try_way(l.now, 1, l.client_at) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+  assert(from_server.contains("only a client"), from_server)
+
+  var refusals: List[String] = []
+  for i in 1..7 {
+    match l.client.try_way(l.now, i, unhex(line.SERVER_AT)) {
+      ok(_) -> {}
+      err(e) -> refusals.push(e.message)
+    }
+  }
+  assert_eq(refusals[0], "the server gave no more ids")
+  l.client.their_ids = []
+  l.client.others = l.client.others.slice(0, 1)
+  for _ in 0..4 {
+    l.client.others.push(l.client.others[0])
+  }
+  let full = match l.client.try_way(l.now, 7, unhex(line.SERVER_AT)) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+  assert_eq(full, "4 ways are being tried already")
+}
+
+// ================================================================ a server's other address
+
+private fn preferring(v4_port: Int) -> Preferred {
+  Preferred(v4: unhex("0c000001"), v4_port: v4_port, v6: unhex("20010db8000000000000000000000001"), v6_port: 443, id: nothing(), token: nothing())
+}
+
+fn test_a_server_that_prefers_another_address() -> ! {
+  var s = line.sides()
+  s.preferred = preferring(8443)
+  var l = line.open_line(s)
+  l.run(200)
+  let way = l.client.preferred_way
+  assert(way >= 0, "it's tried")
+  assert(l.client_events.contains(connection.Tried(way, true)), "it works")
+  l.client.use_way(l.now, way)?
+  l = say(l, "moved")?
+  assert_eq(l.client.path.to, pack(8443, unhex("0c000001")))
+}
+
+fn test_a_preferred_address_that_does_not_suit() -> ! {
+  // None of this kind.
+  var s = line.sides()
+  s.preferred = preferring(0)
+  var l = line.open_line(s)
+  assert_eq(l.client.preferred_way, -1)
+  l = say(l, "here")?
+
+  // Or the client doesn't want to.
+  s = line.sides()
+  s.preferred = preferring(8443)
+  s.client.preferred = false
+  l = line.open_line(s)
+  assert_eq(l.client.preferred_way, -1)
+  l = say(l, "here")?
+}
+
+// The other side wants the ids back that a way that is being tried uses.
+fn test_an_id_that_is_wanted_back_on_a_way() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.deaf = [unhex("1f91 0a000001")]
+  let _ = l.client.try_way(l.now, 1, unhex(line.SERVER_AT))?
+  let before = l.client.others[0].id
+  l.server.controls.push(frames.NewConnectionId(4, 4, unhex("0102030405060708"), unhex("00112233445566778899aabbccddeeff")))
+  l.server.my_next = 5
+  l.run(100)
+  assert(l.client.others[0].id != before and l.client.others[0].id >= 4, "it has a new one")
+}
+
+// The way in use is asked again when the first question gets lost.
+fn test_a_question_that_gets_lost() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.client_at = unhex("2000 0a000005")
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, "two".to_bytes())?
+  l.run(11)
+  l.deaf = [l.client_at]
+  l.run(400)
+  assert(not l.server.path.proven, "nothing got through yet")
+  l.deaf = []
+  l.run(1_500)
+  assert(l.server.path.proven, "asked again")
+}
+
+// Nobody answers where the client seems to be, and it's silent where it was: the server
+// goes back to the way that worked.
+fn test_back_to_the_way_that_worked() -> ! {
+  var l = line.open_line(line.sides()?)
+  l = say(l, "one")?
+  let home = l.client_at
+  l.client_at = unhex("2000 0a000005")
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, "two".to_bytes())?
+  l.run(11)
+  assert_eq(l.server.path.to, l.client_at)
+  l.deaf = [l.client_at, home]
+  l.run(9_000)
+  assert_eq(l.server.path.to, home)
+}
+
+// A side without ids of its own is known by its address alone.
+fn test_a_side_without_ids() -> ! {
+  var s = line.sides()
+  s.no_ids = true
+  var l = line.open_line(s)
+  l = say(l, "one")?
+  assert_eq(l.server.their_ids.len(), 1)
+  match l.server.got_id(1, 0, unhex("0102030405060708"), unhex("00112233445566778899aabbccddeeff")) {
+    ok -> panic("it was taken")
+    err(e) -> assert_eq(codes.code_of(e), codes.PROTOCOL_VIOLATION)
+  }
+  l.server.return_id(0)
+  assert_eq(l.server.their_ids.len(), 1)
+}

@@ -461,7 +461,7 @@ fn test_early_data_with_too_many_at_once() {
       taken += 1
     }
   }
-  assert_eq(taken, 2)
+  assert_eq(taken, 4)
   assert(o.is_first(tickets.Visit(keys.Aes128Gcm, nothing(), 5_000, 0, "cafe", 1, "", [], nothing()), "later".to_bytes(), 0, 5_000), "a new second")
 }
 

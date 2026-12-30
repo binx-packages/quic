@@ -473,6 +473,10 @@ extend Connection {
         }
         none -> {}
       }
+      match p.preferred {
+        some(other) -> self.got_id(1, 0, other.id, other.token)?
+        none -> {}
+      }
     }
     if p.version != 0 and p.version != self.version.number() {
       return broken(VERSION_NEGOTIATION_ERROR, "the other side thinks that it's another version")

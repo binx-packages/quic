@@ -1,0 +1,202 @@
+/*
+  How connections begin and end when things go wrong: closing, silence, resets, other
+  versions, and proofs of an address.
+*/
+
+import protection.keys
+import tests.line.{Line}
+import transport.connection.{Cause, End}
+import wire.codes
+import wire.hex.{unhex}
+import wire.packets
+import wire.reading.{nothing}
+import wire.writing.{Writer}
+
+private fn end_of(how: End?) -> End {
+  how ?? panic("it goes on")
+}
+
+fn test_a_goodbye() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.client.close(l.now, 7, "closing time ".repeat(40), true)
+  l.client.close(l.now, 8, "again", true)
+  l.run(100)
+  let how = end_of(l.server.end)
+  assert_eq(how.cause, connection.ClosedThere)
+  assert_eq(how.code, 7)
+  assert(how.by_app and how.why.len() == 200, "cut to a sane length")
+  assert_eq(end_of(l.client.end).cause, connection.ClosedHere)
+  assert_eq(l.server.stage, connection.Draining)
+  assert_eq(l.server.open(0), none)
+
+  l.run(5_000)
+  assert_eq(l.client.stage, connection.Gone)
+  assert_eq(l.server.stage, connection.Gone)
+  assert_eq(l.client.my_ids.len(), 0)
+
+  // Nothing wakes the dead.
+  let ids = l.client.wake_at()
+  assert(ids > l.now + 1_000_000_000, "never again")
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), "x".to_bytes(), 0)
+}
+
+// The first goodbye gets lost: whoever still talks hears it again, less and less often.
+fn test_a_goodbye_that_gets_lost() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.gone = [l.count + 1]
+  l.client.close(l.now, 7, "done", true)
+  l.run(5)
+  assert(l.server.is_alive(), "it didn't hear it")
+  let id = l.server.open(0) ?? -1
+  let _ = l.server.write(id, "still there?".to_bytes())?
+  l.run(60)
+  assert_eq(end_of(l.server.end).code, 7)
+}
+
+// Before the handshake is over, a program's own reason would be readable on the way.
+fn test_a_goodbye_during_the_handshake() -> ! {
+  var l = line.line(line.sides()?)
+  l.run(5)
+  l.client.close(l.now, 7, "a secret reason", true)
+  l.run(100)
+  let how = end_of(l.server.end)
+  assert_eq(how.code, codes.APPLICATION_ERROR)
+  assert_eq(how.why, "")
+  assert(not how.by_app, "only that it's over")
+}
+
+fn test_both_say_goodbye() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.client.close(l.now, 1, "a", true)
+  l.server.close(l.now, 2, "b", true)
+  l.run(20)
+  assert_eq(end_of(l.client.end).code, 1)
+  assert_eq(end_of(l.server.end).code, 2)
+  assert_eq(l.client.stage, connection.Closing)
+}
+
+// ================================================================ silence
+
+fn test_silence() -> ! {
+  var s = line.sides()
+  s.client.idle_timeout = 2_000
+  var l = line.open_line(s)
+  l.run(1_500)
+  assert(l.client.is_alive(), "not yet")
+  l.run(1_500)
+  assert_eq(end_of(l.client.end).cause, connection.TimedOut)
+  assert_eq(end_of(l.server.end).cause, connection.TimedOut)
+
+  // One that says something now and then, and one that waits for ever.
+  s = line.sides()
+  s.client.idle_timeout = 2_000
+  s.client.keep_alive = 900
+  l = line.open_line(s)
+  l.run(20_000)
+  assert(l.client.is_alive() and l.server.is_alive(), "kept")
+
+  s = line.sides()
+  s.client.idle_timeout = 0
+  s.server.idle_timeout = 0
+  l = line.open_line(s)
+  l.run(600_000)
+  assert(l.client.is_alive(), "for ever")
+}
+
+fn test_a_server_that_says_nothing() -> ! {
+  var s = line.sides()
+  s.client.handshake_timeout = 3_000
+  var l = line.line(s)
+  l.deaf = [l.client_at]
+  l.run(3_100)
+  assert_eq(end_of(l.client.end).cause, connection.HandshakeTimedOut)
+  assert(l.count > 3 and l.count < 20, "it asked {l.count} times")
+}
+
+// The other side was started again and doesn't know the connection.
+fn test_forgotten() -> ! {
+  var l = line.open_line(line.sides()?)
+  let token = l.client.their_ids[0].token
+  assert_eq(token.len(), 16)
+  let other = unhex("4000112233445566778899aabbccddeeff00112233")
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), other + nothing(), 0)
+  assert(l.client.is_alive(), "anybody could have sent that")
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), other + token, 0)
+  assert_eq(end_of(l.client.end).cause, connection.Forgotten)
+  assert_eq(l.client.stage, connection.Gone)
+}
+
+// ================================================================ the server's first answers
+
+fn test_a_server_with_another_version() -> ! {
+  var l = line.line(line.sides()?)
+  let h = packets.head(first(l), 0, 8)
+  let answer = packets.negotiation(h.from, h.to, [packets.Version2], 9)
+
+  // For another connection, and one that names the version that was asked for.
+  let strange = packets.negotiation(h.from, h.from, [packets.Version2], 9)
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), strange, 0)
+  let same = packets.negotiation(h.from, h.to, [packets.Version1], 9)
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), same, 0)
+  assert(l.client.is_alive(), "neither counts")
+
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), answer, 0)
+  let how = end_of(l.client.end)
+  assert_eq(how.cause, connection.NoVersion)
+  assert(how.versions.contains(packets.Version2.number()), "it says which")
+}
+
+private fn first(before: Line) -> Bytes {
+  var l = before
+  let batch = l.client.fill(l.now)
+  match batch {
+    some(b) -> b.data
+    none -> panic("a client that says nothing")
+  }
+}
+
+private fn retry_of(h: packets.Head, original: Bytes, source: Bytes, token: Bytes) -> Bytes {
+  let bare = packets.retry(packets.Version1, h.from, source, token)
+  bare + keys.retry_seal(packets.Version1, original, bare)
+}
+
+fn test_a_proof_of_the_address() -> ! {
+  var l = line.line(line.sides()?)
+  let h = packets.head(first(l), 0, 8)
+  let source = unhex("aabbccddeeff0011")
+  let token = "it's really you".to_bytes()
+
+  // One whose seal is wrong, one without a token, and then the real one, twice.
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), retry_of(h, source, source, token), 0)
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), retry_of(h, h.to, source, nothing()), 0)
+  assert_eq(l.client.token, nothing())
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), retry_of(h, h.to, source, token), 0)
+  assert_eq(l.client.token, token)
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), retry_of(h, h.to, h.to, "another".to_bytes()), 0)
+  assert_eq(l.client.token, token)
+
+  let again = packets.head(first(l), 0, 8)
+  assert_eq(again.token, token)
+  assert_eq(again.to, source)
+
+  // A server that doesn't know about it isn't the one that the client talked to.
+  l.run(200)
+  assert(not l.client.is_alive() or l.client.stage == connection.Shaking, "it isn't believed")
+}
+
+// Datagrams that nobody can read change nothing.
+fn test_noise() -> ! {
+  var l = line.open_line(line.sides()?)
+  let at = unhex(line.SERVER_AT)
+  let id = l.client.my_ids[0].id
+  for hex in ["", "00", "c0", "ff00000001", "c00000000108", "c0 00000005 08 0102030405060708 00 0000 01 02"] {
+    l.client.receive(l.now, 0, at, unhex(hex), 0)
+  }
+  var w = Writer()
+  w.byte(0x41)
+  w.raw(id)
+  w.raw("x".repeat(40).to_bytes())
+  l.client.receive(l.now, 0, at, w.done(), 0)
+  assert(l.client.is_alive(), "it goes on")
+  assert(l.client.counters.dropped >= 6, "{l.client.counters.dropped} were dropped")
+}

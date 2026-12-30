@@ -35,7 +35,13 @@ extend Connection {
       let most = self.peer.ack_delay * 1_000
       self.path.measured(now - last.at, self.confirmed and said > most ? most : said)
     }
-    self.path.told_marks(now, packets, a.ect0, a.ect1, a.ce)
+    if a.ce >= 0 and last.number == a.largest {
+      let before = self.spaces[space].heard_marks
+      self.path.told_marks(now, packets, a.ect0 - before[2], a.ect1 - before[1], a.ce - before[3])
+      self.spaces[space].heard_marks = [0, a.ect1, a.ect0, a.ce]
+    } else if last.number == a.largest {
+      self.path.told_marks(now, packets, 0, 0, 0)
+    }
     self.path.arrived(now, packets, last)
     self.contents_arrived(packets, now)
 

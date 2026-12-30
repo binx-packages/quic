@@ -1,0 +1,169 @@
+/*
+  What a hostile other side says after an honest handshake: each has its own code, and
+  ends the connection.
+*/
+
+import tests.line
+import transport.connection.{Cause}
+import wire.codes
+import wire.frames.{Acked, Frame, Span}
+import wire.hex.{unhex}
+
+// What a side says when the other one sends this frame. The code, or -1 when nothing is
+// wrong with it.
+private fn said(from_client: Bool, f: Frame) -> Int! {
+  said_all(from_client, [f])
+}
+
+private fn said_all(from_client: Bool, all: List[Frame]) -> Int! {
+  var l = line.open_line(line.sides()?)
+  if from_client {
+    l.client.controls.append(all)
+  } else {
+    l.server.controls.append(all)
+  }
+  l.run(100)
+  let other = from_client ? l.server : l.client
+  let mine = from_client ? l.client : l.server
+  match other.end {
+    some(how) -> {
+      assert_eq(how.cause, connection.ClosedHere)
+      let heard = mine.end ?? panic("it wasn't told")
+      assert_eq(heard.cause, connection.ClosedThere)
+      assert_eq(heard.code, how.code)
+      how.code
+    }
+    none -> -1
+  }
+}
+
+private fn bytes(size: Int, n: Int) -> Bytes {
+  let all: List[Byte] = List.filled(size, n)
+  all.to_bytes()
+}
+
+private fn given(number: Int, retire: Int, n: Int) -> Frame {
+  frames.NewConnectionId(number, retire, bytes(8, n), bytes(16, n))
+}
+
+fn test_streams_that_cannot_be() -> ! {
+  let some_ = "?".to_bytes()
+
+  // One that this side never opened, one beyond the limit, and directions that aren't there.
+  assert_eq(said(true, frames.StreamData(1, 0, some_, false)), codes.STREAM_STATE_ERROR)
+  assert_eq(said(true, frames.StreamData(400, 0, some_, false)), codes.STREAM_LIMIT_ERROR)
+  assert_eq(said(true, frames.MaxStreamData(2, 5)), codes.STREAM_STATE_ERROR)
+  assert_eq(said(true, frames.StopSending(2, 5)), codes.STREAM_STATE_ERROR)
+  assert_eq(said(true, frames.StreamData(3, 0, some_, false)), codes.STREAM_STATE_ERROR)
+  assert_eq(said(false, frames.StreamData(0, 0, some_, false)), codes.STREAM_STATE_ERROR)
+  assert_eq(said(true, frames.StreamDataBlocked(1, 5)), codes.STREAM_STATE_ERROR)
+  assert_eq(said(true, frames.StreamDataBlocked(0, 5)), -1)
+}
+
+fn test_more_than_was_let_in() -> ! {
+  let some_ = "?".to_bytes()
+  assert_eq(said(true, frames.StreamData(0, 524_288, some_, false)), codes.FLOW_CONTROL_ERROR)
+  let two = [frames.StreamData(0, 500_000, some_, false), frames.StreamData(4, 500_000, some_, false)]
+  assert_eq(said_all(true, two), codes.FLOW_CONTROL_ERROR)
+  assert_eq(said(true, frames.ResetStream(0, 1, 524_289, 0)), codes.FLOW_CONTROL_ERROR)
+}
+
+fn test_a_stream_that_ends_in_two_places() -> ! {
+  let some_ = "abc".to_bytes()
+  assert_eq(said_all(true, [frames.StreamData(0, 0, some_, true), frames.StreamData(0, 1, some_, false)]), codes.FINAL_SIZE_ERROR)
+  assert_eq(said_all(true, [frames.StreamData(0, 0, some_, false), frames.ResetStream(0, 1, 2, 0)]), codes.FINAL_SIZE_ERROR)
+  assert_eq(said_all(true, [frames.StreamData(0, 0, some_, true), frames.StreamData(0, 4, some_, true)]), codes.FINAL_SIZE_ERROR)
+  assert_eq(said_all(true, [frames.StreamData(0, 0, some_, true), frames.ResetStream(0, 1, 3, 0)]), -1)
+}
+
+fn test_pieces_with_gaps() -> ! {
+  // Every second byte, more often than anybody keeps.
+  var s = line.sides()
+  s.server.max_holes = 20
+  var l = line.open_line(s)
+  for i in 0..30 {
+    l.client.controls.push(frames.StreamData(0, i * 2 + 1, "x".to_bytes(), false))
+  }
+  l.run(100)
+  assert_eq((l.server.end ?? panic("it went on")).code, codes.INTERNAL_ERROR)
+}
+
+fn test_what_only_one_side_may_say() -> ! {
+  assert_eq(said(true, frames.NewToken("t".to_bytes())), codes.PROTOCOL_VIOLATION)
+  assert_eq(said(false, frames.NewToken("t".to_bytes())), -1)
+  assert_eq(said(true, frames.HandshakeDone), codes.PROTOCOL_VIOLATION)
+  assert_eq(said(true, frames.Datagram("no".to_bytes())), codes.PROTOCOL_VIOLATION)
+}
+
+fn test_ids_that_make_no_sense() -> ! {
+  // The four that the client got are 0 to 3.
+  assert_eq(said(false, given(4, 0, 9)), -1)
+  assert_eq(said_all(false, [given(4, 0, 9), given(4, 0, 9)]), -1)
+  assert_eq(said_all(false, [given(4, 0, 9), given(4, 0, 8)]), codes.PROTOCOL_VIOLATION)
+  assert_eq(said_all(false, [given(4, 0, 9), given(5, 0, 9)]), codes.PROTOCOL_VIOLATION)
+  let many = [given(4, 0, 4), given(5, 0, 5), given(6, 0, 6), given(7, 0, 7), given(8, 0, 8)]
+  assert_eq(said_all(false, many), codes.CONNECTION_ID_LIMIT_ERROR)
+
+  assert_eq(said(true, frames.RetireConnectionId(9)), codes.PROTOCOL_VIOLATION)
+  assert_eq(said(true, frames.RetireConnectionId(0)), codes.PROTOCOL_VIOLATION)
+  assert_eq(said(true, frames.RetireConnectionId(1)), -1)
+}
+
+fn test_the_other_side_wants_its_ids_back() -> ! {
+  var l = line.open_line(line.sides()?)
+  assert_eq(l.client.their_ids.len(), 4)
+  l.server.controls.append([given(4, 4, 4), given(5, 4, 5), given(2, 0, 2)])
+  l.server.my_next = 6
+  l.run(5)
+  l.client.receive(l.now, 0, unhex(line.SERVER_AT), "nothing that anybody can read".to_bytes(), 0)
+  l.run(100)
+  assert_eq(l.client.their_ids.filter(fn(one) => one.number < 4).len(), 0)
+  assert_eq(l.client.path.id, 4)
+  assert(l.client_events.filter(fn(e) => is_old_reset(e)).len() >= 4, "their resets don't count any more")
+}
+
+private fn is_old_reset(e: connection.Event) -> Bool {
+  match e {
+    OldReset(_) -> true
+    _ -> false
+  }
+}
+
+fn test_answers_to_what_was_never_sent() -> ! {
+  assert_eq(said(true, frames.Ack(Acked(5_000, 0, [Span(4_000, 5_001)]))), codes.PROTOCOL_VIOLATION)
+
+  // Every number below, and one of them was left out to find out who lies.
+  var s = line.sides()
+  var l = line.open_line(s)
+  l.server.skip_next = 0
+  let id = l.server.open(1) ?? -1
+  for _ in 0..200 {
+    let _ = l.server.write(id, "x".repeat(2_000).to_bytes())?
+    l.run(10)
+  }
+  let sent = l.server.spaces[2].next
+  l.client.controls.push(frames.Ack(Acked(sent - 1, 0, [Span(0, sent)])))
+  l.run(50)
+  assert_eq((l.server.end ?? panic("it believed that")).code, codes.PROTOCOL_VIOLATION)
+}
+
+fn test_too_much_of_a_handshake() -> ! {
+  assert_eq(said(true, frames.Crypto(200_000, "x".to_bytes())), codes.CRYPTO_BUFFER_EXCEEDED)
+}
+
+fn test_questions_without_end() -> ! {
+  // Every answer needs a place here until somebody takes it.
+  var l = line.open_line(line.sides()?)
+  l.server.controls = List.filled(5_001, frames.Ping)
+  l.client.ping = true
+  l.server.receive(l.now, 0, l.client_at, "x".to_bytes(), 0)
+  l.client.controls.push(frames.MaxData(5))
+  for _ in 0..3 {
+    let batch = l.client.fill(l.now)
+    match batch {
+      some(b) -> l.server.receive(l.now, 0, l.client_at, b.data, 0)
+      none -> {}
+    }
+  }
+  assert_eq((l.server.end ?? panic("it goes on")).code, codes.INTERNAL_ERROR)
+}

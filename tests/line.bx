@@ -12,6 +12,8 @@ import transport.ids.{MyId}
 import transport.settings.{Settings}
 import wire.hex.{unhex}
 import wire.packets.{Version}
+import wire.parameters.{Preferred}
+import wire.reading.{nothing}
 
 let CLIENT_AT = "1f90 7f000001"
 let SERVER_AT = "01bb 7f000001"
@@ -40,15 +42,21 @@ type Line {
   widest: Int = 65_535
   // Every so many are marked by the network, instead of being lost.
   mark_every: Int = 0
+  // The network takes the marks off.
+  no_marks: Bool = false
   flying: List[Flying] = []
   luck: Int = 7
   client_at: Bytes = "".to_bytes()
+  // Which of the server's addresses each of the client's talked to last.
+  homes: Map[String, Bytes] = {}
   client_events: List[Event] = []
   server_events: List[Event] = []
   // Datagrams that left, both ways.
   count: Int = 0
   // Loses exactly these, by their number from the start.
   gone: List[Int] = []
+  // Nothing gets to these addresses of the client's, nor from them.
+  deaf: List[Bytes] = []
   // Bytes a second that the line carries, 0 for any, and until when it's busy.
   carries: Int = 0
   private busy: Int = 0
@@ -62,7 +70,7 @@ type Line {
 
   private var fn throw(self, to_server: Bool, from: Bytes, datagram: Bytes, mark: Int) {
     self.count += 1
-    if self.gone.contains(self.count) or datagram.len() > self.widest {
+    if self.gone.contains(self.count) or self.deaf.contains(from) or datagram.len() > self.widest {
       return
     }
     let lost = self.chance(1000)
@@ -89,7 +97,7 @@ type Line {
     if self.uneven > 0 {
       at += self.chance(self.uneven)
     }
-    let marked = self.mark_every > 0 and mark > 0 and self.count % self.mark_every == 0 ? 3 : mark
+    let marked = self.mark_every > 0 and mark > 0 and self.count % self.mark_every == 0 ? 3 : (self.no_marks ? 0 : mark)
     self.flying.push(Flying(at, to_server, data, marked, from))
     let twice = self.chance(1000)
     if twice < self.double {
@@ -106,7 +114,9 @@ type Line {
           var at = 0
           while at < b.data.len() {
             let end = at + b.size > b.data.len() ? b.data.len() : at + b.size
-            self.throw(true, b.socket == 0 ? self.client_at : unhex("1f9{b.socket} 0a000001"), b.data.slice(at, end), b.mark)
+            let from = b.socket == 0 ? self.client_at : unhex("1f9{b.socket} 0a000001")
+            self.homes[from.hex()] = b.to
+            self.throw(true, from, b.data.slice(at, end), b.mark)
             at = end
           }
         }
@@ -154,7 +164,7 @@ type Line {
       } else {
         // The address that it goes to says which of the client's sockets gets it.
         let socket = f.from == self.client_at or f.from.len() < 2 or f.from.byte(1) & 15 == 0 ? 0 : f.from.byte(1) & 15
-        self.client.receive(self.now, socket, unhex(SERVER_AT), f.data, f.mark)
+        self.client.receive(self.now, socket, self.homes[f.from.hex()] ?? unhex(SERVER_AT), f.data, f.mark)
       }
     }
     if self.client.wake_at() <= self.now {
@@ -186,6 +196,12 @@ type Sides {
   server_tls: handshake.Settings
   version: Version = "1"
   proven: Bool = false
+  // When it all begins.
+  now: Int = 1_000_000
+  // The client has no ids of its own.
+  no_ids: Bool = false
+  // Another address of the server.
+  preferred: Preferred? = none
 }
 
 fn sides() -> Sides! {
@@ -195,7 +211,7 @@ fn sides() -> Sides! {
 
 fn line(s: Sides) -> Line! {
   let first = crypto.random_bytes(8)
-  let now = 1_000_000
+  let now = s.now
   let client = connection.connection(Start(
     settings: s.client,
     tls: s.client_tls,
@@ -207,7 +223,7 @@ fn line(s: Sides) -> Line! {
     first: first,
     original: first,
     theirs: first,
-    make_id: id_maker(),
+    make_id: s.no_ids ? fn() => MyId(nothing(), nothing()) : id_maker(),
     luck: 1,
   ), now)?
   let server = connection.connection(Start(
@@ -222,9 +238,18 @@ fn line(s: Sides) -> Line! {
     original: first,
     theirs: client.my_ids[0].id,
     make_id: id_maker(),
+    preferred: match s.preferred {
+      some(p) -> fn(id: MyId) -> Preferred {
+        var one = p
+        one.id = id.id
+        one.token = id.token
+        one
+      }
+      none -> none
+    },
     luck: 2,
   ), now)?
-  Line(client: client, server: server, client_at: unhex(CLIENT_AT))
+  Line(client: client, server: server, now: now, client_at: unhex(CLIENT_AT))
 }
 
 // Two that are through with the handshake.

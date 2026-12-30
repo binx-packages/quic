@@ -73,10 +73,6 @@ type Path {
 
   // ---- does it carry the network's marks?
   marks: Bool
-  private marked: Int = 0
-  private marked_arrived: Int = 0
-  private ect: Int = 0
-  private ce: Int = 0
 
   // Whether `size` more bytes may be sent before the address was proven: otherwise
   // somebody could have this side flood another one (RFC 9000, 8).
@@ -333,9 +329,9 @@ type Path {
     self.marks ? self.congestion.mark() : 0
   }
 
-  // What the other side says about the marks that arrived there. Somebody on the way who
-  // takes them off, or a side that doesn't tell the truth, ends their use (RFC 9000,
-  // 13.4.2).
+  // What the other side says about the marks that arrived there since the last time.
+  // Somebody on the way who takes them off, or a side that doesn't tell the truth, ends
+  // their use (RFC 9000, 13.4.2).
   var fn told_marks(self, now: Int, packets: List[Sent], ect0: Int, ect1: Int, ce: Int) {
     var fresh = 0
     var at = 0
@@ -348,17 +344,14 @@ type Path {
     if fresh == 0 or not self.marks {
       return
     }
-    let ect = self.congestion.mark() == 2 ? ect0 : ect1
+    let mine = self.congestion.mark() == 2 ? ect0 : ect1
     let other = self.congestion.mark() == 2 ? ect1 : ect0
-    let more_ce = ce - self.ce
-    if ce < 0 or other > 0 or more_ce < 0 or ect - self.ect + more_ce < fresh {
+    if other > 0 or mine < 0 or ce < 0 or mine + ce < fresh {
       self.marks = false
       return
     }
-    self.ect = ect
-    self.ce = ce
-    if self.congestion.mark() == 1 or more_ce > 0 {
-      self.congestion.marked(now, at, more_ce, fresh)
+    if self.congestion.mark() == 1 or ce > 0 {
+      self.congestion.marked(now, at, ce, fresh)
     }
   }
 

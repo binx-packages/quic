@@ -1,0 +1,215 @@
+/*
+  Bytes that arrive in any order, and those that are kept until they arrived: compared
+  with a slow and simple version, thousands of times.
+*/
+
+import transport.incoming.{Incoming}
+import transport.outgoing.{Outgoing, Piece}
+import transport.ranges.{Ranges}
+import wire.frames.{Span}
+import wire.reading.{nothing}
+
+// A number below `most` that is the same in every run: the `n`th of a row.
+private fn roll(row: Int, n: Int, most: Int) -> Int {
+  var x = (row * 1_000_003 + n * 7_919 + 12_345) & 0x7FFF_FFFF
+  for _ in 0..3 {
+    x = (x * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+    x = x ^ (x >> 11)
+  }
+  (x >> 7) % most
+}
+
+private fn pattern(from: Int, to: Int) -> Bytes {
+  var out: List[Byte] = []
+  for i in from..to {
+    out.push((i * 31 + i / 256) & 255)
+  }
+  out.to_bytes()
+}
+
+fn test_pieces_in_any_order() -> ! {
+  for seed in 0..300 {
+    var got = Incoming()
+    let size = 200 + roll(seed, 100_000 * 16 + 1, 400)
+    var seen: List[Bool] = List.filled(size, false)
+    var out: List[Byte] = []
+    for turn in 0..400 {
+      let from = roll(seed, turn * 16 + 15, size)
+      let len = 1 + roll(seed, turn * 16 + 2, 40)
+      let to = from + len > size ? size : from + len
+      got.add(from, pattern(from, to), 1_000)?
+      for i in from..to {
+        seen[i] = true
+      }
+      if roll(seed, turn * 16 + 3, 3) == 0 {
+        let next = got.next(1 + roll(seed, turn * 16 + 4, 60))
+        out.append(next)
+      }
+      var edge = 0
+      while edge < size and seen[edge] {
+        edge += 1
+      }
+      assert_eq(got.edge, edge)
+      assert_eq(got.available(), edge - out.len())
+      for i, one in got.islands {
+        assert(one.from > got.edge, "an island that belongs to the land")
+        if i > 0 {
+          assert(got.islands[i - 1].to() < one.from, "two islands that touch")
+        }
+      }
+    }
+    got.add(0, pattern(0, size), 1_000)?
+    got.ends(size)?
+    assert(got.is_whole(), "all of it")
+    let next = got.next(1_000)
+    out.append(next)
+    assert(out.to_bytes() == pattern(0, size), "in order")
+    assert(got.is_done(), "and read")
+  }
+}
+
+// A slow reader of much: what was read is let go of.
+fn test_a_slow_reader() -> ! {
+  var got = Incoming()
+  got.add(0, pattern(0, 300_000), 10)?
+  var out: List[Byte] = []
+  while out.len() < 300_000 {
+    let next = got.next(7_001)
+    out.append(next)
+  }
+  assert(out.to_bytes() == pattern(0, 300_000), "all of it, in order")
+  let more = got.next(10)
+  assert_eq(more, nothing())
+}
+
+fn test_pieces_that_get_lost_and_go_again() {
+  for seed in 0..200 {
+    var o = Outgoing()
+    var written = 0
+    var there: List[Bool] = []
+    var flying: List[Span] = []
+    for turn in 0..6_000 {
+      let luck = turn * 16
+      if written < 60_000 and roll(seed, luck, 4) == 0 {
+        let more = 1 + roll(seed, luck + 1, 6_000)
+        o.write(pattern(written, written + more))
+        written += more
+        there.append(List.filled(more, false))
+      }
+
+      // Sends a piece: what was lost first.
+      let most = 1 + roll(seed, luck + 2, 1_300)
+      var piece = Piece(0, nothing())
+      if o.lost.spans.len() > 0 {
+        piece = o.again(most)
+      } else {
+        piece = o.fresh(most)
+      }
+      let to = piece.at + piece.data.len()
+      assert(piece.data == pattern(piece.at, to), "the bytes of that place")
+      if piece.data.len() > 0 {
+        flying.push(Span(piece.at, to))
+      }
+
+      // And something is heard about one of those on their way.
+      if flying.len() == 0 {
+        if written >= 60_000 {
+          break
+        }
+        continue
+      }
+      if flying.len() < 30 and written < 60_000 and roll(seed, luck + 3, 3) > 0 {
+        continue
+      }
+      let i = roll(seed, luck + 4, flying.len())
+      let one = flying[i]
+      flying.remove_at(i)
+      if roll(seed, luck + 5, 5) == 0 {
+        o.missed(one.from, one.to)
+      } else {
+        if roll(seed, luck + 6, 10) == 0 {
+          // Thought lost, and then it arrived after all.
+          o.missed(one.from, one.to)
+        }
+        o.acked(one.from, one.to)
+        for at in one.from..one.to {
+          there[at] = true
+        }
+      }
+    }
+    assert_eq(o.held(), 0)
+    assert(not there.contains(false), "all of it arrived")
+  }
+}
+
+fn test_everything_goes_again() {
+  var o = Outgoing()
+  o.write(pattern(0, 5_000))
+  let _ = o.fresh(1_200)
+  let _ = o.fresh(1_200)
+  o.missed(0, 1_200)
+  o.restart()
+  assert_eq(o.lost.spans.len(), 0)
+  let first = o.fresh(1_200)
+  assert_eq(first.at, 0)
+  let no = o.again(10)
+  assert_eq(no.data, nothing())
+}
+
+fn test_ranges() {
+  for seed in 0..200 {
+    var r = Ranges()
+    var all: List[Bool] = List.filled(300, false)
+    for turn in 0..60 {
+      let from = roll(seed, turn * 16 + 10, 290)
+      let to = from + roll(seed, turn * 16 + 11, 10)
+      let add = roll(seed, turn * 16 + 12, 3) > 0
+      if add {
+        r.add(from, to)
+      } else {
+        r.remove(from, to)
+      }
+      for i in from..to {
+        all[i] = add
+      }
+    }
+    for i in 0..300 {
+      assert_eq(r.contains(i), all[i])
+    }
+    var highest = -1
+    for i, one in all {
+      highest = one ? i : highest
+    }
+    assert_eq(r.highest(), highest)
+    r.drop_below(100)
+    for i in 0..100 {
+      assert(not r.contains(i), "dropped")
+    }
+    r.limit(2)
+    assert(r.spans.len() <= 2, "only the newest")
+  }
+}
+
+// Many chunks wait: those that arrived are let go of, and nothing moves.
+fn test_a_long_row_of_chunks() {
+  var o = Outgoing()
+  for i in 0..200 {
+    o.write(pattern(i * 5_000, i * 5_000 + 5_000))
+  }
+  assert(o.has_new(), "all of it")
+  for i in 0..200 {
+    let piece = o.fresh(5_000)
+    assert_eq(piece.at, i * 5_000)
+    assert(piece.data == pattern(piece.at, piece.at + 5_000), "the right bytes")
+    if i > 3 {
+      o.acked((i - 3) * 5_000, (i - 2) * 5_000)
+      if i == 4 {
+        o.acked(0, 5_000)
+        o.acked(0, 5_000)
+      }
+    }
+  }
+  o.lost.add(2_000_000, 2_000_010)
+  let nowhere = o.again(100)
+  assert_eq(nowhere.data, nothing())
+}

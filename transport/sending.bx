@@ -79,10 +79,14 @@ extend Connection {
 
     self.out = Writer()
     let size = self.path.allowed()
+    if size < 60 {
+      // The other side has to show that it's there first.
+      return none
+    }
     let mark = self.path.mark()
     let most = MOST_TOGETHER / size < MOST_DATAGRAMS ? MOST_TOGETHER / size : MOST_DATAGRAMS
     for _ in 0..most {
-      let sent = size < 60 ? 0 : self.main_packet(now, k, size, mark)
+      let sent = self.main_packet(now, k, size, mark)
       if sent < size {
         break
       }
@@ -344,8 +348,15 @@ extend Connection {
       return load
     }
     var gone = 0
-    while gone < self.controls.len() and room - load.w.len() >= 64 {
+    while gone < self.controls.len() {
       let f = self.controls[gone]
+      let needs = match f {
+        NewToken(token) -> token.len() + 8
+        _ -> 64
+      }
+      if room - load.w.len() < needs {
+        break
+      }
       load.w.frame(f)
       load.more.push(space.Control(f))
       load.eliciting = true
@@ -361,7 +372,7 @@ extend Connection {
       let next = self.messages_out[0]
       let size = 1 + varint_size(next.len()) + next.len()
       if size > room - load.w.len() {
-        if load.w.len() < 200 {
+        if size > room {
           // It would fit into no packet any more: the line got narrower.
           self.messages_out.remove_at(0)
           self.counters.messages_dropped += 1
@@ -597,7 +608,7 @@ extend Connection {
       var way = one
       let asks = way.challenge.len() > 0 and not way.asked
       let size = way.allowed() < LEAST_MTU ? way.allowed() : LEAST_MTU
-      if (not asks and way.answer.len() == 0) or size < 60 {
+      if (not asks and way.answer.len() == 0) or size < 60 or way.id < 0 {
         continue
       }
       var load = Load(eliciting: true)

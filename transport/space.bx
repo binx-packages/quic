@@ -66,6 +66,9 @@ type Space {
   private base: Int = 0
   private head: Int = 0
   largest_acked: Int = -1
+  // How many of them arrived with each mark, as the other side counts: 1 and 2 are those
+  // that left with one, 3 those that the network changed.
+  heard_marks: List[Int] = [0, 0, 0, 0]
   // How many wait for an answer that want one, and when the last of them left.
   waiting: Int = 0
   last_at: Int = 0

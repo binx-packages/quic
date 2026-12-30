@@ -1,0 +1,355 @@
+/*
+  What a connection can do beside streams: new keys, early data, marks of the network,
+  larger packets, and a log of everything.
+*/
+
+import json
+import protection.keys
+import shared
+import tests.line.{Line}
+import tls.tickets.{Remembered}
+import transport.connection
+import transport.streams
+import wire.codes
+import wire.frames
+import wire.hex.{unhex}
+import wire.writing.{Writer}
+
+private fn talk(before: Line, text: String) -> Line! {
+  var l = before
+  let id = l.client.open(0) ?? panic("no room")
+  let _ = l.client.write(id, text.to_bytes())?
+  l.client.finish_stream(id)
+  l.run(100)
+  let got = l.server.read(id, 1_000, l.now)
+  assert_eq(got, streams.Got(text.to_bytes()))
+  let _ = l.server.write(id, "yes".to_bytes())?
+  l.server.finish_stream(id)
+  l.run(100)
+  let back = l.client.read(id, 1_000, l.now)
+  assert_eq(back, streams.Got("yes".to_bytes()))
+  l
+}
+
+// ================================================================ new keys
+
+fn test_new_keys() -> ! {
+  for suite in keys.Suite.all() {
+    var s = line.sides()
+    s.client_tls.suites = [suite]
+    var l = line.open_line(s)
+    l.uneven = 3_000
+    l = talk(l, "one")?
+    l.client.want_new_keys()
+    l = talk(l, "two")?
+    assert_eq(l.client.phase, 1)
+    assert_eq(l.server.phase, 1)
+    l.server.want_new_keys()
+    l = talk(l, "three")?
+    l = talk(l, "four")?
+    assert_eq(l.client.phase, 0)
+    assert_eq(l.client.counters.key_updates, 2)
+    l.run(5_000)
+    l = talk(l, "five")?
+  }
+}
+
+// Often, while everything arrives in disorder.
+fn test_new_keys_again_and_again() -> ! {
+  var s = line.sides()
+  s.client.new_keys_after = 20
+  s.server.new_keys_after = 33
+  var l = line.open_line(s)
+  l.uneven = 8_000
+  l.lose = 30
+  let id = l.client.open(1) ?? -1
+  let sent = "0123456789".repeat(100_000).to_bytes()
+  let _ = l.client.write(id, sent)?
+  l.client.finish_stream(id)
+  var got: List[Byte] = []
+  for _ in 0..3_000 {
+    l.run(20)
+    let next = l.server.read(id, 1_000_000, l.now)
+    match next {
+      Got(data) -> got.append(data)
+      Done -> break
+      _ -> {}
+    }
+  }
+  assert_eq(got.len(), 1_000_000)
+  assert(got.to_bytes() == sent, "all of it")
+  assert(l.client.counters.key_updates > 5, "{l.client.counters.key_updates} times")
+}
+
+// A packet with keys that were never agreed on.
+fn test_a_made_up_change_of_keys() -> ! {
+  var l = line.open_line(line.sides()?)
+  let k = l.client.mine[2] ?? panic("no keys")
+  var head = Writer()
+  head.byte(0x44)
+  head.raw(l.server.my_ids[0].id)
+  head.number(200, 1)
+  var w = Writer()
+  w.seal(k, 200, 1, head.done(), unhex("01000000"))
+  let before = l.server.counters.dropped
+  l.server.receive(l.now, 0, l.client_at, w.done(), 0)
+  assert_eq(l.server.counters.dropped, before + 1)
+  assert_eq(l.server.phase, 0)
+}
+
+// ================================================================ packets that nobody honest makes
+
+private fn made(l: Line, first: Int, number: Int, plain: Bytes) -> Bytes {
+  let k = l.client.mine[2] ?? panic("no keys")
+  var head = Writer()
+  head.byte(first | 3)
+  head.raw(l.server.my_ids[0].id)
+  head.number(number, 4)
+  var w = Writer()
+  w.seal(k, number, 4, head.done(), plain)
+  w.done()
+}
+
+fn test_packets_that_nobody_honest_makes() -> ! {
+  // Bits that have to be 0, and nothing inside.
+  for first in [0x58, 0x40] {
+    var l = line.open_line(line.sides()?)
+    let plain = first == 0x40 ? "".to_bytes() : unhex("01000000")
+    l.server.receive(l.now, 0, l.client_at, made(l, first, 100, plain), 0)
+    assert_eq((l.server.end ?? panic("it was taken")).code, codes.PROTOCOL_VIOLATION)
+  }
+
+  // The same one twice is taken once.
+  var l = line.open_line(line.sides()?)
+  let ping = made(l, 0x40, 100, unhex("01000000"))
+  l.server.receive(l.now, 0, l.client_at, ping, 0)
+  let count = l.server.counters.packets_received
+  l.server.receive(l.now, 0, l.client_at, ping, 0)
+  assert_eq(l.server.counters.packets_received, count)
+}
+
+fn test_too_many_forged_packets() -> ! {
+  var s = line.sides()
+  s.client_tls.suites = [keys.ChaCha20Poly1305]
+  var l = line.open_line(s)
+  l.server.forged = keys.ChaCha20Poly1305.most_forged()
+  let real = made(l, 0x40, 100, unhex("01000000")).to_list()
+  var bytes = real
+  bytes[bytes.len() - 1] = bytes[bytes.len() - 1] ^ 1
+  l.server.receive(l.now, 0, l.client_at, bytes.to_bytes(), 0)
+  assert_eq((l.server.end ?? panic("it goes on")).code, codes.AEAD_LIMIT_REACHED)
+}
+
+// ================================================================ coming back
+
+// What the client learned in one connection.
+private fn learned(l: Line) -> Remembered! {
+  for e in l.client_events {
+    match e {
+      Learned(what) -> return what
+      _ -> {}
+    }
+  }
+  NotFound("no ticket")
+}
+
+private fn returning(s: line.Sides, change: fn(line.Sides) -> line.Sides) -> Line! {
+  var l = line.open_line(s)
+  l.run(100)
+  var next = change(s)
+  next.now = l.now + 1_000_000
+  next.client_tls.known = learned(l)?
+  line.line(next)
+}
+
+private fn early_sides() -> line.Sides! {
+  var s = line.sides()
+  s.server_tls.early = true
+  s.client_tls.early = true
+  s
+}
+
+fn test_early_data() -> ! {
+  var l = returning(early_sides()?, fn(s) => s)?
+  assert(l.client.can_send(), "at once")
+  let id = l.client.open(0) ?? panic("no room yet")
+  let _ = l.client.write(id, "early".to_bytes())?
+  l.client.finish_stream(id)
+  l.run(11)
+  assert(l.server.early_taken, "it was taken")
+  assert((l.server.streams[id] ?? panic("no stream")).early, "and it's marked")
+  let got = l.server.read(id, 100, l.now)
+  assert_eq(got, streams.Got("early".to_bytes()))
+  l.run(100)
+  assert(l.client.early_taken and l.client.tls.resumed, "both know")
+  l.run(3_000)
+  l = talk(l, "later")?
+}
+
+// The server's settings changed: what was sent early goes again, in the normal way.
+fn test_early_data_that_is_refused() -> ! {
+  var l = returning(early_sides()?, fn(s) {
+    var next = s
+    next.server_tls.early = false
+    next
+  })?
+  let id = l.client.open(0) ?? panic("no room yet")
+  let sent = "early".repeat(2_000).to_bytes()
+  let _ = l.client.write(id, sent)?
+  l.client.finish_stream(id)
+  l.run(200)
+  assert(l.client_events.contains(connection.EarlyRefused), "it's said")
+  assert(not l.server.early_taken, "nothing was taken early")
+  let got = l.server.read(id, 100_000, l.now)
+  assert_eq(got, streams.Got(sent))
+}
+
+fn test_early_data_in_a_bad_order() -> ! {
+  for luck in 1..20 {
+    var l = returning(early_sides()?, fn(s) => s)?
+    l.luck = luck * 991
+    l.uneven = 30_000
+    l.lose = 100
+    let id = l.client.open(0) ?? panic("no room yet")
+    let sent = "early".repeat(1_000).to_bytes()
+    let _ = l.client.write(id, sent)?
+    l.client.finish_stream(id)
+    l.run(9_000)
+    var all: List[Byte] = []
+    for _ in 0..5 {
+      let got = l.server.read(id, 100_000, l.now)
+      match got {
+        Got(data) -> all.append(data)
+        _ -> {}
+      }
+    }
+    assert(all.to_bytes() == sent, "all of it, luck {luck}")
+  }
+}
+
+// ================================================================ the line
+
+fn test_larger_packets() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.run(2_000)
+  assert_eq(l.client.path.mtu, 1_452)
+  assert_eq(l.client.counters.packets_lost, 0)
+
+  // A line that carries less.
+  l = line.line(line.sides()?)
+  l.widest = 1_340
+  l.run(20_000)
+  l = talk(l, "small")?
+  assert(l.client.path.mtu > 1_300 and l.client.path.mtu <= 1_340, "{l.client.path.mtu}")
+
+  // One that gets narrower while it's used.
+  l.widest = 1_250
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, "x".repeat(30_000).to_bytes())?
+  l.run(20_000)
+  let got = l.server.read(id, 100_000, l.now)
+  assert_eq(got, streams.Got("x".repeat(30_000).to_bytes()))
+  assert(l.client.path.mtu <= 1_250, "{l.client.path.mtu}")
+}
+
+fn test_marks_of_the_network() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.mark_every = 7
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, "x".repeat(300_000).to_bytes())?
+  l.run(1_000)
+  assert(l.client.path.marks, "they get through")
+  assert(l.server.spaces[2].marks[3] > 0, "some were marked")
+
+  // A network that takes them off.
+  l = line.line(line.sides()?)
+  l.no_marks = true
+  l.run(200)
+  l = talk(l, "plain")?
+  assert(not l.client.path.marks, "not used any more")
+
+  // And without them from the start.
+  var s = line.sides()
+  s.client.ecn = false
+  l = line.open_line(s)
+  l = talk(l, "plain")?
+  assert_eq(l.server.spaces[2].marks, [l.server.spaces[2].marks[0], 0, 0, 0])
+}
+
+fn test_fewer_answers() -> ! {
+  var s = line.sides()
+  s.client.ask_ack_every = 10
+  var l = line.open_line(s)
+  l.run(100)
+  assert_eq(l.server.ack_every, 10)
+  l.client.controls.push(frames.ImmediateAck)
+  l = talk(l, "at once")?
+}
+
+fn test_the_bit_that_turns() -> ! {
+  var s = line.sides()
+  s.client.spin = true
+  s.server.spin = true
+  var l = line.open_line(s)
+  var seen: List[Int] = []
+  for _ in 0..6 {
+    l = talk(l, "tic")?
+    seen.push(l.client.spin)
+  }
+  assert(seen.contains(0) and seen.contains(1), "it turns")
+}
+
+// ================================================================ the log
+
+type Entry {
+  time: Int
+  name: String
+  group_id: String
+}
+
+fn test_a_log() -> ! {
+  let lines: shared.Table[Int, String] = shared.table()
+  let count = shared.number(0)
+  var s = line.sides()
+  s.client.qlog = fn(text) => lines.put(count.add(1), text)
+  s.server.qlog = s.client.qlog
+  s.client.datagrams = true
+  s.server.datagrams = true
+  var l = line.open_line(s)
+  l = talk(l, "one")?
+  l.client.want_new_keys()
+  l = talk(l, "two")?
+  let id = l.client.open(0) ?? -1
+  let _ = l.client.write(id, "x".to_bytes())?
+  l.client.controls.append([
+    frames.StopSending(id, 1),
+    frames.MaxData(1),
+    frames.MaxStreamData(id, 1),
+    frames.MaxStreams(true, 1),
+    frames.DataBlocked(1),
+    frames.StreamDataBlocked(id, 1),
+    frames.StreamsBlocked(false, 1),
+    frames.PathChallenge(unhex("0011223344556677")),
+    frames.PathResponse(unhex("0011223344556677")),
+    frames.AckFrequency(0, 1, 20_000, 1),
+    frames.ImmediateAck,
+    frames.RetireConnectionId(1),
+  ])
+  l.server.controls.push(frames.NewToken("t".to_bytes()))
+  l.client.messages_out.push("m".to_bytes())
+  l.run(100)
+  l.client.reset(id, 4, 0)
+  l.gone = [l.count + 1]
+  l.run(3_000)
+  l.client.close(l.now, 5, "it's \"over\"", true)
+  l.run(100)
+
+  var names: Map[String, Int] = {}
+  for i in 1..count.get() + 1 {
+    let e: Entry = json.decode(lines.get(i) ?? "")
+    names[e.name] = (names[e.name] ?? 0) + 1
+  }
+  for name in ["transport:packet_sent", "transport:packet_received", "recovery:packet_lost", "recovery:metrics_updated", "security:key_updated", "transport:parameters_set", "transport:connection_closed"] {
+    assert(names.has(name), name)
+  }
+}

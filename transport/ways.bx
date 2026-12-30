@@ -32,7 +32,7 @@ extend Connection {
     var way = path.path(self.next_path, socket, from, false, self.settings, self.peer.max_udp)
     way.id = self.free_id(way.number)
     if way.id < 0 {
-      // Without a new id everybody on both networks would see that it's the same one.
+      // None is left: everybody on both networks can see that it's the same connection.
       way.id = self.path.id
     }
     self.next_path += 1
@@ -104,7 +104,7 @@ extend Connection {
 
   // Asks again, or gives a way up.
   var fn check_ways(self, now: Int) {
-    let wait = 3 * self.path.patience()
+    let wait = self.path.patience()
     if self.path.challenge.len() > 0 and now >= self.path.challenge_at + wait {
       if self.path.challenges < MOST_QUESTIONS {
         self.path.ask(now)
@@ -150,7 +150,7 @@ extend Connection {
         at = way.challenge_at
       }
     }
-    at == 0 ? 0 : at + 3 * self.path.patience()
+    at == 0 ? 0 : at + self.path.patience()
   }
 
   // ================================================================ a client's own moves
@@ -168,7 +168,7 @@ extend Connection {
       return Unavailable("{MOST_WAYS} ways are being tried already")
     }
     let number = self.next_path
-    let id = self.free_id(number)
+    let id = self.uses_ids() ? self.free_id(number) : 0
     if id < 0 {
       return Unavailable("the server gave no more ids")
     }

@@ -1,0 +1,365 @@
+/*
+  What streams can do beside carrying bytes: limits, turns, cuts and refusals. And messages
+  that may get lost.
+*/
+
+import tests.line
+import transport.connection
+import transport.streams
+import wire.frames
+import wire.hex.{unhex}
+import wire.reading.{nothing}
+
+private fn text(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+fn test_one_way_from_both_sides() -> ! {
+  var l = line.open_line(line.sides()?)
+  let mine = l.client.open(1) ?? -1
+  let theirs = l.server.open(1) ?? -1
+  assert_eq([mine, theirs], [2, 3])
+  let _ = l.client.write(mine, text("up"))?
+  let _ = l.server.write(theirs, text("down"))?
+  l.client.finish_stream(mine)
+  l.server.finish_stream(theirs)
+  l.run(50)
+  let up = l.server.read(mine, 10, l.now)
+  let down = l.client.read(theirs, 10, l.now)
+  assert_eq(up, streams.Got(text("up")))
+  assert_eq(down, streams.Got(text("down")))
+  let done = l.server.read(mine, 10, l.now)
+  assert_eq(done, streams.Done)
+  let over = l.server.read(mine, 10, l.now)
+  assert_eq(over, streams.Unknown)
+
+  // Nobody can read what only goes away.
+  let no = l.client.read(mine, 10, l.now)
+  assert_eq(no, streams.Unknown)
+  assert(not l.client.has_stream(mine), "it's over")
+}
+
+fn test_only_so_many() -> ! {
+  var s = line.sides()
+  s.server.max_streams = 2
+  var l = line.open_line(s)
+  let one = l.client.open(0) ?? -1
+  let _ = l.client.open(0)
+  assert_eq(l.client.open(0), none)
+  let _ = l.client.write(one, text("a"))?
+  l.client.finish_stream(one)
+  l.run(50)
+
+  // Once the first one is over in both directions, there's room for another.
+  let _ = l.server.read(one, 10, l.now)
+  let _ = l.server.read(one, 10, l.now)
+  l.server.finish_stream(one)
+  l.run(100)
+  assert(l.client_events.contains(connection.Room), "it's told")
+  let _ = l.client.read(one, 10, l.now)
+  assert_eq(l.client.open(0) ?? -1, 8)
+  assert_eq(l.client.open(0), none)
+
+  // The program of the server lets more in.
+  l.server.let_more(5, 0)
+  l.run(100)
+  assert_eq(l.client.open(0) ?? -1, 12)
+  l.server.let_more(1, 0)
+}
+
+fn test_room_that_the_program_gives() -> ! {
+  var s = line.sides()
+  s.server.max_one_way_streams = 1
+  s.server.release_streams = false
+  var l = line.open_line(s)
+  let one = l.client.open(1) ?? -1
+  let _ = l.client.write(one, text("work"))?
+  l.client.finish_stream(one)
+  l.run(50)
+  let _ = l.server.read(one, 10, l.now)
+  let _ = l.server.read(one, 10, l.now)
+  l.run(100)
+  assert_eq(l.client.open(1), none)
+  l.server.release(1)
+  l.server.release(1)
+  l.run(100)
+  assert_eq(l.client.open(1) ?? -1, 6)
+}
+
+fn test_what_cannot_be_written() -> ! {
+  var l = line.open_line(line.sides()?)
+  let nowhere = l.client.write(40, text("a")) catch e {
+    assert_eq(e.message, "nobody reads stream 40 any more")
+    false
+  }
+  assert(not nowhere, "there's no such stream")
+  let id = l.client.open(0) ?? -1
+  let _ = l.client.write(id, nothing())?
+  l.client.finish_stream(id)
+  let after = l.client.write(id, text("a")) catch e {
+    assert_eq(e.message, "stream 0 was finished already")
+    false
+  }
+  assert(not after, "it was finished")
+  l.client.finish_stream(id)
+  l.client.reset(id, 5, 0)
+  let cut = l.client.write(id, text("a")) catch _ { false }
+  assert(not cut, "it was cut")
+  l.client.reset(id, 5, 0)
+  l.client.reset(44, 5, 0)
+  l.client.prioritize(44, 5, true)
+  l.client.stop(44, 5, l.now)
+  l.run(100)
+}
+
+fn test_a_stream_that_is_given_up() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(0) ?? -1
+  let _ = l.client.write(id, text("half a "))?
+  l.run(50)
+  l.client.reset(id, 42, 0)
+  l.run(50)
+  let got = l.server.read(id, 100, l.now)
+  assert_eq(got, streams.Got(text("half a ")))
+  let how = l.server.read(id, 100, l.now)
+  assert_eq(how, streams.Broken(42))
+  assert(not l.server.streams.has(id) or l.server.streams.len() == 1, "only the other direction")
+
+  // Someone who waits is told.
+  let two = l.client.open(1) ?? -1
+  let _ = l.client.write(two, text("x"))?
+  l.run(50)
+  let _ = l.server.read(two, 100, l.now)
+  let wait = l.server.read(two, 100, l.now)
+  assert_eq(wait, streams.Wait)
+  l.client.reset(two, 43, 0)
+  l.run(50)
+  assert(l.server_events.contains(connection.Readable(two)), "there's news")
+  let then_ = l.server.read(two, 100, l.now)
+  assert_eq(then_, streams.Broken(43))
+}
+
+fn test_a_cut_that_keeps_the_beginning() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, text("head and body"))?
+
+  // The packet with it gets lost, so that the kept part has to be sent again.
+  l.gone = [l.count + 1]
+  l.send()
+  l.client.reset(id, 9, 4)
+  l.run(3_000)
+  let head = l.server.read(id, 4, l.now)
+  assert_eq(head, streams.Got(text("head")))
+  var how = l.server.read(id, 100, l.now)
+  match how {
+    Got(_) -> how = l.server.read(id, 100, l.now)
+    _ -> {}
+  }
+  assert_eq(how, streams.Broken(9))
+  l.run(500)
+  assert_eq(l.client.streams.len(), 0)
+
+  // More than there is, and all of it lost at first.
+  let two = l.client.open(1) ?? -1
+  let _ = l.client.write(two, text("abc"))?
+  l.client.reset(two, 9, 100)
+  l.run(100)
+  let got = l.server.read(two, 100, l.now)
+  assert_eq(got, streams.Got(text("abc")))
+}
+
+fn test_what_nobody_wants() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(0) ?? -1
+  let _ = l.client.write(id, "x".repeat(400_000).to_bytes())?
+  l.run(15)
+  l.server.stop(id, 77, l.now)
+  l.run(200)
+  assert(l.client_events.contains(connection.Stopped(id, 77)), "it's told")
+  assert(l.client.is_alive() and l.server.is_alive(), "nothing else ends")
+  let gone = l.server.read(id, 10, l.now)
+  assert_eq(gone, streams.Unknown)
+  l.server.stop(id, 77, l.now)
+
+  // One that was all here already.
+  let two = l.client.open(1) ?? -1
+  let _ = l.client.write(two, text("all"))?
+  l.client.finish_stream(two)
+  l.run(50)
+  l.server.stop(two, 1, l.now)
+  assert(not l.server.has_stream(two), "done")
+
+  // And one whose rest still comes, and ends.
+  let three = l.client.open(1) ?? -1
+  let _ = l.client.write(three, text("some"))?
+  l.run(50)
+  l.server.stop(three, 1, l.now)
+  l.client.finish_stream(three)
+  l.run(200)
+  assert(not l.server.has_stream(three), "done")
+}
+
+fn test_the_most_urgent_first() -> ! {
+  var s = line.sides()
+  s.client.fair = false
+  var l = line.open_line(s)
+  let slow = l.client.open(1) ?? -1
+  let fast = l.client.open(1) ?? -1
+  let late = l.client.open(1) ?? -1
+  let block = "x".repeat(30_000).to_bytes()
+  let _ = l.client.write(slow, block)?
+  let _ = l.client.write(late, block)?
+  let _ = l.client.write(fast, block)?
+  l.client.prioritize(late, 6, false)
+  l.client.prioritize(fast, 0, false)
+  assert_eq(l.client.ready, [fast, slow, late])
+  l.run(300)
+  var order: List[Int] = []
+  for e in l.server_events {
+    match e {
+      Came(id) -> order.push(id)
+      _ -> {}
+    }
+  }
+  assert_eq(order.len(), 3)
+  for id in [slow, fast, late] {
+    let got = l.server.read(id, 100_000, l.now)
+    assert_eq(got, streams.Got(block))
+  }
+}
+
+// A reader that takes its time stops the writer, and then it goes on.
+fn test_windows() -> ! {
+  var s = line.sides()
+  s.server.stream_window = 10_000
+  s.server.window = 15_000
+  var l = line.open_line(s)
+  let one = l.client.open(1) ?? -1
+  let two = l.client.open(1) ?? -1
+  let has_room = l.client.write(one, "a".repeat(50_000).to_bytes())?
+  assert(has_room, "less than the send buffer")
+  let _ = l.client.write(two, "b".repeat(50_000).to_bytes())?
+  l.run(500)
+  assert_eq(l.server.in_total, 15_000)
+
+  var got = 0
+  for _ in 0..200 {
+    for id in [one, two] {
+      let next = l.server.read(id, 3_000, l.now)
+      match next {
+        Got(data) -> got += data.len()
+        _ -> {}
+      }
+    }
+    l.run(20)
+  }
+  assert_eq(got, 100_000)
+  l.server.widen_to(1_000_000, l.now)
+  l.server.widen_to(1_000, l.now)
+  assert_eq(l.server.in_window, 1_000_000)
+}
+
+fn test_a_writer_that_waits_for_room() -> ! {
+  var s = line.sides()
+  s.client.send_buffer = 20_000
+  var l = line.open_line(s)
+  let id = l.client.open(1) ?? -1
+  let has_room = l.client.write(id, "a".repeat(30_000).to_bytes())?
+  assert(not has_room, "it's full")
+  l.run(300)
+  assert(l.client_events.contains(connection.Writable(id)), "there's room again")
+}
+
+// ================================================================ messages
+
+fn test_messages() -> ! {
+  var s = line.sides()
+  s.client.datagrams = true
+  s.server.datagrams = true
+  s.server.max_datagrams = 3
+  var l = line.open_line(s)
+  let most = l.client.largest_message()
+  assert(most > 1_100 and most < 1_452, "{most} fit")
+  l.client.messages_out.push("x".repeat(most).to_bytes())
+  l.run(50)
+  assert_eq(l.server.messages_in.len(), 1)
+  assert(l.server_events.contains(connection.Message), "one came")
+
+  // The oldest go when nobody reads them, and one that fits nowhere isn't sent.
+  for i in 0..5 {
+    l.client.messages_out.push(text("{i}"))
+  }
+  l.client.messages_out.push("x".repeat(3_000).to_bytes())
+  l.run(50)
+  assert_eq(l.server.messages_in, [text("2"), text("3"), text("4")])
+  assert_eq(l.server.counters.messages_dropped, 3)
+  assert_eq(l.client.counters.messages_dropped, 1)
+  l.client.messages_out.push(text("old"))
+  l.client.drop_message()
+  assert_eq(l.client.messages_out.len(), 0)
+
+  // To a side that takes none.
+  let quiet = line.open_line(line.sides()?)
+  assert_eq(quiet.client.largest_message(), 0)
+}
+
+// Lost frames that don't matter any more aren't said again; the others are.
+fn test_lost_frames() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(0) ?? -1
+  let _ = l.client.write(id, text("a"))?
+  l.run(100)
+  let all = [
+    frames.MaxData(1),
+    frames.MaxStreams(true, 1),
+    frames.MaxStreams(false, 1),
+    frames.MaxStreamData(id, 1),
+    frames.MaxStreamData(80, 1),
+    frames.StopSending(id, 1),
+    frames.StopSending(80, 1),
+    frames.ResetStream(80, 1, 1, 0),
+    frames.DataBlocked(l.client.out_most),
+    frames.DataBlocked(1),
+    frames.StreamDataBlocked(id, (l.client.streams[id] ?? streams.Stream(id)).most),
+    frames.StreamDataBlocked(80, 1),
+    frames.PathChallenge(unhex("0011223344556677")),
+    frames.AckFrequency(0, 5, 20_000, 1),
+  ]
+  l.client.controls.append(all)
+  l.gone = [l.count + 1]
+  l.send()
+  l.run(2_000)
+  assert(l.client.is_alive() and l.server.is_alive(), "it goes on")
+  assert(l.client.counters.packets_lost >= 1, "it was lost")
+  assert_eq(l.server.ack_every, 6)
+}
+
+// A reset that comes after the last byte changes nothing: all of it is here.
+fn test_a_cut_that_comes_too_late() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, text("all of it"))?
+  l.client.finish_stream(id)
+  l.run(50)
+  l.client.controls.push(frames.ResetStream(id, 9, 9, 0))
+  l.run(50)
+  let got = l.server.read(id, 100, l.now)
+  assert_eq(got, streams.Got(text("all of it")))
+  let how = l.server.read(id, 100, l.now)
+  assert_eq(how, streams.Done)
+}
+
+// Nobody can take part of a stream for the whole: a cut is never a normal end, not even
+// when everything that was sent before it was read.
+fn test_a_cut_is_not_an_end() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, text("pay 100"))?
+  l.run(50)
+  let _ = l.server.read(id, 100, l.now)
+  l.client.reset(id, 3, 0)
+  l.run(50)
+  let how = l.server.read(id, 100, l.now)
+  assert_eq(how, streams.Broken(3))
+}

@@ -348,11 +348,6 @@ extend Connection {
       self.was_read(s, data.len(), now)
       return Got(data)
     }
-    if s.got.is_done() {
-      s.getting = Over
-      self.keep_stream(s)
-      return Done
-    }
     if s.cut >= 0 and s.got.read >= s.cut_at {
       let code = s.cut
       let left = s.got.drop()
@@ -360,6 +355,11 @@ extend Connection {
       s.getting = Over
       self.keep_stream(s)
       return Broken(code)
+    }
+    if s.got.is_done() {
+      s.getting = Over
+      self.keep_stream(s)
+      return Done
     }
     s.wants_data = true
     self.streams[id] = s
@@ -502,6 +502,12 @@ extend Connection {
       return
     }
     var s = self.lift(id)
+    if s.got.is_whole() and s.cut < 0 {
+      // Everything was here already: the reset came too late to matter.
+      s.got.ends(size)?
+      self.streams[id] = s
+      return
+    }
     let before = s.got.highest
     s.got.ends(size)?
     s.got.highest = size
