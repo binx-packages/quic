@@ -218,8 +218,7 @@ type OpenWeb {
       let l = self.link(u, fresh, a.only_open)?
       let x = begin(l, self.web, a, u, whole) catch e {
         tries += 1
-        // It ended since it was used last.
-        if tries < 3 and not l.conn.is_open() {
+        if tries < 3 and may_ask_again(l.conn) {
           continue
         }
         return e
@@ -340,6 +339,15 @@ type Talk {
   // it said so, at most `ms` milliseconds.
   fn terms(self, ms: Int) -> Terms! {
     self.link.terms(ms)?
+  }
+}
+
+// Whether a connection ended since it was used last: another one may do better. Not when
+// this side closed it because the server broke the rules, which it would do again.
+private fn may_ask_again(c: Conn) -> Bool {
+  match c.ended() {
+    some(how) -> how.cause != "closed here" or how.code == codes.NO_ERROR
+    none -> false
   }
 }
 

@@ -456,6 +456,37 @@ fn test_a_server_that_hangs_up() -> ! {
   e.close(0, "")
 }
 
+// One that breaks the rules isn't asked again: this side closed the connection, and the
+// next one would go the same way.
+fn test_a_server_that_breaks_the_rules_is_asked_once() -> ! {
+  let p = kit.papers()
+  let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  spawn nonsense(e)
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  // It waits for the server's settings, so the connection is over before the request.
+  match web.open(quic.Ask("CONNECT", "https://127.0.0.1:{e.port}/", protocol: "echo")) {
+    ok(_) -> assert(false)
+    err(why) -> assert(why.message.contains("closed here"), why.message)
+  }
+  assert_eq(e.totals().accepted, 1)
+  web.close()
+  e.close(0, "")
+}
+
+private fn nonsense(e: quic.Endpoint) {
+  while true {
+    match e.accept() {
+      some(c) -> {
+        // A goodbye before the settings.
+        let s = c.open_one_way() catch _ { return }
+        s.write(unhex("00 07 01 00")) catch _ {}
+        let _ = c.wait_closed_within(5_000)
+      }
+      none -> return
+    }
+  }
+}
+
 // One that hangs up during the greeting, before any request, hung up before the request:
 // it's tried again like that one, and says why it failed at once, not after a wait.
 fn test_a_server_that_hangs_up_during_the_greeting() -> ! {
