@@ -78,7 +78,8 @@ type Incoming {
     if to > self.highest {
       self.highest = to
     }
-    if to <= self.edge {
+    // A piece may have no bytes: a stream's end that comes before the rest of it.
+    if to <= self.edge or data.len() == 0 {
       return
     }
     if self.loose {

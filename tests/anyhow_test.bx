@@ -122,6 +122,25 @@ fn test_any_order_of_pieces() -> ! {
   }
 }
 
+// A piece without bytes, further on than anything that arrived: the end of a stream that
+// comes before the rest of it, or somebody who tries what happens.
+fn test_an_empty_piece_before_the_others() -> ! {
+  for loose in [true, false] {
+    var g = Incoming()
+    if loose {
+      g.loosen()
+    }
+    g.add(3, nothing(), 10)?
+    g.ends(3)?
+    assert_eq(g.available(), 0)
+    assert(not g.is_whole(), "nothing is there")
+    g.add(0, text("tea"), 10)?
+    g.add(1, nothing(), 10)?
+    assert_eq(g.next(10), text("tea"))
+    assert(g.is_whole() and g.is_done(), "all of it is")
+  }
+}
+
 // ================================================================ without a real line
 
 fn test_looking_ahead() -> ! {
