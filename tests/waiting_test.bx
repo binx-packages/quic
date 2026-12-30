@@ -187,3 +187,14 @@ fn test_a_stream_that_comes_slowly() -> ! {
   }
   finish(p)
 }
+
+fn test_an_answer_in_the_same_moment_as_the_end() -> ! {
+  let reply: Channel[Int!] = channel(1)
+  let end = quic.End(quic.TimedOut)
+  reply.send(5)
+  assert_eq(conn.last_answer(reply, end)?, 5)
+  match conn.last_answer(reply, end) {
+    ok(_) -> panic("nothing was there")
+    err(e) -> assert(e.message.contains("nothing arrived"), e.message)
+  }
+}

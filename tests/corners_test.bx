@@ -339,6 +339,11 @@ fn test_a_cut_after_the_end() -> ! {
   assert_eq(end, streams.Done)
   l.server.got_reset(id, 1, 1, 0, l.now)
   assert(not l.server.streams.has(id), "it's gone")
+
+  // Nor does an answer or a loss that comes late.
+  l.client.piece_arrived(id, 0, 1, true)
+  l.client.piece_lost(id, 0, 1, true)
+  assert(not l.client.streams.has(id), "it stays away")
 }
 
 // ================================================================ ways

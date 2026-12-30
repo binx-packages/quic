@@ -218,13 +218,16 @@ private fn ask[T](c: Conn, m: Mail, reply: Channel[T!]) -> T! {
     how = over.receive() -> {
       let one = how ?? End("closed here")
       c.fate.set(one)
-
-      // The answer may have come in the same moment.
-      match reply.receive_within(0) {
-        Message(a) -> a
-        _ -> ended(one)
-      }
+      last_answer(reply, one)
     }
+  }
+}
+
+// The answer may have come in the same moment as the end.
+private fn last_answer[T](reply: Channel[T!], how: End) -> T! {
+  match reply.receive_within(0) {
+    Message(a) -> a
+    _ -> ended(how)
   }
 }
 
