@@ -177,8 +177,7 @@ fn listen_at(place: Place, s: Server) -> Endpoint! {
 */
 fn connect(host: String, port: Int, c: Client) -> Conn! {
   let to = look_up(host, port)?
-  let six = socket.remote(to).len() == 18
-  let e = open(Place(address: six ? "::" : "0.0.0.0"), false, 1)?
+  let e = open(Place(address: socket.beside(to)), false, 1)?
   let conn = e.connect(host, port, c) catch why {
     e.stop()
     return why

@@ -1,0 +1,15 @@
+{
+  "name": "quic_interop",
+  "dependencies": {
+    "quic": "..",
+    "x509": "github.com/binx-packages/x509@0.2.2"
+  },
+  "permissions": {
+    "quic": [
+      "network",
+      "files",
+      "environment",
+      "c"
+    ]
+  }
+}

@@ -2,3 +2,4 @@
 binx.lock
 bench/rust/target/
 .DS_Store
+interop/rust/target/

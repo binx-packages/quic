@@ -15,7 +15,7 @@ type Pair {
 
 private fn pair(port: Int, there: quic.Settings, here: quic.Settings) -> Pair! {
   let p = kit.papers()
-  let server = quic.listen(port, quic.Server(protocols: ["cafe"], identities: [p.server(["shop.example"])?], settings: there))
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: port), quic.Server(protocols: ["cafe"], identities: [p.server(["shop.example"])?], settings: there))
   let c = quic.connect("127.0.0.1", port, quic.Client(protocols: ["cafe"], roots: [p.root], name: "shop.example", settings: here))
   Pair(server, c, server.accept() ?? panic("nobody came"))
 }
@@ -127,7 +127,7 @@ fn test_everybody_hears_the_end() -> ! {
 fn test_a_try_that_takes_too_long() -> ! {
   let p = pair(21_202, quic.Settings(), quic.Settings())
   let conn = p.here
-  let first = soon(fn() -> ! { let _ = conn.try_way_to(quic.Place(address: "0.0.0.0"), "127.0.0.1", 21_997)? })
+  let first = soon(fn() -> ! { let _ = conn.try_way_to(quic.Place(address: "127.0.0.1"), "127.0.0.1", 21_997)? })
   time.sleep(50)
   p.there.close(1, "bye")
   let text = first.receive() ?? ""

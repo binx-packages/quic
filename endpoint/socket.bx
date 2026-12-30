@@ -68,6 +68,9 @@ type Socket {
 }
 
 fn open(place: Place, local: Bool) -> Socket! {
+  if place.port < 0 or place.port > 65_535 {
+    return Invalid("{place.port} isn't a port: they go to 65535")
+  }
   var host = nothing()
   if place.address != "" {
     host = match host_of(place.address) {
@@ -167,4 +170,14 @@ fn pair_of(text: String) -> Bytes! {
     none -> {}
   }
   Invalid("\"{text}\" isn't an address with a port, as in 203.0.113.7:4433")
+}
+
+// From where to talk to an address: whoever talks to this same computer has a port that
+// the network can't reach.
+fn beside(address: Bytes) -> String {
+  let to = remote(address)
+  if to.len() == 18 {
+    return address_text(to).starts_with("[::1]") ? "::1" : "::"
+  }
+  to.byte(2) == 127 ? "127.0.0.1" : "0.0.0.0"
 }

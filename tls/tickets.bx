@@ -7,6 +7,7 @@
 import crypto
 import protection.keys.{Suite}
 import shared
+import tls.exchange.{Group}
 import wire.reading.{Reader}
 import wire.writing.{Writer}
 
@@ -49,6 +50,9 @@ type Remembered {
   // The server's transport parameters, for early data.
   parameters: Bytes = "".to_bytes()
   chain: List[Bytes] = []
+  // The group that the server chose for the exchange, to begin with it the next time: a
+  // server that has to ask for it refuses early data.
+  group: Group = "X25519"
   note: Bytes = "".to_bytes()
 
   fn is_good(self, now: Int) -> Bool {

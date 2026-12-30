@@ -36,10 +36,20 @@ extend Tls {
     )
 
     // A share of the first group, and an old one beside the hybrid: nearly every server
-    // takes one of them, and no second question is needed.
-    self.share(s.groups[0])?
+    // takes one of them, and no second question is needed. A server that chose another one
+    // the last time gets that.
+    var first = [s.groups[0]]
     if s.groups[0] == exchange.X25519MLKEM768 and s.groups.contains(exchange.X25519) {
-      self.share(exchange.X25519)?
+      first.push(exchange.X25519)
+    }
+    match s.known {
+      some(r) -> if s.groups.contains(r.group) and not first.contains(r.group) {
+        first = [r.group]
+      }
+      none -> {}
+    }
+    for group in first {
+      self.share(group)?
     }
 
     match s.known {
@@ -310,6 +320,7 @@ extend Tls {
       version: self.settings.version,
       early: t.early,
       chain: chain,
+      group: self.group,
     )))
   }
 }

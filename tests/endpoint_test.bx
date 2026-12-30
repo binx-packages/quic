@@ -3,6 +3,7 @@
 */
 
 import crypto
+import env
 import net
 import quic
 import shared
@@ -55,7 +56,7 @@ private fn finish(e: quic.Endpoint) {
 
 fn test_a_question_and_its_answer() -> ! {
   let p = kit.papers()
-  let server = quic.listen(21_000, cafe(p)?)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_000), cafe(p)?)
   spawn server.each(echo)
 
   let shop = quic.connect("127.0.0.1", 21_000, visitor(p))
@@ -112,7 +113,7 @@ private fn ask_and_tell(c: quic.Conn, text: String, done: Channel[String]) {
 
 fn test_over_ipv6() -> ! {
   let p = kit.papers()
-  let server = quic.listen(21_002, cafe(p)?)
+  let server = quic.listen_at(quic.Place(address: "::1", port: 21_002), cafe(p)?)
   spawn server.each(echo)
   let shop = quic.connect("::1", 21_002, visitor(p)) catch e {
     // A computer without it.
@@ -123,9 +124,22 @@ fn test_over_ipv6() -> ! {
   assert_eq(shop.report()?.address, "[::1]:21002")
   assert_eq(ask(shop, "six")?, "sixsix")
 
-  // The same server, for the other kind of address.
-  let old = quic.connect("127.0.0.1", 21_002, visitor(p))
-  assert_eq(ask(old, "four")?, "fourfour")
+  finish(server)
+}
+
+// A server on all of the computer's addresses, for both kinds of clients. The network can
+// reach it, so it's only tried where that's wanted: ALL_ADDRESSES=1 ./test.sh, as GitHub does.
+fn test_all_addresses() -> ! {
+  if (env.get("ALL_ADDRESSES") ?? "") == "" {
+    return
+  }
+  let p = kit.papers()
+  let server = quic.listen(21_023, cafe(p)?)
+  spawn server.each(echo)
+  let four = quic.connect("127.0.0.1", 21_023, visitor(p))
+  assert_eq(ask(four, "four")?, "fourfour")
+  let six = quic.connect("::1", 21_023, visitor(p))
+  assert_eq(ask(six, "six")?, "sixsix")
   finish(server)
 }
 
@@ -133,7 +147,7 @@ fn test_over_ipv6() -> ! {
 
 fn test_a_server_that_nobody_vouches_for() -> ! {
   let p = kit.papers()
-  let server = quic.listen(21_003, cafe(p)?)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_003), cafe(p)?)
   var c = visitor(kit.papers_of("Another CA")?)
   let refused = why(quic.connect("127.0.0.1", 21_003, c))
   assert(refused.contains("authority") or refused.contains("CA"), refused)
@@ -169,7 +183,7 @@ fn test_clients_with_certificates() -> ! {
       return Forbidden("not this one")
     }
   }
-  let server = quic.listen(21_004, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_004), s)
   spawn server.each(echo)
   var c = visitor(p)
   let nobody = why(ask(quic.connect("127.0.0.1", 21_004, c)?, "hello"))
@@ -198,7 +212,7 @@ fn test_a_visitor_who_is_refused() -> ! {
     assert(v.address.starts_with("127.0.0.1:"), v.address)
     quic.Settings(max_streams: 3)
   }
-  let server = quic.listen(21_005, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_005), s)
   spawn server.each(echo)
   let refused = why(quic.connect("127.0.0.1", 21_005, visitor(p)))
   assert(refused.contains("refused"), refused)
@@ -215,7 +229,7 @@ fn test_a_visitor_who_is_ignored() -> ! {
   let p = kit.papers()
   var s = cafe(p)
   s.decide = fn(_v) => quic.Ignore
-  let server = quic.listen(21_006, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_006), s)
   var c = visitor(p)
   c.settings.handshake_timeout = 400
   let ignored = why(quic.connect("127.0.0.1", 21_006, c))
@@ -229,7 +243,7 @@ fn test_only_so_many_connections() -> ! {
   var s = cafe(p)
   s.per_visitor = 2
   s.private_addresses = true
-  let server = quic.listen(21_007, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_007), s)
   spawn server.each(echo)
   let one = quic.connect("127.0.0.1", 21_007, visitor(p))
   let two = quic.connect("127.0.0.1", 21_007, visitor(p))
@@ -248,13 +262,13 @@ fn test_only_so_many_connections() -> ! {
   // In all, and with nobody who accepts them.
   s.max_connections = 1
   s.max_waiting = 1
-  let small = quic.listen(21_008, s)
+  let small = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_008), s)
   let first = quic.connect("127.0.0.1", 21_008, visitor(p))
   let no = why(quic.connect("127.0.0.1", 21_008, visitor(p)))
   assert(no.contains("refused"), no)
   finish(small)
   s.max_connections = 10
-  let lazy = quic.listen(21_008, s)
+  let lazy = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_008), s)
   let _ = quic.connect("127.0.0.1", 21_008, visitor(p))?
   let waits = quic.connect("127.0.0.1", 21_008, visitor(p))
   let over = waits.wait_closed_within(3_000) ?? panic("it got in")
@@ -268,7 +282,7 @@ fn test_only_so_many_connections() -> ! {
 
 fn test_reading_and_writing_in_every_way() -> ! {
   let p = kit.papers()
-  let server = quic.listen(21_009, cafe(p)?)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_009), cafe(p)?)
   let c = quic.connect("127.0.0.1", 21_009, visitor(p))
   let there = server.accept_within(3_000) ?? panic("nobody came")
   assert(there.is_server and not c.is_server, "each its side")
@@ -384,7 +398,7 @@ private fn fault_of(f: fn() -> !) -> Error {
 
 fn test_waiting_for_what_was_given_up() -> ! {
   let p = kit.papers()
-  let server = quic.listen(21_010, cafe(p)?)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_010), cafe(p)?)
   let c = quic.connect("127.0.0.1", 21_010, visitor(p))
   let s = c.open()
   s.write("abc".to_bytes())
@@ -412,7 +426,7 @@ fn test_messages_over_a_real_line() -> ! {
   var s = cafe(p)
   s.settings.datagrams = true
   s.settings.max_datagrams = 4
-  let server = quic.listen(21_011, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_011), s)
   var v = visitor(p)
   let deaf = quic.connect("127.0.0.1", 21_011, v)
   let none_ = server.accept_within(3_000) ?? panic("nobody came")
@@ -449,7 +463,7 @@ fn test_the_rest_of_a_connection() -> ! {
   var s = cafe(p)
   s.settings.release_streams = false
   s.settings.max_streams = 1
-  let server = quic.listen(21_012, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_012), s)
   let c = quic.connect("127.0.0.1", 21_012, visitor(p))
   let there = server.accept() ?? panic("nobody came")
   c.ready()
@@ -496,18 +510,18 @@ private fn echo_one(c: quic.Conn) {
 
 fn test_a_second_port() -> ! {
   let p = kit.papers()
-  let server = quic.listen(21_013, cafe(p)?)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_013), cafe(p)?)
   spawn server.each(echo)
   let c = quic.connect("127.0.0.1", 21_013, visitor(p))
   assert_eq(ask(c, "a")?, "aa")
-  let way = c.try_way(quic.Place(address: "0.0.0.0"))
+  let way = c.try_way(quic.Place(address: "127.0.0.1"))
   c.use_way(way)
   assert_eq(ask(c, "b")?, "bb")
   assert(why(c.report()) == "it worked", "it goes on")
   assert_eq(fault_of(fn() => c.use_way(99)).message, "no way with the number 99")
 
   // Nobody is there.
-  let nowhere = why(c.try_way_to(quic.Place(address: "0.0.0.0"), "127.0.0.1", 21_998))
+  let nowhere = why(c.try_way_to(quic.Place(address: "127.0.0.1"), "127.0.0.1", 21_998))
   assert(nowhere.contains("nothing gets through") or nowhere.contains("too long"), nowhere)
   assert(why(c.try_way(quic.Place(address: "not here"))).contains("isn't an address"), "a wrong one")
   assert_eq(ask(c, "c")?, "cc")
@@ -518,7 +532,7 @@ fn test_the_address_that_a_server_prefers() -> ! {
   let p = kit.papers()
   var s = cafe(p)
   s.preferred = ["127.0.0.1:21015", "[::1]:21015"]
-  let server = quic.listen(21_014, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_014), s)
   spawn server.each(echo)
   let c = quic.connect("127.0.0.1", 21_014, visitor(p))
   assert_eq(ask(c, "a")?, "aa")
@@ -529,7 +543,7 @@ fn test_the_address_that_a_server_prefers() -> ! {
   assert_eq(ask(c, "b")?, "bb")
   finish(server)
   s.preferred = ["shop.example:443"]
-  assert(why(quic.listen(21_014, s)).contains("isn't an address with a port"), "a name isn't enough")
+  assert(why(quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_014), s)).contains("isn't an address with a port"), "a name isn't enough")
 }
 
 // ================================================================ coming back
@@ -538,7 +552,7 @@ fn test_coming_back() -> ! {
   let p = kit.papers()
   var s = cafe(p)
   s.early = true
-  let server = quic.listen(21_016, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_016), s)
   spawn server.each(echo)
   var v = visitor(p)
   let memory = quic.memory(10)
@@ -571,7 +585,7 @@ fn test_a_proof_for_later() -> ! {
   s.retry_after = 0
   s.per_visitor = 5
   s.private_addresses = true
-  let server = quic.listen(21_017, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_017), s)
   spawn server.each(echo)
   var v = visitor(p)
   v.memory = quic.memory(10)
@@ -589,7 +603,7 @@ fn test_a_proof_for_later() -> ! {
 
   // A server that gives none.
   s.token_life = 0
-  let strict = quic.listen(21_017, s)
+  let strict = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_017), s)
   spawn strict.each(echo)
   let c = quic.connect("127.0.0.1", 21_017, v)
   assert_eq(ask(c, "c")?, "cc")
@@ -602,7 +616,7 @@ fn test_versions() -> ! {
   let p = kit.papers()
   var s = cafe(p)
   s.versions = ["2"]
-  let server = quic.listen(21_018, s)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_018), s)
   spawn server.each(echo)
   let c = quic.connect("127.0.0.1", 21_018, visitor(p))
   assert_eq(ask(c, "a")?, "aa")
@@ -619,7 +633,7 @@ fn test_versions() -> ! {
 
 fn test_what_is_not_quic() -> ! {
   let p = kit.papers()
-  let server = quic.listen(21_019, cafe(p)?)
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_019), cafe(p)?)
   let me = quic.endpoint(quic.Place(address: "127.0.0.1", port: 21_020))
   me.send_other("127.0.0.1", 21_019, "\u{1}hello".to_bytes())
   let got = server.receive_other() ?? panic("nothing came")
@@ -629,7 +643,7 @@ fn test_what_is_not_quic() -> ! {
   finish(me)
 
   // Noise, and packets of a connection that nobody knows: those are told so.
-  let udp = net.udp(0)
+  let udp = net.udp_on("127.0.0.1", 0)
   let to = net.peer("127.0.0.1", 21_019)
   for data in ["@", "\u{41}{"x".repeat(30)}", "", "abc"] {
     udp.send(to, data.to_bytes())
@@ -690,18 +704,19 @@ fn test_settings_that_make_no_sense() -> ! {
     assert(why(quic.endpoint(place)) != "it worked", "{place.address}")
   }
   assert(why(quic.connect("127.0.0.1", 0, visitor(p))).contains("between 1 and 65535"), "no port")
+  assert(why(quic.listen(70_000, s)).contains("isn't a port"), "a port that can't be")
   s.identities = []
-  assert(why(quic.listen(21_022, s)).contains("needs a certificate"), "nobody")
+  assert(why(quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_022), s)).contains("needs a certificate"), "nobody")
   s = cafe(p)
   s.protocols = []
-  assert(why(quic.listen(21_022, s)).contains("name of what it speaks"), "nothing")
+  assert(why(quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_022), s)).contains("name of what it speaks"), "nothing")
   s = cafe(p)
   s.clients = "asked"
-  assert(why(quic.listen(21_022, s)).contains("authorities"), "whom to believe")
+  assert(why(quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_022), s)).contains("authorities"), "whom to believe")
   s = cafe(p)
-  let one = quic.listen(21_022, s)
-  assert(why(quic.listen(21_022, s)).contains("can't use the UDP port 21022"), "it's taken")
+  let one = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_022), s)
+  assert(why(quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_022), s)).contains("can't use the UDP port 21022"), "it's taken")
   assert(fault_of(fn() => one.serve(s)).message.contains("a server on this port already"), "one is enough")
   finish(one)
-  finish(quic.listen(21_022, s)?)
+  finish(quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_022), s)?)
 }

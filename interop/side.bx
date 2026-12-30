@@ -1,0 +1,318 @@
+/*
+  interop/side.bx: this package with other programs on the other side, both ways. The same
+  steps are tried by every client, and every server sends back what it gets.
+
+    side serve PORT FOLDER [retry] [ask]      a server; the certificates are in FOLDER
+    side client PORT FOLDER [2] [cert]        a client that says how each step went
+    side papers FOLDER                        makes the certificates
+    side relay PORT TO [bad]                  passes packets on, `bad`: loses, doubles
+                                              and swaps some of them
+*/
+
+import crypto
+import fs
+import net
+import os
+import quic
+import x509
+
+private fn settings() -> quic.Settings {
+  quic.Settings(datagrams: true, max_streams: 200, max_one_way_streams: 200, idle_timeout: 10_000)
+}
+
+fn main() -> ! {
+  let args = os.args()
+  let port = args[1].to_int() ?? 0
+  match args[0] {
+    "papers" -> papers(args[1])
+    "serve" -> serve(port, args[2], args)
+    "client" -> client(port, args[2], args)
+    "relay" -> relay(port, args[2].to_int() ?? 0, args.contains("bad"))
+    _ -> panic("what is \"{args[0]}\"?")
+  }
+}
+
+private fn papers(dir: String) -> ! {
+  let key = x509.generate_p256()
+  let root = x509.self_signed(x509.ca_template("Montreal Test CA", 10)?, key)
+  fs.write("{dir}/ca.pem", root.pem())
+  let one = x509.generate_p256()
+  fs.write("{dir}/server.pem", x509.issue(x509.server_template(["shop.example"], 5)?, one.public_key()?, root, key)?.pem())
+  fs.write("{dir}/server.key", one.pem())
+  let two = x509.generate_p256()
+  fs.write("{dir}/client.pem", x509.issue(x509.client_template("till-4", 5)?, two.public_key()?, root, key)?.pem())
+  fs.write("{dir}/client.key", two.pem())
+}
+
+private fn root(dir: String) -> List[x509.Certificate]! {
+  [x509.parse_pem(fs.read("{dir}/ca.pem")?)?]
+}
+
+// ================================================================ the server
+
+private fn serve(port: Int, dir: String, args: List[String]) -> ! {
+  var s = quic.Server(protocols: ["cafe"], identities: [quic.identity_files("{dir}/server.pem", "{dir}/server.key")?], early: true, settings: settings())
+  if args.contains("retry") {
+    s.retry_after = 0
+  }
+  if args.contains("ask") {
+    s.clients = "known"
+    s.roots = root(dir)
+  }
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: port), s)
+  print("ready")
+  server.each(echo)
+}
+
+private fn echo(c: quic.Conn) {
+  spawn messages(c)
+  spawn one_way(c)
+  while true {
+    match c.accept() {
+      some(s) -> spawn answer(c, s)
+      none -> return
+    }
+  }
+}
+
+private fn messages(c: quic.Conn) {
+  while true {
+    match c.receive_message() {
+      some(m) -> c.send_message(m) catch _ { return }
+      none -> return
+    }
+  }
+}
+
+private fn one_way(c: quic.Conn) {
+  while true {
+    match c.accept_one_way() {
+      some(s) -> spawn back(c, s)
+      none -> return
+    }
+  }
+}
+
+private fn back(c: quic.Conn, s: quic.Stream) {
+  let data = s.read_all(104_857_600) catch _ { return }
+  let up = c.open_one_way() catch _ { return }
+  up.write_last(data) catch _ {}
+}
+
+private fn answer(c: quic.Conn, s: quic.Stream) {
+  let data = s.read_all(104_857_600) catch _ {
+    s.reset(7) catch _ {}
+    return
+  }
+  match data.to_string() ?? "" {
+    "please reset" -> s.reset(42) catch _ {}
+    "please close" -> c.close(9, "as you wish")
+    _ -> s.write_last(data) catch _ {}
+  }
+}
+
+// ================================================================ the client
+
+private fn attempt(name: String, f: fn() -> !) {
+  match f() {
+    ok -> print("ok {name}")
+    err(e) -> print("FAILED {name}: {e.message}")
+  }
+}
+
+private fn send(s: quic.Stream, data: Bytes) {
+  s.write_last(data) catch _ {}
+}
+
+private fn ping(c: quic.Conn, data: Bytes) -> ! {
+  let s = c.open_within(15_000)
+  spawn send(s, data)
+  let got = s.read_all_within(104_857_600, 15_000)
+  if got != data {
+    return error("{got.len()} of {data.len()} bytes came back")
+  }
+}
+
+private fn one_of(c: quic.Conn, i: Int, done: Channel[String]) {
+  match ping(c, "stream {i}".to_bytes()) {
+    ok -> done.send("")
+    err(e) -> done.send(e.message)
+  }
+}
+
+private fn many(c: quic.Conn) -> ! {
+  let done: Channel[String] = channel(300)
+  for i in 0..300 {
+    spawn one_of(c, i, done)
+  }
+  for _ in 0..300 {
+    let how = done.receive() ?? ""
+    if how != "" {
+      return error(how)
+    }
+  }
+}
+
+private fn up_and_down(c: quic.Conn) -> ! {
+  c.open_one_way()?.write_last("up".to_bytes())
+  match c.accept_one_way_within(15_000)? {
+    some(s) -> if s.read_all_within(100, 15_000)? != "up".to_bytes() {
+      return error("other bytes")
+    }
+    none -> return error("no stream came")
+  }
+}
+
+private fn message(c: quic.Conn) -> ! {
+  // They may be lost, so a few are tried.
+  for _ in 0..20 {
+    c.send_message("message".to_bytes())
+    match c.receive_message_within(500) {
+      ok(some(m)) -> if m == "message".to_bytes() {
+        return
+      }
+      ok(none) -> return error("the connection is over")
+      err(_) -> {}
+    }
+  }
+  return error("no message came back")
+}
+
+private fn reset(c: quic.Conn) -> ! {
+  let s = c.open()
+  s.write_last("please reset".to_bytes())
+  match s.read_all_within(100, 15_000) {
+    ok(_) -> return error("it wasn't reset")
+    err(e) -> if (quic.app_code(e) ?? 0) != 42 {
+      return e
+    }
+  }
+}
+
+private fn new_keys(c: quic.Conn, big: Bytes) -> ! {
+  for _ in 0..3 {
+    c.new_keys()
+    ping(c, big.slice(0, 100_000))
+  }
+}
+
+private fn another_way(c: quic.Conn, big: Bytes) -> ! {
+  let way = c.try_way(quic.Place(address: "127.0.0.1"))
+  c.use_way(way)
+  ping(c, big.slice(0, 200_000))
+}
+
+private fn closed(c: quic.Conn) -> ! {
+  c.open()?.write_last("please close".to_bytes())
+  let end = c.wait_closed_within(15_000) ?? return_open()
+  if end.code != 9 or end.why != "as you wish" {
+    return error("got {end.code} \"{end.why}\"")
+  }
+}
+
+private fn return_open() -> quic.End {
+  quic.End(quic.TimedOut, why: "it wasn't closed")
+}
+
+private fn early(port: Int, client: quic.Client) -> ! {
+  var again = client
+  again.early = true
+  let c = quic.connect("127.0.0.1", port, again)
+  ping(c, "early".to_bytes())
+  c.ready()
+  let r = c.report()
+  if not r.resumed or not r.early {
+    return error("resumed {r.resumed}, early {r.early}")
+  }
+  c.close(0, "")
+}
+
+private fn client(port: Int, dir: String, args: List[String]) -> ! {
+  var v = quic.Client(protocols: ["cafe"], roots: root(dir)?, name: "shop.example", memory: quic.memory(4), settings: settings())
+  if args.contains("2") {
+    v.versions = ["2"]
+  }
+  if args.contains("cert") {
+    v.identities = [quic.identity_files("{dir}/client.pem", "{dir}/client.key")?]
+  }
+  let c = quic.connect("127.0.0.1", port, v) catch e {
+    print("FAILED handshake: {e.message}")
+    return
+  }
+  let r = c.report()
+  print("ok handshake")
+  print("   version {r.version}, {r.suite}, {r.group}")
+  let big = "0123456789abcdef".repeat(327_680).to_bytes()
+  attempt("small", fn() => ping(c, "hello".to_bytes()))
+  attempt("empty", fn() => ping(c, "".to_bytes()))
+  attempt("5 MB", fn() => ping(c, big))
+  attempt("300 streams", fn() => many(c))
+  attempt("one way", fn() => up_and_down(c))
+  attempt("messages", fn() => message(c))
+  attempt("reset", fn() => reset(c))
+  attempt("new keys", fn() => new_keys(c, big))
+  attempt("another way", fn() => another_way(c, big))
+  attempt("closed by the server", fn() => closed(c))
+  attempt("coming back with early data", fn() => early(port, v))
+}
+
+// ================================================================ a bad network
+
+// Passes packets on, each client through a socket of its own, as a router does.
+private fn relay(port: Int, to: Int, bad: Bool) -> ! {
+  let front = net.udp_on("127.0.0.1", port)
+  let server = net.peer("127.0.0.1", to)
+  var ways: Map[String, net.Udp] = {}
+  var held: Bytes? = none
+  print("ready")
+  while true {
+    let p = front.receive() ?? panic("closed")
+    let who = p.from.text()
+    let known = ways[who]
+    let way = match known {
+      some(w) -> w
+      none -> {
+        let w = net.udp_on("127.0.0.1", 0)
+        spawn backwards(w, front, p.from, bad)
+        ways[who] = w
+        w
+      }
+    }
+    held = pass(way, server, p.data, held, bad)
+  }
+}
+
+private fn backwards(way: net.Udp, front: net.Udp, client: net.Peer, bad: Bool) {
+  var held: Bytes? = none
+  while true {
+    let p = way.receive() ?? panic("closed")
+    held = pass(front, client, p.data, held, bad)
+  }
+}
+
+// One of 50 is lost, one of 50 comes twice, one of 20 changes places with the next one.
+private fn pass(out: net.Udp, to: net.Peer, data: Bytes, held: Bytes?, bad: Bool) -> Bytes? {
+  let dice = bad ? crypto.random_bytes(1).byte(0) : 100
+  if dice < 5 {
+    return held
+  }
+  if dice >= 10 and dice < 23 {
+    match held {
+      none -> return some_bytes(data)
+      some(_) -> {}
+    }
+  }
+  out.send(to, data) catch _ {}
+  if dice < 10 {
+    out.send(to, data) catch _ {}
+  }
+  match held {
+    some(h) -> out.send(to, h) catch _ {}
+    none -> {}
+  }
+  none
+}
+
+private fn some_bytes(b: Bytes) -> Bytes? {
+  b
+}

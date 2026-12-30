@@ -292,20 +292,27 @@ fn test_a_second_question_for_a_group() -> ! {
     var server = kit.server_settings(p)
     server.groups = [exchange.P384]
     server.suites = [suite]
+    server.early = true
     var t = talk(kit.client_settings(p), server, 0)
     t.go()?
     assert_eq(t.client.group, exchange.P384)
     assert_eq(secrets(t.client_steps, true), secrets(t.server_steps, false))
     assert(t.client.asked_again and t.server.asked_again, "it was asked again")
 
-    // The next time it comes back, and is asked again as well.
+    // The next time it begins with the right one, and early data is taken.
     var client = kit.client_settings(p)
     client.known = t.learned()?
     client.early = true
-    server.early = true
     var u = talk(client, server, 1_000)
     u.go()?
-    assert(u.client.resumed and u.server.resumed and not u.client.early, "it was remembered")
+    assert(u.client.resumed and u.server.resumed and u.client.early, "it was remembered")
+    assert(not u.client.asked_again, "once was enough")
+
+    // A server that has changed its mind asks again, and refuses early data.
+    server.groups = [exchange.P256]
+    u = talk(client, server, 1_000)
+    u.go()?
+    assert(u.client.asked_again and u.client.resumed and not u.client.early, "asked again")
   }
 
   // Both hashes offered, and a ticket for the one that isn't chosen.
