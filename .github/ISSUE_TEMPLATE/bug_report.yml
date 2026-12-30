@@ -1,0 +1,52 @@
+name: 🐞 Bug report
+description: "Something the quic package does wrong"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem with quic (QUIC and HTTP/3, client and server, for BinX). If it looks like a problem in BinX itself, report it in binx-lang/compiler instead.
+
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Your setup
+      description: Paste the output of `binx report --info` (your system, binx and project), or say where it happens, like "the playground in Firefox".
+      render: markdown
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: binx version
+      description: The output of `binx --version`.
+      placeholder: "binx 0.1.0 (edition 2027)"
+    validations:
+      required: true
+
+  - type: input
+    id: package
+    attributes:
+      label: quic version
+      description: The version in your binx.lock.
+    validations:
+      required: true
+
+  - type: textarea
+    id: program
+    attributes:
+      label: The smallest program that shows it
+      description: A short program, with a server of its own on 127.0.0.1 when that shows it, and otherwise what the other side runs (a browser, `quic-go 0.67`). Leave out every private key, every file of `key_log`, and the names and addresses of your own machines.
+      render: binx
+    validations:
+      required: true

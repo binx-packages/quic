@@ -22,7 +22,7 @@ export endpoint.conn.{Conn, Stream}
 export endpoint.endpoint.{Endpoint, connect, endpoint, listen, listen_at}
 export endpoint.errors.{app_code, timed_out}
 export endpoint.hub.{Stray, Totals}
-export endpoint.mail.{Piece, Report}
+export endpoint.mail.{Piece, Report, StreamReport}
 export endpoint.memory.{Memory, memory}
 export endpoint.server.{Decision, Server, Visitor}
 export endpoint.socket.{Place}

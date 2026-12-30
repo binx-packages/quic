@@ -1,0 +1,214 @@
+/*
+  bench/speed.bx: the works that run.sh measures, client and server. go/ and rust/ hold the
+  same with quic-go and with quinn and h3.
+
+    speed papers FOLDER            makes the certificates
+    speed serve PORT FOLDER        a server; HTTP/3 on the next port
+    speed WORK PORT FOLDER         prints how many milliseconds it took:
+      one       one stream with 256 MB
+      many      64 streams at once with 4 MB each
+      connect   500 connections, 8 at a time, each with a whole handshake
+      requests  20,000 small questions over HTTP/3, 64 at a time, on one connection
+      hold      opens 500 connections, says "held", and keeps them
+
+  With TUNED=1 in the environment: several datagrams with one call to the system also where
+  that isn't an official way (macOS), and wide windows from the start.
+*/
+
+import env
+import fs
+import http
+import os
+import quic
+import time
+import x509
+
+let BLOCK = 262_144
+let MANY = 64
+let CONNECTIONS = 500
+let REQUESTS = 20_000
+
+fn main() -> ! {
+  let args = os.args()
+  if args[0] == "papers" {
+    papers(args[1])
+    return
+  }
+  let port = args[1].to_int() ?? 0
+  let dir = args[2]
+  match args[0] {
+    "serve" -> serve(port, dir)
+    "hold" -> hold(port, dir)
+    "one", "many", "connect", "requests" -> {
+      let took = work(args[0], port, dir)
+      print("{took.to_float() / 1_000_000.0}")
+    }
+    _ -> panic("what is \"{args[0]}\"?")
+  }
+}
+
+private fn tuned() -> Bool {
+  (env.get("TUNED") ?? "") != ""
+}
+
+private fn place(port: Int) -> quic.Place {
+  quic.Place(address: "127.0.0.1", port: port, fast: tuned())
+}
+
+private fn settings() -> quic.Settings {
+  if tuned() {
+    return quic.Settings(stream_window: 6_291_456, window: 15_728_640, send_buffer: 4_194_304)
+  }
+  quic.Settings()
+}
+
+private fn papers(dir: String) -> ! {
+  let key = x509.generate_p256()
+  let root = x509.self_signed(x509.ca_template("Montreal Test CA", 10)?, key)
+  fs.write("{dir}/ca.pem", root.pem())
+  let one = x509.generate_p256()
+  fs.write("{dir}/server.pem", x509.issue(x509.server_template(["shop.example"], 5)?, one.public_key()?, root, key)?.pem())
+  fs.write("{dir}/server.key", one.pem())
+}
+
+// ================================================================ the server
+
+private fn serve(port: Int, dir: String) -> ! {
+  let identity = quic.identity_files("{dir}/server.pem", "{dir}/server.key")
+  let server = quic.listen_at(place(port), quic.Server(protocols: ["speed"], identities: [identity], settings: settings()))
+  let site = quic.site_at(place(port + 1), quic.Server(identities: [identity], settings: settings()), quic.Site(hello))
+  print("ready")
+  server.each(visit)
+  site.wait()
+}
+
+private fn hello(_r: http.Request) -> http.Response {
+  http.text("hello")
+}
+
+private fn visit(c: quic.Conn) {
+  while true {
+    match c.accept() {
+      some(s) -> {
+        spawn count(s)
+      }
+      none -> return
+    }
+  }
+}
+
+// Answers with how many bytes came.
+private fn count(s: quic.Stream) {
+  var total = 0
+  while true {
+    let got = s.read() catch _ { return }
+    match got {
+      some(data) -> total += data.len()
+      none -> break
+    }
+  }
+  s.write_last("{total}".to_bytes()) catch _ {}
+}
+
+// ================================================================ the client
+
+private fn client(dir: String) -> quic.Client! {
+  quic.Client(protocols: ["speed"], roots: [x509.parse_pem(fs.read("{dir}/ca.pem")?)?], name: "shop.example", settings: settings())
+}
+
+private fn work(what: String, port: Int, dir: String) -> Int! {
+  let c = client(dir)
+  let done: Channel[Bool!] = channel()
+  match what {
+    "connect" -> {
+      let from = time.now_ns()
+      for i in 0..8 {
+        spawn connections(port, c, CONNECTIONS / 8 + (i < CONNECTIONS % 8 ? 1 : 0), done)
+      }
+      wait(done, 8)
+      time.now_ns() - from
+    }
+    "requests" -> {
+      let web = quic.web_at(place(0), quic.Web(client: c))
+      let _ = web.get("https://127.0.0.1:{port + 1}/")
+      let from = time.now_ns()
+      for i in 0..MANY {
+        spawn questions(web, "https://127.0.0.1:{port + 1}/", REQUESTS / MANY + (i < REQUESTS % MANY ? 1 : 0), done)
+      }
+      wait(done, MANY)
+      time.now_ns() - from
+    }
+    _ -> {
+      let line = quic.endpoint(place(0))?.connect("127.0.0.1", port, c)
+      let streams = what == "one" ? 1 : MANY
+      let block = "x".repeat(BLOCK).to_bytes()
+      let from = time.now_ns()
+      for _ in 0..streams {
+        spawn send(line, block, 1_024 / streams, done)
+      }
+      wait(done, streams)
+      time.now_ns() - from
+    }
+  }
+}
+
+private fn wait(done: Channel[Bool!], n: Int) -> ! {
+  for _ in 0..n {
+    let _ = (done.receive() ?? true)?
+  }
+}
+
+private fn send(c: quic.Conn, block: Bytes, times: Int, done: Channel[Bool!]) {
+  done.send(sent(c, block, times))
+}
+
+private fn sent(c: quic.Conn, block: Bytes, times: Int) -> Bool! {
+  let s = c.open()
+  for _ in 0..times {
+    s.write(block)
+  }
+  s.finish()
+  let told = s.read_all(100).to_string_lossy()
+  if told != "{block.len() * times}" {
+    return Invalid("the server counted {told}")
+  }
+  true
+}
+
+private fn connections(port: Int, c: quic.Client, times: Int, done: Channel[Bool!]) {
+  done.send(connected(port, c, times))
+}
+
+private fn connected(port: Int, c: quic.Client, times: Int) -> Bool! {
+  let e = quic.endpoint(place(0))
+  for _ in 0..times {
+    e.connect("127.0.0.1", port, c)?.close(0, "")
+  }
+  true
+}
+
+private fn questions(web: quic.OpenWeb, url: String, times: Int, done: Channel[Bool!]) {
+  done.send(asked(web, url, times))
+}
+
+private fn asked(web: quic.OpenWeb, url: String, times: Int) -> Bool! {
+  for _ in 0..times {
+    if web.get(url)?.body != "hello" {
+      return Invalid("another answer")
+    }
+  }
+  true
+}
+
+// Keeps connections open until what it reads ends.
+private fn hold(port: Int, dir: String) -> ! {
+  let c = client(dir)
+  let e = quic.endpoint(place(0))
+  var all: List[quic.Conn] = []
+  for _ in 0..CONNECTIONS {
+    all.push(e.connect("127.0.0.1", port, c)?)
+  }
+  print("held")
+  time.sleep(8_000)
+  print("{all.len()}")
+}

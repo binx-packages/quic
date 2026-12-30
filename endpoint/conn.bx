@@ -4,7 +4,7 @@
 */
 
 import endpoint.errors.{ended, too_late}
-import endpoint.mail.{Fate, Mail, Piece, Report}
+import endpoint.mail.{Fate, How, Mail, Piece, Report, StreamReport}
 import endpoint.socket.{Place, look_up}
 import time
 import transport.connection.{End}
@@ -193,6 +193,12 @@ type Conn {
     tell(self, mail.Close(code, why, false)) catch _ {}
   }
 
+  // How many bytes of a stream `write` takes before it waits, from now on (the setting
+  // `send_buffer`).
+  fn hold(self, bytes: Int) -> ! {
+    tell(self, mail.Hold(bytes))?
+  }
+
   // Waits until everything that was written on every stream arrived, at most `ms`
   // milliseconds: `close` doesn't wait for it.
   fn settle(self, ms: Int) -> ! {
@@ -264,9 +270,9 @@ private fn tell(c: Conn, m: Mail) -> ! {
   }
 }
 
-private fn read(c: Conn, id: Int, most: Int, ms: Int) -> Piece! {
+private fn read(c: Conn, id: Int, most: Int, ms: Int, how: How) -> Piece! {
   let reply: Channel[Piece!] = channel(1)
-  ask(c, mail.Read(id, most, moment(ms), reply), reply)
+  ask(c, mail.Read(id, most, how, moment(ms), reply), reply)
 }
 
 private fn write(c: Conn, id: Int, data: Bytes, last: Bool, ms: Int) -> ! {
@@ -324,6 +330,13 @@ type Stream {
     write(self.conn, self.id, text.to_bytes(), false, 0)?
   }
 
+  // Hands over only what there is room for now, and says how many bytes that were: 0 when
+  // too many wait already.
+  fn try_write(self, data: Bytes) -> Int! {
+    let reply: Channel[Int!] = channel(1)
+    ask(self.conn, mail.TryWrite(self.id, data, reply), reply)
+  }
+
   fn write_within(self, data: Bytes, ms: Int) -> ! {
     write(self.conn, self.id, data, false, ms)?
   }
@@ -378,21 +391,38 @@ type Stream {
   // The next bytes, `none` at the end. Fails when the other side gave the stream up, or
   // when the connection ended.
   fn read(self) -> Bytes?! {
-    read(self.conn, self.id, MOST, 0)?.data
+    read(self.conn, self.id, MOST, 0, mail.InOrder)?.data
   }
 
   // At most `most` bytes.
   fn read_most(self, most: Int) -> Bytes?! {
-    read(self.conn, self.id, most, 0)?.data
+    read(self.conn, self.id, most, 0, mail.InOrder)?.data
   }
 
   fn read_within(self, ms: Int) -> Bytes?! {
-    read(self.conn, self.id, MOST, ms)?.data
+    read(self.conn, self.id, MOST, ms, mail.InOrder)?.data
   }
 
   // The next bytes, and whether they may be early data that somebody sent again.
   fn read_piece(self, most: Int, ms: Int) -> Piece! {
-    read(self.conn, self.id, most, ms)
+    read(self.conn, self.id, most, ms, mail.InOrder)
+  }
+
+  // The next bytes, at most `most`, without taking them away: `read` gives them again.
+  fn look(self, most: Int, ms: Int) -> Bytes?! {
+    read(self.conn, self.id, most, ms, mail.Looking)?.data
+  }
+
+  // Bytes as soon as they arrive, also when some before them are still missing: `at` says
+  // where they belong. From then on every way of reading gives them like that.
+  fn read_any(self, most: Int, ms: Int) -> Piece! {
+    read(self.conn, self.id, most, ms, mail.AsTheyCome)
+  }
+
+  // How much was written, arrived, came and was read, and how urgent it is.
+  fn report(self) -> StreamReport! {
+    let reply: Channel[StreamReport!] = channel(1)
+    ask(self.conn, mail.AskStream(self.id, reply), reply)
   }
 
   // Exactly so many bytes: fails when the stream ends before.
@@ -430,7 +460,7 @@ private fn read_until(s: Stream, limit: Int, until: Int) -> Bytes! {
     if until > 0 and left <= 0 {
       return too_late("reading from stream {s.id}")
     }
-    match read(s.conn, s.id, MOST, left)?.data {
+    match read(s.conn, s.id, MOST, left, mail.InOrder)?.data {
       some(data) -> {
         if out.len() + data.len() > limit {
           s.stop(0)?

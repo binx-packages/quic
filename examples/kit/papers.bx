@@ -1,0 +1,21 @@
+/*
+  kit/papers.bx: certificates for the examples, made each time and valid for a day. A real
+  server has its own from an authority: quic.identity_files("cert.pem", "key.pem").
+*/
+
+import quic
+import x509
+
+type Papers {
+  // The authority, which the client has to know.
+  root: x509.Certificate
+  server: quic.Identity
+}
+
+fn papers() -> Papers! {
+  let key = x509.generate_p256()
+  let root = x509.self_signed(x509.ca_template("Montreal Example CA", 1)?, key)
+  let own = x509.generate_p256()
+  let one = x509.issue(x509.server_template(["shop.example"], 1)?, own.public_key()?, root, key)
+  Papers(root, quic.identity(one.pem(), own.pem())?)
+}

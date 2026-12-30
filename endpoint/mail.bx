@@ -13,14 +13,40 @@ type Piece {
   data: Bytes?
   // Whether any of them came as early data.
   early: Bool
+  // Where in the stream they begin.
+  at: Int = 0
+}
+
+// How to read: the next bytes, those that are there in any order, or without taking them.
+enum How {
+  InOrder
+  AsTheyCome
+  Looking
+}
+
+// How a stream is doing.
+type StreamReport {
+  // Bytes that were written, and those of them that arrived.
+  written: Int
+  arrived: Int
+  // Bytes that came and were read, and how many there will be in all: -1 while the other
+  // side didn't say.
+  came: Int
+  read: Int
+  size: Int
+  urgency: Int
+  takes_turns: Bool
 }
 
 // How a connection is doing.
 type Report {
   stage: Stage
   version: Version
-  // The other side's address, as text.
+  // Tells it from every other one of this port.
+  number: Int
+  // The other side's address, as text, and this side's: "" when the system doesn't say.
   address: String
+  local_address: String
   // What was agreed on, and the name that the client asked for.
   protocol: String
   name: String
@@ -40,8 +66,9 @@ type Report {
   window: Int
   in_flight: Int
   mtu: Int
-  // The largest message, 0 when the other side takes none.
+  // The largest message, 0 when the other side takes none, and how many wait to leave.
   max_message: Int
+  messages_waiting: Int
   // Whether the other side knows how to keep a part of a stream that is cut.
   keeps_parts: Bool
   ecn: Bool
@@ -56,7 +83,12 @@ enum Mail {
   // The next stream that the other side opens, `none` at the end of the connection.
   NextStream(kind: Int, until: Int, reply: Channel[Int?!])
   Write(id: Int, data: Bytes, last: Bool, until: Int, reply: Channel[Int!])
-  Read(id: Int, most: Int, until: Int, reply: Channel[Piece!])
+  // Only as much as there is room for: how many bytes were taken.
+  TryWrite(id: Int, data: Bytes, reply: Channel[Int!])
+  // How much `write` may take before it waits, from now on.
+  Hold(bytes: Int)
+  AskStream(id: Int, reply: Channel[StreamReport!])
+  Read(id: Int, most: Int, how: How, until: Int, reply: Channel[Piece!])
   // Whether everything that was written arrived.
   Arrival(id: Int, until: Int, reply: Channel[Int!])
   // Whether everything of every stream did.

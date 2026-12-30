@@ -379,6 +379,40 @@ extend Connection {
     Wait
   }
 
+  // The same without taking them away: they're still the next ones.
+  var fn look(self, id: Int, most: Int) -> Reading {
+    if not self.is_getting(id) {
+      return Unknown
+    }
+    var s = self.lift(id)
+    let data = s.got.look(most)
+    let over = s.cut >= 0 or s.got.is_done()
+    s.wants_data = data.len() == 0 and not over
+    let code = s.cut
+    self.streams[id] = s
+    if data.len() > 0 {
+      return Got(data)
+    }
+    over ? (code >= 0 ? Broken(code) : Done) : Wait
+  }
+
+  // Where in the stream the bytes begin that `read` gave last.
+  fn given_at(self, id: Int) -> Int {
+    match self.streams[id] {
+      some(s) -> s.got.given_at
+      none -> 0
+    }
+  }
+
+  // From now on a stream's bytes are given in the order in which they arrive.
+  var fn loosen(self, id: Int) {
+    if self.is_getting(id) {
+      var s = self.lift(id)
+      s.got.loosen()
+      self.streams[id] = s
+    }
+  }
+
   // How much more the other side may open from now on, beside what is open.
   var fn let_more(self, two_way: Int, one_way: Int) {
     for kind, most in [two_way, one_way] {

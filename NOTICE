@@ -1,0 +1,17 @@
+quic, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It was written from the RFCs of the IETF, and holds no code of any other program that
+speaks QUIC. This was followed for a single part:
+
+  curves/            adds points with the formulas of "Complete addition formulas for
+                     prime order elliptic curves", J. Renes, C. Costello and L. Batina,
+                     https://eprint.iacr.org/2015/1060
+
+The tests hold the examples of RFC 8448, RFC 9001, RFC 9204 and RFC 9369, named beside
+each.
+
+The programs in bench/ and interop/ use quic-go, quinn, h3, rustls and tokio. None of them
+is part of this package.

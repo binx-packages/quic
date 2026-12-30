@@ -16,6 +16,7 @@ import h3.codes
 import h3.fields.{Answered, Asked}
 import h3.flow.{Capsule, Flow, Link}
 import h3.frames.{Terms}
+import h3.qpack.{Field}
 import http
 import shared
 import url
@@ -72,6 +73,9 @@ type Ask {
   protocol: String = ""
   // The host that is asked for, when it isn't the URL's: for a CONNECT through a proxy.
   authority: String = ""
+  // Only over a connection that is open already: Unavailable when there's none, instead of
+  // making one.
+  only_open: Bool = false
 }
 
 // A client that is open.
@@ -203,7 +207,7 @@ type OpenWeb {
     }
     var tries = 0
     while true {
-      let l = self.link(u, fresh)?
+      let l = self.link(u, fresh, a.only_open)?
       let x = begin(l, self.web, a, u, whole) catch e {
         tries += 1
         // It ended since it was used last.
@@ -217,7 +221,7 @@ type OpenWeb {
   }
 
   // The connection to a server: the one that is kept, or a new one.
-  private fn link(self, u: url.Url, fresh: Bool) -> Link! {
+  private fn link(self, u: url.Url, fresh: Bool, only_open: Bool) -> Link! {
     let key = "{u.host}:{u.port}"
     let _ = self.kept.update(key, fn(old) -> Channel[Kept]? {
       match old {
@@ -233,6 +237,10 @@ type OpenWeb {
         return l
       }
       none -> {}
+    }
+    if only_open {
+      box.send(k)
+      return Unavailable("no connection to {key} is open")
     }
     let l = self.dial(u.host, u.port) catch e {
       box.send(Kept())
@@ -488,7 +496,10 @@ private fn begin(l: Link, w: Web, a: Ask, u: url.Url, whole: Bool) -> Exchange! 
   if not fields.is_safe(a.method) {
     l.conn.ready()?
   }
-  let s = l.conn.open_within(w.answer_time)?
+  ask_on(l.conn.open_within(w.answer_time)?, l, w, a, all, whole)?
+}
+
+private fn ask_on(s: Stream, l: Link, w: Web, a: Ask, all: List[Field], whole: Bool) -> Exchange! {
   let f = flow.flow(l, s)
   let _ = l.running.add(1)
   let x = Exchange(f, w, a.method, shared.number(1))

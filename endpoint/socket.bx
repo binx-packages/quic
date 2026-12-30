@@ -35,6 +35,13 @@ type Place {
   // they do wait.
   #[Sensitive]
   reset_key: Bytes = "".to_bytes()
+  // Makes those ids: `id_size` bytes, a different one each time, that say nothing about
+  // the connection to those who watch. For a balancer that finds the right server by them.
+  make_id: (fn() -> Bytes)? = none
+  // Answers to strangers in each second, at most: that a connection is forgotten, or which
+  // versions are spoken. And whether the second kind is given at all.
+  strangers_a_second: Int = 100
+  tell_versions: Bool = true
 }
 
 type Socket {
@@ -127,6 +134,16 @@ fn port_of(address: Bytes) -> Int {
 fn address_text(address: Bytes) -> String {
   let host = x509.ip_text(remote(address).slice(2, remote(address).len()))
   host.contains(":") ? "[{host}]:{port_of(address)}" : "{host}:{port_of(address)}"
+}
+
+// This side's part, when the system said which address a datagram came to.
+fn local_text(address: Bytes, port: Int) -> String {
+  let there = remote(address).len()
+  if address.len() == there {
+    return ""
+  }
+  let host = x509.ip_text(address.slice(there, address.len()))
+  host.contains(":") ? "[{host}]:{port}" : "{host}:{port}"
 }
 
 /*

@@ -1,0 +1,60 @@
+/*
+  cafe.bx: a server and a client with a protocol of their own. Each order is a stream, so
+  that a long one doesn't hold up the others.
+
+    binx run cafe.bx
+*/
+
+import kit.{papers}
+import quic
+
+fn main() -> ! {
+  let p = papers.papers()
+
+  // ---- the server
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1"), quic.Server(protocols: ["cafe"], identities: [p.server]))
+  spawn server.each(serve)
+
+  // ---- the client. `roots` only because the certificate isn't from a public authority
+  let cafe = quic.connect("127.0.0.1", server.port, quic.Client(protocols: ["cafe"], roots: [p.root], name: "shop.example"))
+  let done: Channel[String!] = channel()
+  for what in ["a latte", "two croissants", "a bagel"] {
+    spawn order(cafe, what, done)
+  }
+  for _ in 0..3 {
+    print((done.receive() ?? "")?)
+  }
+
+  let r = cafe.report()
+  print("{r.suite}, {r.group}, {r.certificates[0].names()[0]}")
+  cafe.close(0, "thank you")
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "it's still open")
+}
+
+private fn order(cafe: quic.Conn, what: String, done: Channel[String!]) {
+  done.send(ask(cafe, what))
+}
+
+private fn ask(cafe: quic.Conn, what: String) -> String! {
+  let s = cafe.open()
+  s.write_last(what.to_bytes())
+  s.read_all_within(1_000, 5_000).to_string_lossy()
+}
+
+private fn serve(c: quic.Conn) {
+  while true {
+    match c.accept() {
+      some(s) -> {
+        spawn answer(s)
+      }
+      none -> return
+    }
+  }
+}
+
+private fn answer(s: quic.Stream) {
+  // Never more than a kilobyte, and never longer than five seconds.
+  let what = s.read_all_within(1_000, 5_000) catch _ { return }
+  s.write_last("here you are: {what.to_string_lossy()}".to_bytes()) catch _ {}
+}

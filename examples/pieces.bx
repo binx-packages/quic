@@ -1,0 +1,47 @@
+/*
+  pieces.bx: HTTP/3 with bodies that never are in memory as a whole: an upload that is
+  counted while it comes, and headers after the answer.
+
+    binx run pieces.bx
+*/
+
+import http
+import kit.{papers}
+import quic
+
+private fn receive(r: quic.Incoming) {
+  count(r) catch e { print("an upload went wrong: {e.message}") }
+}
+
+private fn count(r: quic.Incoming) -> ! {
+  r.start(200, [])
+  var total = 0
+  while true {
+    let piece = r.read()
+    match piece {
+      some(data) -> total += data.len()
+      none -> break
+    }
+  }
+  r.write_text("thank you")
+  r.finish_with([http.Header("x-bytes", "{total}")])
+}
+
+fn main() -> ! {
+  let p = papers.papers()
+  let site = quic.site_at(quic.Place(address: "127.0.0.1"), quic.Server(identities: [p.server]), quic.Site(incoming: receive))
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+
+  let x = web.open(quic.Ask("PUT", "https://127.0.0.1:{site.port}/photos/1"))
+  let block = "0123456789".repeat(10_000).to_bytes()
+  for _ in 0..50 {
+    x.write(block)
+  }
+  x.finish()
+  print("{x.answer()?.code} {x.read_all(1_000)?.to_string_lossy()}")
+  for h in x.trailers() {
+    print("{h.name}: {h.value}")
+  }
+  web.close()
+  site.stop(5)
+}

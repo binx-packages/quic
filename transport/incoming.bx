@@ -4,6 +4,7 @@
   with gaps between them are kept.
 */
 
+import transport.ranges.{Ranges}
 import wire.codes.{FINAL_SIZE_ERROR, INTERNAL_ERROR, broken}
 import wire.reading.{nothing}
 
@@ -29,8 +30,23 @@ type Incoming {
   // How long the stream is, or -1 while it isn't known.
   size: Int = -1
   islands: List[Island] = []
+  // Where in the stream what `next` gave last begins.
+  given_at: Int = 0
+
+  // ---- once somebody asked for bytes in any order
+  private loose: Bool = false
+  // What arrived so far, and what of it nobody read yet.
+  private seen: Ranges = Ranges()
+  private pieces: List[Island] = []
 
   fn available(self) -> Int {
+    if self.loose {
+      var sum = 0
+      for one in self.pieces {
+        sum += one.bytes.len()
+      }
+      return sum
+    }
     self.edge - self.read
   }
 
@@ -64,6 +80,9 @@ type Incoming {
     }
     if to <= self.edge {
       return
+    }
+    if self.loose {
+      return self.add_loose(at, to, data, most)
     }
 
     // Nearly always the next bytes, with nothing waiting behind them.
@@ -165,8 +184,86 @@ type Incoming {
     }
   }
 
+  // From now on what arrives is given at once, whatever is still missing before it.
+  var fn loosen(self) {
+    if self.loose {
+      return
+    }
+    self.loose = true
+    if self.edge > 0 {
+      self.seen.add(0, self.edge)
+    }
+    if self.edge > self.read {
+      let ready = self.ready.slice(self.taken, self.ready.len())
+      self.pieces.push(Island(self.read, ready))
+    }
+    for one in self.islands {
+      self.seen.add(one.from, one.to())
+      self.pieces.push(one)
+    }
+    self.ready = []
+    self.taken = 0
+    self.islands = []
+  }
+
+  private var fn add_loose(self, from: Int, to: Int, data: Bytes, most: Int) -> ! {
+    var at = from
+    for one in self.seen.spans {
+      if one.to <= at {
+        continue
+      }
+      if one.from >= to {
+        break
+      }
+      if one.from > at {
+        let part = data.slice(at - from, one.from - from).to_list()
+        self.pieces.push(Island(at, part))
+      }
+      at = one.to
+    }
+    if at < to {
+      let part = data.slice(at - from, to - from).to_list()
+      self.pieces.push(Island(at, part))
+    }
+    self.seen.add(from, to)
+    if self.seen.spans[0].from == 0 {
+      self.edge = self.seen.spans[0].to
+    }
+    if self.seen.spans.len() > most {
+      return broken(INTERNAL_ERROR, "a stream with {self.seen.spans.len()} holes")
+    }
+  }
+
+  private var fn next_loose(self, most: Int) -> Bytes {
+    if self.pieces.len() == 0 {
+      return nothing()
+    }
+    let one = self.pieces[0]
+    let size = one.bytes.len() < most ? one.bytes.len() : most
+    if size == one.bytes.len() {
+      self.pieces.remove_at(0)
+    } else {
+      self.pieces[0] = Island(one.from + size, one.bytes.slice(size, one.bytes.len()))
+    }
+    self.given_at = one.from
+    self.read += size
+    one.bytes.slice(0, size).to_bytes()
+  }
+
+  // The next bytes, without taking them away.
+  fn look(self, most: Int) -> Bytes {
+    if self.loose {
+      return self.pieces.len() == 0 ? nothing() : first_of(self.pieces[0].bytes, 0, most)
+    }
+    first_of(self.ready, self.taken, most)
+  }
+
   // The next bytes in order, at most `most`; empty when there are none now.
   var fn next(self, most: Int) -> Bytes {
+    if self.loose {
+      return self.next_loose(most)
+    }
+    self.given_at = self.read
     let left = self.edge - self.read
     if left == 0 or most <= 0 {
       return nothing()
@@ -198,8 +295,14 @@ type Incoming {
     self.ready = []
     self.taken = 0
     self.islands = []
+    self.pieces = []
     self.read = self.highest
     self.edge = self.highest
     left
   }
+}
+
+private fn first_of(bytes: List[Byte], from: Int, most: Int) -> Bytes {
+  let to = from + most < bytes.len() ? from + most : bytes.len()
+  bytes.slice(from, to).to_bytes()
 }

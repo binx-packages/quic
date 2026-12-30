@@ -10,7 +10,7 @@ import endpoint.keeper.{Keeper}
 import endpoint.mail.{Fate, Mail}
 import endpoint.memory.{Memory}
 import endpoint.server.{Decision, Server, Visitor}
-import endpoint.socket.{Came, Socket, address_text, visitor}
+import endpoint.socket.{Came, Place, Socket, address_text, visitor}
 import endpoint.tokens
 import os
 import process
@@ -31,9 +31,6 @@ import wire.writing.{Writer}
 // Messages that may wait for a connection's process: what comes on top is lost, as on
 // the way.
 let INBOX = 256
-
-// How many answers to packets of nobody go out in a second.
-let ANSWERS = 100
 
 // What was counted for a whole endpoint.
 type Totals {
@@ -81,6 +78,10 @@ type Departed {
 type Hub {
   socket: Socket
   id_size: Int
+  private maker: (fn() -> Bytes)?
+  // Answers to strangers in a second, and whether they're told which versions are spoken.
+  private answers: Int
+  private tells_versions: Bool
   #[Sensitive]
   private reset_key: Bytes
   private routes: shared.Table[String, Route]
@@ -105,7 +106,10 @@ type Hub {
   // ================================================================ the table of ids
 
   fn make_id(self) -> MyId {
-    let id = crypto.random_bytes(self.id_size)
+    let id = match self.maker {
+      some(make) -> make()
+      none -> crypto.random_bytes(self.id_size)
+    }
     MyId(id, self.reset_token(id))
   }
 
@@ -407,13 +411,13 @@ type Hub {
     let second = time.now_ms() / 1_000
     self.turns.forget(second - 2)
     self.turns.forget(second - 1)
-    (self.turns.update(second, fn(n) => (n ?? 0) + 1) ?? 0) <= ANSWERS
+    (self.turns.update(second, fn(n) => (n ?? 0) + 1) ?? 0) <= self.answers
   }
 
   // A version that isn't spoken here: the answer names those that are.
   private fn speaks_other(self, c: Came, d: Bytes, h: Head) {
     match self.services.get(0) {
-      some(s) -> if d.len() >= 1_200 and self.may_answer() {
+      some(s) -> if self.tells_versions and d.len() >= 1_200 and self.may_answer() {
         let answer = negotiation(h.from, h.to, s.settings.versions, crypto.random_bytes(4).uint32_be(0))
         let _ = self.socket.send(c.from, answer, answer.len(), 0)
       }
@@ -629,7 +633,7 @@ type Numbers {
   closing: shared.Number
 }
 
-fn hub(socket: Socket, id_size: Int, reset_key: Bytes, waiting: Int) -> Hub! {
+fn hub(socket: Socket, place: Place, waiting: Int) -> Hub! {
   let routes: shared.Table[String, Route] = shared.table()
   let resets: shared.Table[String, Route] = shared.table()
   let visitors: shared.Table[String, Int] = shared.table()
@@ -639,8 +643,11 @@ fn hub(socket: Socket, id_size: Int, reset_key: Bytes, waiting: Int) -> Hub! {
   let services: shared.Table[Int, Service] = shared.table()
   let h = Hub(
     socket: socket,
-    id_size: id_size,
-    reset_key: reset_key.len() == 0 ? crypto.random_bytes(32) : reset_key,
+    id_size: place.id_size,
+    maker: place.make_id,
+    answers: place.strangers_a_second,
+    tells_versions: place.tell_versions,
+    reset_key: place.reset_key.len() == 0 ? crypto.random_bytes(32) : place.reset_key,
     routes: routes,
     resets: resets,
     visitors: visitors,

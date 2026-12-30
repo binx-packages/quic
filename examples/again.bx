@@ -1,0 +1,46 @@
+/*
+  again.bx: a client that comes back: with what it remembers, its first question goes with
+  the first packet, without waiting for a handshake.
+
+    binx run again.bx
+*/
+
+import kit.{papers}
+import quic
+import time
+
+private fn serve(c: quic.Conn) {
+  while true {
+    match c.accept() {
+      some(s) -> answer(s) catch _ {}
+      none -> return
+    }
+  }
+}
+
+private fn answer(s: quic.Stream) -> ! {
+  let piece = s.read_piece(1_000, 5_000)
+  // Somebody on the way can record early data and send it again: only what does no harm
+  // twice may be done with it.
+  let how = piece.early ? "early" : "after the handshake"
+  s.write_last("got it {how}".to_bytes())
+}
+
+fn main() -> ! {
+  let p = papers.papers()
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1"), quic.Server(protocols: ["cafe"], identities: [p.server], early: true))
+  spawn server.each(serve)
+
+  let who = quic.Client(protocols: ["cafe"], roots: [p.root], name: "shop.example", memory: quic.memory(100), early: true)
+  for _ in 0..2 {
+    let c = quic.connect("127.0.0.1", server.port, who)
+    let s = c.open()
+    s.write_last("is it open?".to_bytes())
+    print(s.read_all_within(100, 5_000)?.to_string_lossy())
+    // What the server gives for the next time comes a moment after the handshake.
+    time.sleep(100)
+    print("resumed: {c.report()?.resumed}")
+    c.close(0, "")
+  }
+  server.close(0, "")
+}

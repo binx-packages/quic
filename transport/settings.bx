@@ -66,6 +66,9 @@ type Settings {
   find_mtu: Bool = true
   // Seconds until a larger one is tried again.
   mtu_again: Int = 600
+  // Fills every packet with something to say to its full size, so that nobody on the way
+  // learns from sizes what is said. It costs bandwidth.
+  hide_sizes: Bool = false
   // Sends the packets of one round trip spread over it.
   pacing: Bool = true
   // Marks packets, for the network to say when it's full before it loses any.

@@ -1,0 +1,295 @@
+/*
+  tests/anyhow_test.bx: bytes in the order in which they arrive, looking ahead, writing only
+  what there is room for, and ids of one's own.
+*/
+
+import crypto
+import endpoint.socket
+import net
+import quic
+import tests.kit.{Papers}
+import tests.line
+import time
+import transport.incoming.{Incoming}
+import transport.streams
+import wire.hex.{unhex}
+import wire.reading.{nothing}
+
+private fn cafe(p: Papers) -> quic.Server! {
+  quic.Server(protocols: ["cafe"], identities: [p.server(["shop.example"])?])
+}
+
+private fn visitor(p: Papers) -> quic.Client {
+  quic.Client(protocols: ["cafe"], roots: [p.root], name: "shop.example")
+}
+
+private fn finish(e: quic.Endpoint) {
+  e.close(0, "the test is over")
+  assert(e.wait_closed(5_000), "the port isn't free")
+}
+
+private fn text(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+// ================================================================ bytes in any order
+
+fn test_as_it_comes() -> ! {
+  var g = Incoming()
+  g.add(0, text("latte"), 10)?
+  let first = g.next(2)
+  assert_eq(first, text("la"))
+  g.add(8, text("tea"), 10)?
+
+  // What waited is given first, and then what lies behind the hole.
+  g.loosen()
+  g.loosen()
+  assert_eq(g.available(), 6)
+  assert_eq(g.look(2), text("tt"))
+  let one = g.next(100)
+  assert_eq(one, text("tte"))
+  assert_eq(g.given_at, 2)
+  let two = g.next(1)
+  assert_eq(two, text("t"))
+  assert_eq(g.given_at, 8)
+  let three = g.next(100)
+  assert_eq(three, text("ea"))
+  assert_eq(g.given_at, 9)
+  assert_eq(g.look(5), nothing())
+  let empty = g.next(5)
+  assert_eq(empty, nothing())
+
+  // The hole closes, together with bytes that were here already.
+  g.add(4, text("e...tea!"), 10)?
+  let hole = g.next(100)
+  assert_eq(hole, text("..."))
+  assert_eq(g.given_at, 5)
+  let end = g.next(100)
+  assert_eq(end, text("!"))
+  assert_eq(g.edge, 12)
+  g.add(0, text("latte"), 10)?
+  g.ends(12)?
+  assert(g.is_whole() and g.is_done(), "all of it was read")
+  assert_eq(g.drop(), 0)
+}
+
+fn test_as_it_comes_from_nothing() -> ! {
+  var g = Incoming()
+  g.loosen()
+  g.add(10, text("b"), 2)?
+  g.add(20, text("c"), 2)?
+  match g.add(30, text("d"), 2) {
+    ok -> panic("as many holes as it likes")
+    err(e) -> assert(e.message.contains("3 holes"), e.message)
+  }
+}
+
+// Every order gives the same bytes at the same places, each of them once.
+fn test_any_order_of_pieces() -> ! {
+  let whole = crypto.random_bytes(5_000)
+  for round in 0..50 {
+    var g = Incoming()
+    var out: List[Byte] = List.filled(5_000, 0)
+    var count = 0
+    if round & 1 == 0 {
+      g.loosen()
+    }
+    for i in 0..400 {
+      let r = crypto.random_bytes(4)
+      let at = r.uint16_be(0) % 5_000
+      let to = at + r.uint16_be(2) % 200
+      g.add(at, whole.slice(at, to > 5_000 ? 5_000 : to), 1_000)?
+      if i == 200 {
+        g.loosen()
+      }
+      let piece = g.next(i & 1 == 0 ? 50 : 500)
+      for k in 0..piece.len() {
+        out[g.given_at + k] = piece.byte(k)
+      }
+      count += piece.len()
+    }
+    g.add(0, whole, 1_000)?
+    while g.available() > 0 {
+      let piece = g.next(700)
+      for k in 0..piece.len() {
+        out[g.given_at + k] = piece.byte(k)
+      }
+      count += piece.len()
+    }
+    assert_eq(count, 5_000)
+    assert(out.to_bytes() == whole, "round {round}")
+  }
+}
+
+// ================================================================ without a real line
+
+fn test_looking_ahead() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(0) ?? -1
+  let nobody = l.server.look(id, 10)
+  assert_eq(nobody, streams.Unknown)
+  l.server.loosen(id)
+
+  let _ = l.client.write(id, text("tea"))?
+  l.run(50)
+  let first = l.server.look(id, 2)
+  assert_eq(first, streams.Got(text("te")))
+  let again = l.server.look(id, 10)
+  assert_eq(again, streams.Got(text("tea")))
+  let read = l.server.read(id, 10, l.now)
+  assert_eq(read, streams.Got(text("tea")))
+  let wait = l.server.look(id, 10)
+  assert_eq(wait, streams.Wait)
+
+  l.client.finish_stream(id)
+  l.run(50)
+  assert_eq(l.server.given_at(id), 0)
+  assert_eq(l.server.given_at(99), 0)
+  let done = l.server.look(id, 10)
+  assert_eq(done, streams.Done)
+  l.server.reset(id, 9, 0)
+  l.run(50)
+  let cut = l.client.look(id, 10)
+  assert_eq(cut, streams.Broken(9))
+}
+
+fn test_sizes_that_say_nothing() -> ! {
+  var s = line.sides()
+  s.client.hide_sizes = true
+  var l = line.open_line(s)
+  l.run(200)
+  let before = l.client.counters.bytes_sent
+  let packets = l.client.counters.packets_sent
+  let id = l.client.open(0) ?? -1
+  let _ = l.client.write(id, text("a"))?
+  l.run(1)
+  assert(l.client.counters.packets_sent > packets, "it left")
+  assert(l.client.counters.bytes_sent - before >= 1_200, "{l.client.counters.bytes_sent - before} bytes")
+}
+
+// ================================================================ over a real one
+
+fn test_the_same_over_udp() -> ! {
+  let p = kit.papers()
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_120), cafe(p)?)
+  let shop = quic.connect("127.0.0.1", 21_120, visitor(p))
+  let there = server.accept() ?? panic("nobody came")
+  shop.hold(1_000)
+
+  let s = shop.open()
+  assert_eq(s.try_write("x".repeat(700).to_bytes())?, 700)
+  let r = s.report()
+  assert_eq(r.written, 700)
+  assert_eq([r.came, r.read, r.size], [0, 0, -1])
+  s.prioritize(2, false)
+  let urgent = s.report()
+  assert_eq(urgent.urgency, 2)
+  assert(not urgent.takes_turns, "one after the other")
+  shop.settle(3_000)
+  assert_eq(s.report()?.arrived, 700)
+
+  // Too much at once: a part of it.
+  assert_eq(s.try_write("y".repeat(5_000).to_bytes())?, 1_000)
+  s.finish()
+
+  let other = there.accept() ?? panic("no stream")
+  let some_ = other.look(3, 1_000) ?? nothing()
+  assert_eq(some_, text("xxx"))
+  var count = 0
+  while true {
+    let piece = other.read_any(10_000, 1_000)
+    match piece.data {
+      some(data) -> {
+        assert_eq(piece.at, count)
+        count += data.len()
+      }
+      none -> break
+    }
+  }
+  assert_eq(count, 1_700)
+  match s.try_write(text("more")) {
+    ok(_) -> panic("after its end")
+    err(e) -> assert(e.message.contains("stream 0"), e.message)
+  }
+
+  // Who is who.
+  assert(there.report()?.local_address == "", "the server listens on one address")
+  assert(there.report()?.number > 0, "its number")
+  let gone = shop.stream(400)
+  match gone.report() {
+    ok(_) -> panic("of a stream that nobody opened")
+    err(e) -> assert(e.message.contains("stream 400"), e.message)
+  }
+  match gone.try_write(text("a")) {
+    ok(_) -> panic("on a stream that nobody opened")
+    err(e) -> assert(e.message.contains("stream 400"), e.message)
+  }
+  assert_eq(shop.report()?.messages_waiting, 0)
+  shop.close(0, "")
+  let _ = shop.wait_closed()
+  match s.report() {
+    ok(_) -> panic("of a stream that is gone")
+    err(e) -> assert(e.message.contains("ended"), e.message)
+  }
+  match s.try_write(text("more")) {
+    ok(_) -> panic("on a line that is gone")
+    err(_) -> {}
+  }
+  finish(server)
+}
+
+fn test_this_side_s_address() {
+  let four = Bytes.from_list([0x12, 0x34, 10, 0, 0, 1, 192, 0, 2, 7]) ?? nothing()
+  assert_eq(socket.local_text(four, 443), "192.0.2.7:443")
+  assert_eq(socket.local_text(four.slice(0, 6), 443), "")
+  let six = four.slice(0, 2) + "\0".repeat(16).to_bytes() + unhex("20010db8000000000000000000000007")
+  assert_eq(socket.local_text(six, 443), "[2001:db8::7]:443")
+}
+
+// ================================================================ ids of one's own
+
+fn test_ids_of_ones_own() -> ! {
+  let p = kit.papers()
+  let make = fn() => text("mtl") + crypto.random_bytes(9)
+  let place = quic.Place(address: "127.0.0.1", port: 21_121, id_size: 12, make_id: make)
+  let server = quic.listen_at(place, cafe(p)?)
+  let shop = quic.connect("127.0.0.1", 21_121, visitor(p))
+  assert(shop.is_open(), "it works")
+  assert(server.hub.make_id().id.slice(0, 3) == text("mtl"), "made by the program")
+  finish(server)
+
+  let wrong = quic.Place(address: "127.0.0.1", id_size: 8, make_id: make)
+  match quic.endpoint(wrong) {
+    ok(_) -> panic("ids of another size")
+    err(e) -> assert_eq(e.message, "make_id gives 12 bytes, and id_size says 8")
+  }
+}
+
+// How many of `n` strangers with a version of the future get an answer.
+private fn answers(port: Int, n: Int) -> Int! {
+  let udp = net.udp_on("127.0.0.1", 0)
+  let to = net.peer("127.0.0.1", port)
+  let head = Bytes.from_list([0xC0, 0x1A, 0x2A, 0x3A, 0x4A, 8, 1, 2, 3, 4, 5, 6, 7, 8, 8, 1, 2, 3, 4, 5, 6, 7, 8]) ?? nothing()
+  let hello = head + "\0".repeat(1_200).to_bytes()
+  var count = 0
+  // All of them within one second.
+  time.sleep(1_010 - time.now_ms() % 1_000)
+  for _ in 0..n {
+    udp.send(to, hello)
+    match udp.receive_within(150) {
+      ok(_) -> count += 1
+      err(_) -> {}
+    }
+  }
+  count
+}
+
+fn test_strangers_a_second() -> ! {
+  let p = kit.papers()
+  let few = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_122, strangers_a_second: 2), cafe(p)?)
+  assert_eq(answers(21_122, 4)?, 2)
+  finish(few)
+  let silent = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_123, tell_versions: false), cafe(p)?)
+  assert_eq(answers(21_123, 1)?, 0)
+  finish(silent)
+}

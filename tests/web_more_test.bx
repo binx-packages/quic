@@ -9,6 +9,7 @@ import quic
 import tests.kit.{Papers}
 import time
 import wire.hex.{unhex}
+import h3.web as h3_web
 
 private fn local() -> quic.Place {
   quic.Place(address: "127.0.0.1")
@@ -188,6 +189,17 @@ fn test_one_s_own_connections() -> ! {
   assert_eq(x.answer()?.code, 200)
   assert_eq(x.read_all(100)?.to_string(), "/menu")
 
+  // In one piece, and longer than what is wanted.
+  let long = talk.open(quic.Ask("GET", "https://shop.example/menu"))
+  long.finish()
+  let _ = long.answer()
+  assert_eq(why(long.read_all(4)), "a body of more than 4 bytes")
+
+  // On a stream that is over already.
+  let over = conn.open()
+  over.reset(1)
+  assert(why(h3_web.ask_on(over, talk.link, quic.Web(), quic.Ask("GET", "/"), [], true)).contains("stream"), "it can't be asked")
+
   let one = conn.open_one_way()
   one.write_last(unhex("4054") + "hello".to_bytes())
   assert_eq(told.receive(), "true 84 hello")
@@ -300,7 +312,12 @@ fn test_going_on_after_a_goodbye() -> ! {
   let site = quic.site_at(local(), server(p)?, quic.Site(fn(_r: http.Request) => http.text("one")))
   let web = quic.web(quic.Web(client: visitor(p), max_servers: 2))
   let at = "https://127.0.0.1:{site.port}/"
+  match web.send(quic.Ask("GET", at, only_open: true)) {
+    ok(_) -> panic("it wasn't open")
+    err(e) -> assert_eq(e.message, "no connection to 127.0.0.1:{site.port} is open")
+  }
   assert_eq(web.get(at)?.body, "one")
+  assert_eq(web.send(quic.Ask("GET", at, only_open: true))?.body, "one")
   site.stop(5)
   let again = quic.site_at(quic.Place(address: "127.0.0.1", port: site.port), server(p)?, quic.Site(fn(_r: http.Request) => http.text("two")))
   assert_eq(web.get(at)?.body, "two")

@@ -122,7 +122,7 @@ extend Connection {
     }
     // A little more, and the next one can leave together with this one.
     let left = room - load.w.len()
-    if load.whole or (left < 64 and self.ready.len() > 0) {
+    if load.whole or (self.settings.hide_sizes and load.eliciting) or (left < 64 and self.ready.len() > 0) {
       load.w.padding(left)
     } else if load.w.len() < 4 {
       load.w.padding(4 - load.w.len())

@@ -376,7 +376,7 @@ fn test_a_client_without_a_server_behind_it() -> ! {
 fn test_an_endpoint_that_cannot_begin() -> ! {
   let s = socket.open(quic.Place(address: "127.0.0.1"), false)
   s.close()
-  match hub.hub(s, 8, nothing(), 1) {
+  match hub.hub(s, quic.Place(address: "127.0.0.1"), 1) {
     ok(_) -> panic("on a socket that is closed")
     err(e) -> assert(e.message.contains("file descriptor"), e.message)
   }

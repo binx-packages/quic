@@ -195,8 +195,17 @@ private fn open(place: Place, local: Bool, waiting: Int) -> Endpoint! {
   if place.reset_key.len() != 0 and place.reset_key.len() != 32 {
     return Invalid("a key for resets has 32 bytes, and this one {place.reset_key.len()}")
   }
+  match place.make_id {
+    some(make) -> {
+      let one = make()
+      if one.len() != place.id_size {
+        return Invalid("make_id gives {one.len()} bytes, and id_size says {place.id_size}")
+      }
+    }
+    none -> {}
+  }
   let s = socket.open(place, local)?
-  let h = hub.hub(s, place.id_size, place.reset_key, waiting)?
+  let h = hub.hub(s, place, waiting)?
   Endpoint(h, s.port)
 }
 

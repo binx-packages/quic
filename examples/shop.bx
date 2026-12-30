@@ -1,0 +1,37 @@
+/*
+  shop.bx: the routes of a web server over HTTP/3, and a client that asks them.
+
+    binx run shop.bx
+*/
+
+import http
+import kit.{papers}
+import quic
+
+type Order {
+  item: String
+  cents: Int
+}
+
+private fn menu(_req: http.Request) -> http.Response {
+  http.json([Order("latte", 525), Order("croissant", 425)])
+}
+
+private fn add(req: http.Request) -> http.Response! {
+  let o: Order = req.validated()
+  http.text("{o.item}: {(o.cents * 114975 + 50000) / 100000} cents with the taxes")
+}
+
+fn main() -> ! {
+  let p = papers.papers()
+  let app = http.routes().get('/menu', menu).post('/orders', add)
+  let site = quic.site_at(quic.Place(address: "127.0.0.1"), quic.Server(identities: [p.server]), quic.Site(app.answer))
+
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  let at = "https://127.0.0.1:{site.port}"
+  print(web.get("{at}/menu")?.body)
+  print(web.post("{at}/orders", Order("latte", 525))?.body)
+  print("{web.get("{at}/nothing")?.code}")
+  web.close()
+  assert(site.stop(5), "a request was cut")
+}
