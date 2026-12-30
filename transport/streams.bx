@@ -155,8 +155,29 @@ extend Connection {
     let _ = self.find_stream(id, true)
   }
 
-  private fn stream(self, id: Int) -> Stream {
-    self.streams[id] ?? Stream(id)
+  /*
+    Takes a stream out of the map, to change it: who takes it puts it back, on every way
+    out. Changed while the map has it too, all the bytes that it holds would be copied.
+  */
+  var fn lift(self, id: Int) -> Stream {
+    let s = self.streams[id] ?? Stream(id)
+    self.streams.remove(id)
+    s
+  }
+
+  // Whether one direction of a stream is still something to work on.
+  private fn is_sending(self, id: Int) -> Bool {
+    match self.streams[id] {
+      some(s) -> s.sending != Over
+      none -> false
+    }
+  }
+
+  private fn is_getting(self, id: Int) -> Bool {
+    match self.streams[id] {
+      some(s) -> s.getting != Over
+      none -> false
+    }
   }
 
   // Puts a stream back, or lets go of it when both directions are over.
@@ -196,13 +217,18 @@ extend Connection {
   // Takes bytes to send. `false` when there's more now than the setting `send_buffer`:
   // the event `Writable` says when there's room again. NotFound when nobody takes them.
   var fn write(self, id: Int, data: Bytes) -> Bool! {
-    var s = self.stream(id)
-    if not self.streams.has(id) or s.sending != Going {
-      return NotFound("nobody reads stream {id} any more")
+    match self.streams[id] {
+      some(one) -> {
+        if one.sending != Going {
+          return NotFound("nobody reads stream {id} any more")
+        }
+        if one.ending {
+          return Conflict("stream {id} was finished already")
+        }
+      }
+      none -> return NotFound("nobody reads stream {id} any more")
     }
-    if s.ending {
-      return Conflict("stream {id} was finished already")
-    }
+    var s = self.lift(id)
     s.out.write(data)
     let has_room = s.out.held() < self.settings.send_buffer
     s.wants_room = not has_room
@@ -213,11 +239,11 @@ extend Connection {
   // Nothing more will be written.
   var fn finish_stream(self, id: Int) {
     if self.streams.has(id) {
-      var s = self.stream(id)
-      if s.sending == Going and not s.ending {
+      var s = self.lift(id)
+      if s.sending == Going {
         s.ending = true
-        self.queue(s)
       }
+      self.queue(s)
     }
   }
 
@@ -227,8 +253,9 @@ extend Connection {
     if not self.streams.has(id) {
       return
     }
-    var s = self.stream(id)
-    if s.sending != Going or s.ended and s.out.held() == 0 {
+    var s = self.lift(id)
+    if s.sending != Going or (s.ended and s.out.held() == 0) {
+      self.streams[id] = s
       return
     }
     let kept = self.peer.reset_at ? (keep > s.out.end ? s.out.end : keep) : 0
@@ -247,7 +274,7 @@ extend Connection {
   // that are as urgent.
   var fn prioritize(self, id: Int, urgency: Int, takes_turns: Bool) {
     if self.streams.has(id) {
-      var s = self.stream(id)
+      var s = self.lift(id)
       if s.queued {
         self.unqueue(id)
         s.queued = false
@@ -312,13 +339,10 @@ extend Connection {
 
   // The next bytes of a stream, at most `most`.
   var fn read(self, id: Int, most: Int, now: Int) -> Reading {
-    if not self.streams.has(id) {
+    if not self.is_getting(id) {
       return Unknown
     }
-    var s = self.stream(id)
-    if s.getting == Over {
-      return Unknown
-    }
+    var s = self.lift(id)
     let data = s.got.next(most)
     if data.len() > 0 {
       self.was_read(s, data.len(), now)
@@ -413,13 +437,10 @@ extend Connection {
   // The rest of a stream isn't wanted: the other side is told, and what still comes is
   // let go of.
   var fn stop(self, id: Int, code: Int, now: Int) {
-    if not self.streams.has(id) {
+    if not self.is_getting(id) {
       return
     }
-    var s = self.stream(id)
-    if s.getting == Over {
-      return
-    }
+    var s = self.lift(id)
     let left = s.got.drop()
     self.credit(left, now)
     if s.got.size >= 0 {
@@ -437,13 +458,10 @@ extend Connection {
 
   var fn got_data(self, id: Int, at: Int, data: Bytes, last: Bool, early: Bool, now: Int) -> ! {
     let known = self.find_stream(id, true)
-    if not known {
+    if not known or not self.is_getting(id) {
       return
     }
-    var s = self.stream(id)
-    if s.getting == Over {
-      return
-    }
+    var s = self.lift(id)
     let before = s.got.highest
     if last {
       s.got.ends(at + data.len())?
@@ -480,13 +498,10 @@ extend Connection {
 
   var fn got_reset(self, id: Int, code: Int, size: Int, kept: Int, now: Int) -> ! {
     let known = self.find_stream(id, true)
-    if not known {
+    if not known or not self.is_getting(id) {
       return
     }
-    var s = self.stream(id)
-    if s.getting == Over {
-      return
-    }
+    var s = self.lift(id)
     let before = s.got.highest
     s.got.ends(size)?
     s.got.highest = size
@@ -521,11 +536,9 @@ extend Connection {
   var fn got_room(self, id: Int, most: Int) -> ! {
     let known = self.find_stream(id, false)
     if known {
-      var s = self.stream(id)
-      if most > s.most {
-        s.most = most
-        self.queue(s)
-      }
+      var s = self.lift(id)
+      s.most = most > s.most ? most : s.most
+      self.queue(s)
     }
   }
 
@@ -533,13 +546,10 @@ extend Connection {
 
   // A piece of a stream arrived at the other side.
   var fn piece_arrived(self, id: Int, from: Int, to: Int, last: Bool) {
-    if not self.streams.has(id) {
+    if not self.is_sending(id) {
       return
     }
-    var s = self.stream(id)
-    if s.sending == Over {
-      return
-    }
+    var s = self.lift(id)
     s.out.acked(from, to)
     if s.wants_room and s.out.held() < self.settings.send_buffer / 2 {
       s.wants_room = false
@@ -560,11 +570,12 @@ extend Connection {
 
   // A piece got lost.
   var fn piece_lost(self, id: Int, from: Int, to: Int, last: Bool) {
-    if not self.streams.has(id) {
+    if not self.is_sending(id) {
       return
     }
-    var s = self.stream(id)
-    if s.sending == Over or (s.sending == Cut and from >= s.keep) {
+    var s = self.lift(id)
+    if s.sending == Cut and from >= s.keep {
+      self.streams[id] = s
       return
     }
     s.out.missed(from, s.sending == Cut and to > s.keep ? s.keep : to)
@@ -577,7 +588,7 @@ extend Connection {
   // A reset arrived.
   var fn reset_arrived(self, id: Int) {
     if self.streams.has(id) {
-      var s = self.stream(id)
+      var s = self.lift(id)
       s.reset_arrived = true
       if s.out.acked_to >= s.keep {
         s.sending = Over

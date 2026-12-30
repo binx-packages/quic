@@ -509,7 +509,7 @@ extend Connection {
     self.out_most = p.max_data > self.out_most ? p.max_data : self.out_most
     self.allowed = [p.streams_bidi, p.streams_uni]
     for id in self.streams.keys() {
-      var s = self.stream(id)
+      var s = self.lift(id)
       let fresh = self.new_stream(id)
       s.most = fresh.most > s.most ? fresh.most : s.most
       self.queue(s)
@@ -532,7 +532,7 @@ extend Connection {
     self.path.forget(gone)
     self.spaces[2] = s
     for id in self.streams.keys() {
-      var one = self.stream(id)
+      var one = self.lift(id)
       one.out.restart()
       one.ended = false
       one.most = 0

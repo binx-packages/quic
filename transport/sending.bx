@@ -380,7 +380,7 @@ extend Connection {
     var load = before
     while self.ready.len() > 0 and room - load.w.len() > 24 {
       let id = self.ready[0]
-      var s = self.streams[id] ?? streams.Stream(id)
+      var s = self.lift(id)
       let most = room - load.w.len() - 1 - varint_size(id) - varint_size(s.out.next) - 2
 
       var piece = Piece(0, nothing())
