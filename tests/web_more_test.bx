@@ -6,6 +6,7 @@
 import h3.codes
 import http
 import quic
+import shared
 import tests.kit.{Papers}
 import time
 import wire.hex.{unhex}
@@ -370,4 +371,61 @@ fn test_https_and_http3_together() -> ! {
   assert_eq(r.header_of("alt-svc"), "h3=\":{site.port}\"; ma=86400")
   assert_eq(r.body, "over TCP")
   site.stop(0)
+}
+
+// ================================================================ opened and given up at once
+
+private type Busy {
+  began: shared.Number
+  now: shared.Number
+  most: shared.Number
+
+  // Works for a while, whether or not somebody still wants the answer.
+  fn work(self) -> http.Response {
+    self.began.add(1)
+    self.now.add(1)
+    if self.now.get() > self.most.get() {
+      self.most.set(self.now.get())
+    }
+    time.sleep(100)
+    self.now.add(-1)
+    http.text("done")
+  }
+}
+
+// A client that gives up its requests as soon as the server has them ("Rapid Reset", 2023):
+// each keeps its place until the work on it is over, so there is never more of it than for
+// a client that waits.
+fn test_requests_given_up_at_once() -> ! {
+  let p = kit.papers()
+  let busy = Busy(shared.number(0), shared.number(0), shared.number(0))
+  var all = server(p)?
+  all.settings.max_streams = 10
+  let site = quic.site_at(local(), all, quic.Site(fn(_r: http.Request) => busy.work()))
+  let conn = quic.connect("127.0.0.1", site.port, quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example"))
+  let talk = quic.speak_to(conn, quic.Web())
+
+  for _ in 0..15 {
+    var asked: List[quic.Exchange] = []
+    for _ in 0..10 {
+      let x = talk.open(quic.Ask("GET", "https://shop.example/menu"))
+      x.finish()
+      asked.push(x)
+    }
+    // They get there, and only then are they given up.
+    time.sleep(5)
+    for x in asked {
+      x.stream().reset(codes.REQUEST_CANCELLED)
+      x.stream().stop(codes.REQUEST_CANCELLED)
+    }
+  }
+  assert(busy.began.get() > 20, "only {busy.began.get()} got there")
+  assert(busy.most.get() <= 10, "{busy.most.get()} at once")
+
+  // An honest request is still answered.
+  let x = talk.open(quic.Ask("GET", "https://shop.example/menu"))
+  x.finish()
+  assert_eq(x.answer()?.code, 200)
+  conn.close(codes.NO_ERROR, "")
+  assert(site.stop(5), "it didn't end in time")
 }
