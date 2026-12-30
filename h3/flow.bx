@@ -5,7 +5,7 @@
 
 import crypto
 import endpoint.conn.{Conn, Stream, finish_at, write_at}
-import endpoint.errors.{too_late}
+import endpoint.errors.{ended, too_late}
 import endpoint.pace.{Pace}
 import h3.coder.{Coder, Note}
 import h3.codes.{foul, wrong}
@@ -31,7 +31,7 @@ let MOST_MESSAGES = 64
 // What the two sides of a connection know of each other, for all its streams.
 type Link {
   conn: Conn
-  // Where the other side was when this began.
+  // Where the other side was when this began, "" when it was gone already.
   address: String
   mine: Terms
   // How fast the other side has to send a body, and to take what it's sent.
@@ -63,29 +63,33 @@ type Link {
   // How urgent requests are that haven't come yet.
   priorities: shared.Table[Int, Priority]
 
-  // Opens this side's own stream, which begins with its settings.
+  // Opens this side's own stream, which begins with its settings. The other side has to let
+  // it (RFC 9114, 6.2), in the time that it has to take what it's sent: one that doesn't
+  // would hold this connection for as long as it likes.
   fn begin(self) -> Stream! {
-    let s = self.conn.open_one_way()?
+    let ms = self.takes.time
+    let s = self.conn.open_one_way_within(ms)?
     s.prioritize(0, false)?
     let grease = crypto.random_bytes(1).byte(0)
-    s.write(frames.number_of(frames.CONTROL) + frames.write_terms(self.mine, grease))?
+    s.write_within(frames.number_of(frames.CONTROL) + frames.write_terms(self.mine, grease), ms)?
     s
   }
 
   // The other side's settings: they come at once, but maybe after the first requests.
   fn terms(self, ms: Int) -> Terms! {
-    let until = time.now_ms() + ms
-    while true {
-      match self.theirs.receive_within(100) {
-        Message(t) -> {
-          self.theirs.send(t)
-          return t
-        }
-        _ -> {}
+    let over = self.conn.end_channel()
+    select {
+      terms = self.theirs.receive() -> {
+        let t = terms ?? panic("a channel that nobody closes")
+        self.theirs.send(t)
+        t
       }
-      if time.now_ms() >= until or not self.conn.is_open() {
-        return too_late("waiting for the other side's settings")
+      how = over.receive() -> {
+        let one = how ?? panic("a channel that nobody closes")
+        over.send(one)
+        return ended(one)
       }
+      after ms -> return too_late("waiting for the other side's settings")
     }
   }
 
@@ -269,16 +273,23 @@ type Manners {
   most_in_all: Int = 0
 }
 
+private fn address_of(c: Conn) -> String {
+  let now = c.report() catch _ {
+    return ""
+  }
+  now.address
+}
+
 /*
   A connection's beginning: this side's settings go out, and what the other side sends on
   its own streams is read, in processes of their own.
 */
-fn link(c: Conn, mine: Terms, with: Manners, more: (fn(Int, Stream))?) -> Link! {
+fn link(c: Conn, mine: Terms, with: Manners, more: (fn(Int, Stream))?) -> Link {
   let compress = with.compress
   let notes: Channel[Note] = channel(64)
   let hopes: shared.Table[Int, Priority] = shared.table()
   hopes.limit(256, 0)
-  let l = Link(conn: c, address: c.report()?.address, mine: mine, gives: with.gives, takes: with.takes, most_kept: with.most_kept, kept: shared.number(0), shares: shared.table(), most_in_all: with.most_in_all, came_shares: shared.table(), theirs: channel(2), notes: notes, compress: compress, inboxes: shared.table(), priorities: hopes, going: shared.number(-1), came: shared.number(0), last: shared.number(-1), running: shared.number(0))
+  let l = Link(conn: c, address: address_of(c), mine: mine, gives: with.gives, takes: with.takes, most_kept: with.most_kept, kept: shared.number(0), shares: shared.table(), most_in_all: with.most_in_all, came_shares: shared.table(), theirs: channel(2), notes: notes, compress: compress, inboxes: shared.table(), priorities: hopes, going: shared.number(-1), came: shared.number(0), last: shared.number(-1), running: shared.number(0))
   if mine.table > 0 or compress {
     let first = Coder(conn: c, decoder: Decoder(mine.table), encoder: Encoder(0), own: compress ? 4_096 : 0, most_head: l.most_head(), most_blocked: mine.blocked, send_time: with.takes.time)
     spawn coder.work(first, notes)

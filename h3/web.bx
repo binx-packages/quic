@@ -259,8 +259,7 @@ type OpenWeb {
   }
 
   private fn dial(self, host: String, port: Int) -> Link! {
-    let conn = self.endpoint.connect(host, port, client_of(self.web))?
-    speak_to(conn, self.web)?.link
+    greeted(self.endpoint.connect(host, port, client_of(self.web))?, self.web)?
   }
 
   // ================================================================ the rest
@@ -345,15 +344,33 @@ type Talk {
 }
 
 fn speak_to(c: Conn, w: Web) -> Talk! {
+  let l = link_of(c, w)
+  let _ = l.begin()?
+  Talk(w, l)
+}
+
+// For a request that can be asked again: a server that hung up during the greeting is one
+// that hung up before the request, and the request is what finds out.
+private fn greeted(c: Conn, w: Web) -> Link! {
+  let l = link_of(c, w)
+  match l.begin() {
+    ok(_) -> {}
+    err(e) -> if c.is_open() {
+      c.close(codes.GENERAL_PROTOCOL_ERROR, "no stream for the settings")
+      return e
+    }
+  }
+  l
+}
+
+private fn link_of(c: Conn, w: Web) -> Link {
   let others: (fn(Int, Stream))? = match w.other_streams {
     some(f) -> fn(kind: Int, one: Stream) { f(c, kind, one) }
     none -> none
   }
   let code = codes.REQUEST_CANCELLED
   let with = Manners(w.compress, pace(w.body_time, w.slowest, code, false), pace(w.send_time, w.slowest, code, false))
-  let l = flow.link(c, w.terms(), with, others)?
-  let _ = l.begin()?
-  Talk(w, l)
+  flow.link(c, w.terms(), with, others)
 }
 
 // ================================================================ one question and its answer

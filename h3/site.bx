@@ -222,8 +222,11 @@ private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
   }
   let code = codes.REQUEST_CANCELLED
   let with = Manners(s.compress, pace(s.body_time, s.slowest, code, false), pace(s.send_time, s.slowest, code, true), s.max_kept, in_all(s))
-  let l = flow.link(c, s.terms(), with, others) catch _ { return }
-  let control = l.begin() catch _ { return }
+  let l = flow.link(c, s.terms(), with, others)
+  let control = l.begin() catch _ {
+    c.close(codes.GENERAL_PROTOCOL_ERROR, "no stream for the settings")
+    return
+  }
 
   // Only so many requests are worked on at once: a client that gives its requests up as
   // fast as it makes them can't have more of them running than one that waits.

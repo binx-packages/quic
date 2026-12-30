@@ -9,6 +9,7 @@ import h3.flow
 import h3.frames.{Terms}
 import h3.inlet
 import h3.qpack.{Encoder, Field}
+import h3.web.{greeted}
 import http
 import quic
 import tests.kit.{Papers}
@@ -453,6 +454,59 @@ fn test_a_server_that_hangs_up() -> ! {
   assert_eq(e.totals().accepted, 3)
   web.close()
   e.close(0, "")
+}
+
+// One that hangs up during the greeting, before any request, hung up before the request:
+// it's tried again like that one, and says why it failed at once, not after a wait.
+fn test_a_server_that_hangs_up_during_the_greeting() -> ! {
+  let p = kit.papers()
+  let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  spawn hang_up(e, 1)
+  let me = quic.endpoint(quic.Place(port: 0))
+  let c = me.connect("127.0.0.1", e.port, quic.Client(roots: [p.root], name: "shop.example", protocols: ["h3"]))
+  let _ = c.wait_closed()
+  let l = greeted(c, quic.Web())
+  assert(not l.conn.is_open())
+  match l.terms(60_000) {
+    ok(_) -> assert(false)
+    err(why) -> assert(why.message.contains("the connection ended"), why.message)
+  }
+
+  // A connection of one's own has nobody to try again.
+  match quic.speak_to(c, quic.Web()) {
+    ok(_) -> assert(false)
+    err(why) -> assert(why.message.contains("the connection ended"), why.message)
+  }
+  me.close(0, "")
+  e.close(0, "")
+}
+
+// Each side sends its settings on a stream of its own, and the other has to allow it. One
+// that never does gets as long as for anything else that it's sent, not for ever.
+fn test_no_room_for_the_settings() -> ! {
+  let p = kit.papers()
+  var server = quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?])
+  server.settings.max_one_way_streams = 0
+  let e = quic.listen_at(local(), server)
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example"), send_time: 300))
+  match web.get("https://127.0.0.1:{e.port}/") {
+    ok(_) -> assert(false)
+    err(why) -> assert(why.message.contains("took too long"), why.message)
+  }
+  let c = e.accept() ?? panic("closed")
+  assert_eq((c.wait_closed_within(3_000) ?? panic("still open")).code, codes.GENERAL_PROTOCOL_ERROR)
+  web.close()
+  e.close(0, "")
+
+  // The other way round: a client that allows none.
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(handler: fn(_req) => http.text("hello"), send_time: 300))
+  let me = quic.endpoint(quic.Place(port: 0))
+  var client = quic.Client(roots: [p.root], name: "shop.example", protocols: ["h3"])
+  client.settings.max_one_way_streams = 0
+  let mine = me.connect("127.0.0.1", site.port, client)
+  assert_eq((mine.wait_closed_within(3_000) ?? panic("still open")).code, codes.GENERAL_PROTOCOL_ERROR)
+  me.close(0, "")
+  let _ = site.stop(1)
 }
 
 // A server that didn't look at a request says so, and it's asked once more, also when it

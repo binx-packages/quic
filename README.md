@@ -422,7 +422,7 @@ quic.Server(max_connections: 50_000, per_visitor: 1_000, settings: quic.Settings
 | `max_kept` | 32 MB (none) | The bodies that one connection has in memory at once, for `handler` and `read_all`, until each request is answered. Without it, 100 requests at once with 16 MB each would be 1.6 GB, from one connection. See [Memory](#memory-of-bodies). |
 | `max_kept_in_all` | a quarter of the memory | The same for all connections of the port together, of which one visitor gets a quarter. Without it, 100 connections with 32 MB each would be 3.2 GB, and any number of visitors any number of times that. |
 | `head_time` | 10 s | All headers of a request. `Web` has `answer_time`, 60 s, for all headers of an answer. |
-| `body_time`, `send_time` | 60 s each | Waiting for the next part of a body, and for the other side to take the next part of what it's sent. |
+| `body_time`, `send_time` | 60 s each | Waiting for the next part of a body, and for the other side to take the next part of what it's sent. `send_time` is also how long the other side has to let this one send its settings, with which every HTTP/3 connection begins. |
 | `slowest` | 500 | Bytes a second that have to move during those times. See [Slow clients](#slow-clients). |
 | `table`, `blocked` | 4,096 bytes, 16 | Headers that a client makes the server remember, and requests that wait for them. |
 
