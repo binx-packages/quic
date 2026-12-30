@@ -57,7 +57,6 @@ enum Frame {
   ImmediateAck
 }
 
-let PADDING = 0x00
 let PING = 0x01
 let ACK = 0x02
 let ACK_ECN = 0x03

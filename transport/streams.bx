@@ -321,7 +321,7 @@ extend Connection {
     self.ready.insert(i, s.id)
   }
 
-  private fn urgency_of(self, id: Int) -> Int {
+  fn urgency_of(self, id: Int) -> Int {
     match self.streams[id] {
       some(s) -> s.urgency
       none -> 0

@@ -9,7 +9,7 @@ type NewReno implements Congestion {
   private mtu: Int
   private size: Int
   // Below this, the window doubles in each round trip.
-  private threshold: Int = 0x3FFF_FFFF_FFFF
+  private threshold: Int
   // Losses of packets that were sent before this moment were answered already.
   private recovery: Int = -1
   // Bytes that arrived and don't make a whole packet more yet.

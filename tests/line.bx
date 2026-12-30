@@ -30,7 +30,7 @@ type Flying {
 type Line {
   client: Connection
   server: Connection
-  now: Int = 1_000_000
+  now: Int
   // Microseconds in one direction, and how much it varies.
   delay: Int = 10_000
   uneven: Int = 0
@@ -46,7 +46,7 @@ type Line {
   no_marks: Bool = false
   flying: List[Flying] = []
   luck: Int = 7
-  client_at: Bytes = "".to_bytes()
+  client_at: Bytes
   // Which of the server's addresses each of the client's talked to last.
   homes: Map[String, Bytes] = {}
   client_events: List[Event] = []
@@ -87,11 +87,11 @@ type Line {
     }
     var at = self.now + self.delay
     if self.carries > 0 {
-      self.busy = (self.busy > self.now ? self.busy : self.now) + data.len() * 1_000_000 / self.carries
-      if self.busy - self.now > self.queue {
-        self.busy -= data.len() * 1_000_000 / self.carries
+      let free = self.busy > self.now ? self.busy : self.now
+      if free - self.now > self.queue {
         return
       }
+      self.busy = free + data.len() * 1_000_000 / self.carries
       at = self.busy + self.delay
     }
     if self.uneven > 0 {

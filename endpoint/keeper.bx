@@ -427,7 +427,7 @@ type Keeper {
   // ---- ways
 
   // Those that wait, as soon as both sides know that the handshake is over.
-  private var fn try_ways(self, now: Int) {
+  var fn try_ways(self, now: Int) {
     if self.tries.len() > 0 and (self.core.confirmed or not self.core.is_alive()) {
       let all = self.tries
       self.tries = []

@@ -53,12 +53,8 @@ extend Connection {
 
   // The other side said goodbye.
   var fn told_goodbye(self, now: Int, by_app: Bool, code: Int, why: String) {
-    if self.is_alive() {
-      self.stage = connection.Draining
-      self.over(now, End(connection.ClosedThere, by_app, code, why))
-    } else {
-      self.stage = connection.Draining
-    }
+    self.stage = connection.Draining
+    self.over(now, End(connection.ClosedThere, by_app, code, why))
   }
 
   // Nothing more to say, and nobody to say it to.

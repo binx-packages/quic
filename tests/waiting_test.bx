@@ -3,6 +3,7 @@
   or until the connection is over.
 */
 
+import endpoint.conn
 import quic
 import tests.kit
 import time
@@ -68,24 +69,24 @@ fn test_everybody_hears_the_end() -> ! {
   let one = p.here.open()
   one.write("x".to_bytes())
   let two = p.here.open()
-  let conn = p.here
+  let me = p.here
   let all = [
     soon(fn() => one.write("x".repeat(50_000).to_bytes())),
     soon(fn() -> ! { let _ = one.read()? }),
     soon(fn() -> ! { let _ = two.read_within(60_000)? }),
     soon(fn() => one.arrived()),
     soon(fn() => one.arrived_within(60_000)),
-    soon(fn() -> ! { let _ = conn.open()? }),
-    soon(fn() -> ! { let _ = conn.open_within(60_000)? }),
+    soon(fn() -> ! { let _ = me.open()? }),
+    soon(fn() -> ! { let _ = me.open_within(60_000)? }),
   ]
   let nobody = soon(fn() -> ! {
-    match conn.accept_within(60_000)? {
+    match me.accept_within(60_000)? {
       some(_) -> panic("a stream of nobody")
       none -> {}
     }
   })
   let silence = soon(fn() -> ! {
-    match conn.receive_message_within(60_000)? {
+    match me.receive_message_within(60_000)? {
       some(_) -> panic("a message of nobody")
       none -> {}
     }
@@ -113,7 +114,7 @@ fn test_everybody_hears_the_end() -> ! {
   time.sleep(500)
   var count = 0
   for _ in 0..600 {
-    conn.ping() catch _ {
+    me.ping() catch _ {
       count += 1
       if count > 1 {
         break
@@ -126,8 +127,8 @@ fn test_everybody_hears_the_end() -> ! {
 
 fn test_a_try_that_takes_too_long() -> ! {
   let p = pair(21_202, quic.Settings(), quic.Settings())
-  let conn = p.here
-  let first = soon(fn() -> ! { let _ = conn.try_way_to(quic.Place(address: "127.0.0.1"), "127.0.0.1", 21_997)? })
+  let me = p.here
+  let first = soon(fn() -> ! { let _ = me.try_way_to(quic.Place(address: "127.0.0.1"), "127.0.0.1", 21_997)? })
   time.sleep(50)
   p.there.close(1, "bye")
   let text = first.receive() ?? ""
@@ -138,10 +139,10 @@ fn test_a_try_that_takes_too_long() -> ! {
 fn test_messages_that_wait_for_room() -> ! {
   let s = quic.Settings(datagrams: true, max_datagrams: 1)
   let p = pair(21_203, quic.Settings(datagrams: true), s)
-  let conn = p.here
+  let me = p.here
   var all: List[Channel[String]] = []
   for _ in 0..200 {
-    all.push(soon(fn() => conn.send_message_wait("patient".to_bytes())))
+    all.push(soon(fn() => me.send_message_wait("patient".to_bytes())))
   }
   for ch in all {
     assert_eq(ch.receive() ?? "", "ok")
@@ -150,7 +151,7 @@ fn test_messages_that_wait_for_room() -> ! {
   // Without patience the oldest ones go.
   all = []
   for _ in 0..200 {
-    all.push(soon(fn() => conn.send_message("now".to_bytes())))
+    all.push(soon(fn() => me.send_message("now".to_bytes())))
   }
   for ch in all {
     assert_eq(ch.receive() ?? "", "ok")
@@ -169,5 +170,20 @@ fn test_a_stream_that_comes_slowly() -> ! {
     s.write("x".to_bytes())
   }
   assert_eq(slow.receive() ?? "", "reading from stream 0 took too long")
+  match conn.read_until(t, 100, 1) {
+    ok(_) -> panic("a moment long ago")
+    err(e) -> assert(quic.timed_out(e), e.message)
+  }
+
+  // After its own end a side writes no more, and only a client goes elsewhere.
+  s.finish()
+  match s.write("y".to_bytes()) {
+    ok -> panic("after the end")
+    err(e) -> assert(e.message.contains("finished"), e.message)
+  }
+  match p.there.try_way(quic.Place(address: "127.0.0.1")) {
+    ok(_) -> panic("a server that moves")
+    err(e) -> assert(e.message.contains("only a client"), e.message)
+  }
   finish(p)
 }

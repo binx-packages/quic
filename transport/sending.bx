@@ -312,12 +312,7 @@ extend Connection {
     if space < 2 {
       a.delay = 0
     }
-    // Each span takes 2 to 16 bytes: the oldest are left out when they don't fit.
-    let most = (room - 60) / 8
-    if a.spans.len() > most {
-      a.spans.truncate(most < 1 ? 1 : most)
-    }
-    a
+    shortened(a, room)
   }
 
   private var fn put_hello(self, before: Load, space: Int, room: Int) -> Load {
@@ -677,4 +672,14 @@ private type Waiting {
   k: Keys
   n: Numbered
   load: Load
+}
+
+// Each span takes 2 to 16 bytes: the oldest are left out when they don't fit.
+private fn shortened(all: Acked, room: Int) -> Acked {
+  var a = all
+  let most = (room - 60) / 8
+  if a.spans.len() > most {
+    a.spans.truncate(most < 1 ? 1 : most)
+  }
+  a
 }

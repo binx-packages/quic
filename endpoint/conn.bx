@@ -380,29 +380,32 @@ type Stream {
   }
 
   fn read_all_within(self, limit: Int, ms: Int) -> Bytes! {
-    let until = moment(ms)
-    var out: List[Byte] = []
-    while true {
-      let left = until == 0 ? 0 : (until - time.now_ns() / 1_000) / 1_000
-      if until > 0 and left <= 0 {
-        return too_late("reading from stream {self.id}")
-      }
-      match read(self.conn, self.id, MOST, left)?.data {
-        some(data) -> {
-          if out.len() + data.len() > limit {
-            self.stop(0)?
-            return Invalid("more than {limit} bytes")
-          }
-          out.append(data)
-        }
-        none -> break
-      }
-    }
-    out.to_bytes()
+    read_until(self, limit, moment(ms))
   }
 
   // The rest isn't wanted: the other side is told, with a code that says why.
   fn stop(self, code: Int) -> ! {
     tell(self.conn, mail.StopStream(self.id, code))?
   }
+}
+
+private fn read_until(s: Stream, limit: Int, until: Int) -> Bytes! {
+  var out: List[Byte] = []
+  while true {
+    let left = until == 0 ? 0 : (until - time.now_ns() / 1_000) / 1_000
+    if until > 0 and left <= 0 {
+      return too_late("reading from stream {s.id}")
+    }
+    match read(s.conn, s.id, MOST, left)?.data {
+      some(data) -> {
+        if out.len() + data.len() > limit {
+          s.stop(0)?
+          return Invalid("more than {limit} bytes")
+        }
+        out.append(data)
+      }
+      none -> break
+    }
+  }
+  out.to_bytes()
 }

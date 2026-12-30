@@ -63,7 +63,7 @@ type Path {
   // How much may leave right now, and since when that is counted.
   private tokens: Int = 0
   private tokens_at: Int = 0
-  paced: Bool = true
+  paced: Bool
 
   // ---- how large can packets be?
   mtu: Int

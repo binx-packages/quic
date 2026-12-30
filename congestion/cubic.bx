@@ -13,7 +13,7 @@ let BETA = 0.7
 type Cubic implements Congestion {
   private mtu: Int
   private size: Int
-  private threshold: Int = 0x3FFF_FFFF_FFFF
+  private threshold: Int
   private recovery: Int = -1
   // The window at the last loss, in packets, and how many seconds it takes to get there.
   private top: Float = 0.0

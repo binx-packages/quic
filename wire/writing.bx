@@ -2,8 +2,6 @@
   wire/writing.bx: numbers and bytes, written for the other side.
 */
 
-let MOST_VARINT = 0x3FFF_FFFF_FFFF_FFFF
-
 type Writer {
   out: List[Byte] = []
 

@@ -1,0 +1,416 @@
+/*
+  Corners of a connection that an honest other side never gets into.
+*/
+
+import protection.keys
+import tests.line.{Line, Sides}
+import transport.connection.{End}
+import transport.ranges
+import transport.sending
+import transport.space
+import transport.streams
+import wire.codes
+import wire.frames
+import wire.hex.{unhex}
+import wire.packets
+import wire.parameters.{Parameters}
+import wire.reading.{nothing}
+import wire.writing
+
+private fn end_of(how: End?) -> End {
+  how ?? panic("it isn't over")
+}
+
+private fn text(s: String) -> Bytes {
+  s.to_bytes()
+}
+
+// ================================================================ what a side says about itself
+
+// The server says something else about itself, and the client looks at it.
+private fn lying(before: Line, change: fn(Parameters) -> Parameters) -> End! {
+  var l = before
+  let honest = parameters.parameters(l.server.tls.parameters, false)
+  let other = change(honest)
+  l.server.tls.parameters = other.encode(1)
+  l.run(300)
+  end_of(l.client.end)
+}
+
+fn test_a_server_that_lies_about_itself() -> ! {
+  let id = lying(line.line(line.sides()?)?, fn(p) {
+    var q = p
+    q.source = "somebody".to_bytes()
+    q
+  })
+  assert_eq(id.code, codes.TRANSPORT_PARAMETER_ERROR)
+  assert(id.why.contains("changed the ids"), id.why)
+
+  let first = lying(line.line(line.sides()?)?, fn(p) {
+    var q = p
+    q.original = "somebody".to_bytes()
+    q
+  })
+  assert(first.why.contains("in the server's place"), first.why)
+
+  let version = lying(line.line(line.sides()?)?, fn(p) {
+    var q = p
+    q.version = 2
+    q
+  })
+  assert_eq(version.code, codes.VERSION_NEGOTIATION_ERROR)
+}
+
+// Somebody sent the client here with a made up list of versions.
+fn test_a_client_that_was_sent_to_an_old_version() -> ! {
+  var l = line.line(line.sides()?)
+  l.client.chosen_again = true
+  l.client.versions = ["2", "1"]
+  let how = lying(l, fn(p) {
+    var q = p
+    q.version = 1
+    q.versions = [1, 0x6b3343cf]
+    q
+  })
+  assert_eq(how.code, codes.VERSION_NEGOTIATION_ERROR)
+  assert(how.why.contains("list of versions"), how.why)
+
+  // The list was true.
+  l = line.line(line.sides()?)?
+  l.client.chosen_again = true
+  l.client.versions = ["1", "2"]
+  l.run(200)
+  assert_eq(l.client.stage, connection.Open)
+}
+
+private fn coming_back() -> Line! {
+  line.line(coming_back_sides()?)
+}
+
+private fn coming_back_sides() -> Sides! {
+  var s = line.sides()
+  s.server_tls.early = true
+  s.client_tls.early = true
+  var l = line.open_line(s)
+  l.run(100)
+  s.now = l.now + 1_000_000
+  for e in l.client_events {
+    match e {
+      Learned(what) -> s.client_tls.known = what
+      _ -> {}
+    }
+  }
+  s
+}
+
+fn test_a_server_that_takes_less_than_it_said() -> ! {
+  let how = lying(coming_back()?, fn(p) {
+    var q = p
+    q.streams_bidi = 1
+    q
+  })
+  assert_eq(how.code, codes.PROTOCOL_VIOLATION)
+  assert(how.why.contains("less than it said"), how.why)
+}
+
+// ================================================================ datagrams and packets
+
+fn test_datagrams_with_rubbish_behind() -> ! {
+  var l = line.open_line(line.sides()?)
+  let from = l.client_at
+  let dropped = l.server.counters.dropped
+
+  // A short packet with another id, behind one for this connection.
+  let mine = l.server.my_ids[0].id
+  let head = text("\u{40}") + mine
+  l.server.receive(l.now, 0, from, "\u{1}".to_bytes(), 0)
+  l.server.receive(l.now, 0, from, head, 0)
+  assert(l.server.counters.dropped > dropped, "it's dropped")
+
+  // A packet of the handshake, then one for somebody else.
+  let one = Bytes.from_list([0xE0, 0, 0, 0, 1, 8]) ?? nothing()
+  let long = one + mine + text("\0\u{14}" + "x".repeat(20))
+  let other = one + text("somebody") + text("\0\u{14}" + "x".repeat(20))
+  let before = l.server.counters.dropped
+  l.server.receive(l.now, 0, from, long + other, 0)
+  assert(l.server.counters.dropped > before, "for somebody else")
+
+  // A packet of version 2 in a connection of version 1.
+  let two = Bytes.from_list([0xF0, 0x6B, 0x33, 0x43, 0xCF, 8]) ?? nothing()
+  let now = l.server.counters.dropped
+  l.server.receive(l.now, 0, from, two + mine + text("\0\u{14}" + "x".repeat(20)), 0)
+  assert_eq(l.server.counters.dropped, now + 1)
+  assert(l.server.is_alive(), "it goes on")
+}
+
+// Two goodbyes in one packet.
+fn test_a_goodbye_said_twice() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.client.controls.push(frames.ConnectionClose(true, 1, text("a")))
+  l.client.controls.push(frames.ConnectionClose(true, 2, text("b")))
+  l.run(30)
+  assert_eq(end_of(l.server.end).code, 1)
+  assert_eq(l.server.stage, connection.Draining)
+}
+
+// A frame in a packet of the handshake that has no business there.
+fn test_a_frame_in_the_wrong_packet() -> ! {
+  var l = line.line(line.sides()?)
+  let k = l.client.mine[0] ?? panic("no keys")
+  let head = l.client.their_ids[0].id
+  var w = writing.Writer()
+  w.frame(frames.MaxData(5))
+  w.padding(1_100)
+  let plain = w.done()
+  let h = packets.long_head(packets.Initial, "1", head, l.client.my_ids[0].id, nothing(), 0, 1, 1 + plain.len() + keys.SEAL)
+  var out = writing.Writer()
+  out.seal(k, 0, 1, h.done(), plain)
+  l.server.receive(l.now, 0, l.client_at, out.done(), 0)
+  let how = end_of(l.server.end)
+  assert_eq(how.code, codes.PROTOCOL_VIOLATION)
+}
+
+// Packets with the other bit for keys, when there are no other keys.
+fn test_keys_that_are_not_there() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.run(100)
+  let k = l.client.mine[2] ?? panic("no keys")
+  l.server.phase_got = 50
+  l.server.next_theirs = none
+  for number in [40, 60] {
+    var head = writing.Writer()
+    head.byte(0x44)
+    head.raw(l.server.my_ids[0].id)
+    head.number(number, 1)
+    var w = writing.Writer()
+    w.seal(k, number, 1, head.done(), text("\u{1}\0\0\0"))
+    let before = l.server.counters.dropped
+    l.server.receive(l.now, 0, l.client_at, w.done(), 0)
+    assert_eq(l.server.counters.dropped, before + 1)
+  }
+  assert(l.server.is_alive(), "it goes on")
+
+  // Without keys of its own there is nothing to send either.
+  let none_yet: keys.Keys? = none
+  l.client.mine[2] = none_yet
+  assert(not l.client.can_send(), "not without keys")
+  l.client.others = [l.client.path]
+  let batch = l.client.fill(l.now)
+  match batch {
+    some(_) -> panic("sent")
+    none -> {}
+  }
+}
+
+// Every second packet never came: only the newest gaps are remembered.
+fn test_more_gaps_than_are_kept() {
+  var s = space.Space()
+  for i in 0..space.MOST_GAPS + 50 {
+    s.came(i * 2, 1_000, true, 0, 2, 25_000, 1)
+  }
+  assert_eq(s.got.spans.len(), space.MOST_GAPS)
+  assert(s.is_copy(1), "too old to say")
+  assert(not s.got.is_empty() and ranges.Ranges().is_empty(), "some")
+  match s.oldest() {
+    some(_) -> panic("nothing was sent")
+    none -> {}
+  }
+}
+
+// ================================================================ sending
+
+fn test_answers_that_do_not_fit() {
+  var all: List[frames.Span] = []
+  for i in 0..100 {
+    all.push(frames.Span(1_000 - i * 2, 1_001 - i * 2))
+  }
+  let a = frames.Acked(largest: 1_000, spans: all, delay: 0)
+  assert_eq(sending.shortened(a, 100).spans.len(), 5)
+  assert_eq(sending.shortened(a, 10).spans, [all[0]])
+}
+
+// A stream that waits its turn, and may not send any more when that comes.
+fn test_a_turn_for_nothing() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(0) ?? -1
+  let _ = l.client.write(id, text("abc"))?
+  var one = l.client.streams[id] ?? panic("no stream")
+  one.most = 0
+  l.client.streams[id] = one
+  l.run(50)
+  assert_eq(l.client.ready.len(), 0)
+  assert_eq(l.server.streams.len(), 0)
+  assert_eq(l.client.id_for(99), nothing())
+
+  // One that is gone counts as urgent.
+  assert_eq(l.client.urgency_of(77), 0)
+
+  // The rest of a stream that was cut isn't lost, whatever happens to it.
+  let two = l.client.open(0) ?? -1
+  let _ = l.client.write(two, text("0123456789"))?
+  l.client.reset(two, 1, 4)
+  l.client.piece_lost(two, 6, 10, false)
+  let cut = l.client.streams[two] ?? panic("no stream")
+  assert_eq(cut.out.lost.spans.len(), 0)
+}
+
+// Room for more streams while some are open.
+fn test_more_streams_while_some_are_open() -> ! {
+  var s = line.sides()
+  s.server.max_streams = 3
+  var l = line.open_line(s)
+  for _ in 0..3 {
+    let id = l.client.open(0) ?? -1
+    let _ = l.client.write(id, text("x"))?
+  }
+  l.run(50)
+  l.server.let_more(10, 1)
+  l.run(50)
+  assert_eq(l.client.allowed[0], 10)
+}
+
+// A message that was measured for a wider line.
+fn test_a_message_that_waited_too_long() -> ! {
+  var s = line.sides()
+  s.client.datagrams = true
+  s.server.datagrams = true
+  var l = line.open_line(s)
+  l.client.messages_out = [text("x".repeat(5_000)), text("short")]
+  l.run(50)
+  assert_eq(l.client.counters.messages_dropped, 1)
+  assert_eq(l.client.messages_out.len(), 0)
+}
+
+// Large packets that stop getting through: the path gets narrower, not the connection.
+fn test_a_line_that_gets_narrower() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.run(3_000)
+  assert(l.client.path.mtu > 1_300, "{l.client.path.mtu}")
+  l.widest = 1_250
+  let id = l.client.open(0) ?? -1
+  let data = text("0123456789".repeat(20_000))
+  let _ = l.client.write(id, data)?
+  l.client.finish_stream(id)
+  var got = 0
+  for _ in 0..200 {
+    l.run(50)
+    let next = l.server.read(id, 1_000_000, l.now)
+    match next {
+      Got(piece) -> got += piece.len()
+      _ -> {}
+    }
+  }
+  assert_eq(got, data.len())
+  assert(l.client.path.mtu <= 1_250, "{l.client.path.mtu}")
+}
+
+// Two messages that don't fit into one packet.
+fn test_messages_in_two_packets() -> ! {
+  var s = line.sides()
+  s.client.datagrams = true
+  s.server.datagrams = true
+  var l = line.open_line(s)
+  l.client.messages_out = [text("a".repeat(900)), text("b".repeat(900))]
+  l.run(50)
+  assert_eq(l.server.messages_in.len(), 2)
+}
+
+// A server that speaks something else than when the client was here before.
+fn test_a_server_that_speaks_something_else_now() -> ! {
+  var s = coming_back_sides()
+  s.server_tls.protocols = ["tea"]
+  s.client_tls.protocols = ["cafe", "tea"]
+  var l = line.line(s)
+  l.run(100)
+  let how = end_of(l.client.end)
+  assert(how.why.contains("another protocol than the last time"), how.why)
+}
+
+// A stream that is over doesn't mind being cut once more.
+fn test_a_cut_after_the_end() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, text("x"))?
+  l.client.finish_stream(id)
+  l.run(50)
+  let got = l.server.read(id, 10, l.now)
+  assert_eq(got, streams.Got(text("x")))
+  let end = l.server.read(id, 10, l.now)
+  assert_eq(end, streams.Done)
+  l.server.got_reset(id, 1, 1, 0, l.now)
+  assert(not l.server.streams.has(id), "it's gone")
+}
+
+// ================================================================ ways
+
+// A client that moves so often that the server has no more ids for it.
+fn test_moving_without_new_ids() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.run(100)
+  l.server.their_ids = [l.server.their_ids[0]]
+  l.client_at = unhex("2000 0a000005")
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, text("two"))?
+  l.run(13)
+  assert_eq(l.server.path.to, l.client_at)
+  assert_eq(l.server.path.id, l.server.their_ids[0].number)
+  l.run(500)
+  assert(l.server.is_alive() and l.client.is_alive(), "it goes on")
+}
+
+// The client's second way stays there while the first is asked, and the other way round.
+fn test_a_way_that_stays() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.run(100)
+  let _ = l.client.try_way(l.now, 1, unhex(line.SERVER_AT))?
+  l.run(200)
+  assert_eq(l.client.others.len(), 1)
+  assert(l.client.others[0].proven, "it's there")
+  l.client.check_ways(l.now)
+  assert_eq(l.client.others.len(), 1)
+  l.client.path.ask(l.now)
+  l.run(200)
+  assert_eq(l.client.others.len(), 1)
+  assert_eq(l.client.path.challenge.len(), 0)
+}
+
+// Only large packets get lost, three times in a row: smaller ones it is.
+fn test_holes_in_the_line() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.run(3_000)
+  var p = l.client.path
+  let before = p.mtu
+  for i in 0..3 {
+    p.lost(l.now, [space.Sent(number: i, at: l.now, size: before, eliciting: true, path: p.number)], false)
+  }
+  assert(p.mtu < before, "{p.mtu}")
+}
+
+// What was thought to be lost arrives after all, while the stream waits to send it again.
+fn test_a_stream_that_ends_while_it_waits() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, text("x"))?
+  l.client.finish_stream(id)
+  let _ = l.client.fill(l.now)
+  l.client.piece_lost(id, 0, 1, true)
+  assert_eq(l.client.ready, [id])
+  l.client.piece_arrived(id, 0, 1, true)
+  assert_eq(l.client.ready.len(), 0)
+  assert(not l.client.streams.has(id), "it's over")
+}
+
+// A narrow line with a short queue drops what doesn't fit.
+fn test_a_short_queue() -> ! {
+  var l = line.open_line(line.sides()?)
+  l.carries = 500_000
+  l.queue = 5_000
+  let id = l.client.open(1) ?? -1
+  let data = text("0123456789".repeat(10_000))
+  let _ = l.client.write(id, data)?
+  l.client.finish_stream(id)
+  l.run(5_000)
+  assert(l.client.counters.packets_lost > 0, "some were lost")
+  let got = l.server.read(id, 200_000, l.now)
+  assert_eq(got, streams.Got(data))
+}

@@ -1,0 +1,140 @@
+/*
+  The ways to decide how fast to send, on a network that exists only in numbers.
+*/
+
+import congestion.bbr
+import congestion.congestion.{Arrival, Congestion}
+import congestion.cubic
+import congestion.newreno
+import congestion.prague
+import congestion.slowstart
+
+private fn round(n: Int, rtt: Int, delivered: Int, in_flight: Int) -> Arrival {
+  let now = 1_000_000 + n * 100_000
+  Arrival(now, now - rtt, delivered - in_flight, delivered, in_flight, 1_000_000, false, rtt, rtt, rtt)
+}
+
+// The round trips get longer: it grows carefully for a while, then it's over.
+fn test_the_first_moments() {
+  var s = slowstart.SlowStart()
+  var delivered = 0
+  for n in 0..3 {
+    for _ in 0..10 {
+      delivered += 1_000
+      assert(not s.told(20_000, delivered, 9_000), "it goes on")
+    }
+  }
+  assert_eq(s.growth(1_000), 1_000)
+  for _ in 0..18 {
+    delivered += 1_000
+    let _ = s.told(30_000, delivered, 9_000)
+  }
+  assert(s.careful > 0, "carefully now")
+  assert_eq(s.growth(1_000), 250)
+
+  // Only a bump.
+  for _ in 0..20 {
+    delivered += 1_000
+    let _ = s.told(21_000, delivered, 9_000)
+  }
+  assert_eq(s.careful, 0)
+
+  // This time it stays.
+  var over = false
+  var count = 0
+  while not over and count < 200 {
+    count += 1
+    delivered += 1_000
+    over = s.told(40_000, delivered, 9_000)
+  }
+  assert(over, "it's over")
+  assert(count >= 50, "after {count}")
+}
+
+// Grows until round trips get longer, and slowly from then on. Losses halve it once in a
+// round trip, and when nothing comes any more it begins again.
+private fn follow(first: Congestion) {
+  var c = first
+  let mtu = 1_200
+  var delivered = 0
+  for n in 0..20 {
+    let rtt = n < 5 ? 20_000 : 40_000
+    for _ in 0..10 {
+      delivered += mtu
+      c.acked(1_000_000 + n * 100_000, 900_000 + n * 100_000, mtu, true)
+      c.told(round(n, rtt, delivered, 9 * mtu))
+    }
+  }
+  let grown = c.window()
+  assert(grown > 12_000 and grown < 200 * mtu, "{grown}")
+  c.acked(3_000_000, 2_950_000, mtu, false)
+  assert_eq(c.window(), grown)
+
+  c.lost(3_100_000, 3_000_000, mtu, 10 * mtu)
+  let less = c.window()
+  assert(less < grown and less >= grown / 2, "{less} of {grown}")
+  c.lost(3_110_000, 3_050_000, mtu, 10 * mtu)
+  assert_eq(c.window(), less)
+  c.collapsed()
+  assert_eq(c.window(), 2 * mtu)
+  c.resized(3_000)
+  assert_eq(c.window(), 6_000)
+  c.sent(3_200_000, 3_000, 3_000)
+  assert_eq(c.pace(), 0)
+}
+
+fn test_newreno_and_cubic_and_prague() {
+  follow(newreno.newreno(1_200, 10))
+  follow(cubic.cubic(1_200, 10))
+  follow(prague.prague(1_200, 10))
+
+  // The numbers of a root, also of one so large that it takes long.
+  assert_eq(cubic.cube_root(27.0).round(), 3.0)
+  assert(cubic.cube_root(1.0e300) > 0.0, "a number")
+}
+
+// Every ten seconds the line is emptied for a moment, to see how short it is.
+fn test_bbr_looks_again() {
+  var b = bbr.bbr(1_200, 10)
+  var delivered = 0
+  var least = 1_000_000_000
+  var emptied = 0
+  var was = false
+  for n in 0..300 {
+    delivered += 100_000
+    b.acked(1_000_000 + n * 100_000, 900_000 + n * 100_000, 100_000, true)
+    b.told(round(n, n == 0 ? 50_000 : 60_000, delivered, 50_000))
+    let empty = b.window() == 4_800
+    if empty and not was {
+      emptied += 1
+    }
+    was = empty
+    least = b.window() < least ? b.window() : least
+  }
+  assert_eq(least, 4_800)
+  assert(emptied >= 2 and emptied <= 3, "{emptied} times")
+  assert(b.window() > 50_000, "{b.window()}")
+  b.collapsed()
+  assert_eq(b.window(), 4_800)
+
+  // Losing one of ten is more than the line carries, whatever arrives.
+  var d = bbr.bbr(1_200, 10)
+  delivered = 0
+  for n in 0..5 {
+    delivered += 100_000
+    d.lost(1_000_000 + n * 100_000, 950_000 + n * 100_000, 10_000, 50_000)
+    d.told(round(n, 50_000, delivered, 50_000))
+  }
+  assert(d.filled, "it's over")
+
+  // One that still doubles begins there again.
+  var c = bbr.bbr(1_200, 10)
+  delivered = 0
+  for n in 0..110 {
+    delivered += 100_000
+    var a = round(n, n == 0 ? 50_000 : 60_000, delivered, 50_000)
+    a.idle = true
+    c.told(a)
+  }
+  assert(c.window() > 4_800 and c.phase == bbr.Startup, "it goes on")
+}

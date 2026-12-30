@@ -321,6 +321,10 @@ fn test_a_log() -> ! {
   l = talk(l, "two")?
   let id = l.client.open(0) ?? -1
   let _ = l.client.write(id, "x".to_bytes())?
+  for _ in 0..3 {
+    let more = l.client.open(1) ?? -1
+    let _ = l.client.write(more, "y".to_bytes())?
+  }
   l.client.controls.append([
     frames.StopSending(id, 1),
     frames.MaxData(1),

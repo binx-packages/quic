@@ -166,21 +166,21 @@ type Connection {
 
   // ---- both sides' ids
   original: Bytes
-  retry_source: Bytes? = none
+  retry_source: Bytes?
   my_ids: List[MyId]
-  my_next: Int = 1
+  my_next: Int
   make_id: fn() -> MyId
   their_ids: List[TheirId]
   their_retired: Int = 0
   // A client's answer to a Retry, or what proves its address.
-  token: Bytes = "".to_bytes()
+  token: Bytes
   token_from_retry: Bool = false
   // Whether the server's own id is known.
   heard_id: Bool = false
   // The versions that this side speaks, and whether the server's list made it choose
   // again.
-  versions: List[Version] = []
-  chosen_again: Bool = false
+  versions: List[Version]
+  chosen_again: Bool
 
   // ---- ways
   path: Path
@@ -239,7 +239,7 @@ type Connection {
   heard_at: Int
   idle_at: Int
   timeouts: Int = 0
-  sent_at: Int = 0
+  sent_at: Int
   send_at: Int = 0
   close_at: Int = 0
   // The last goodbye, and when it's said again.

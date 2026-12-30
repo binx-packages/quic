@@ -147,6 +147,11 @@ fn test_all_addresses() -> ! {
 
 fn test_a_server_that_nobody_vouches_for() -> ! {
   let p = kit.papers()
+
+  // Whoever asks for nothing special believes only whom this computer does.
+  let own = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_024), cafe(p)?)
+  assert(why(quic.connect("127.0.0.1", 21_024, quic.Client(protocols: ["cafe"]))).contains("TLS alert"), "a stranger's certificate")
+  finish(own)
   let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: 21_003), cafe(p)?)
   var c = visitor(kit.papers_of("Another CA")?)
   let refused = why(quic.connect("127.0.0.1", 21_003, c))

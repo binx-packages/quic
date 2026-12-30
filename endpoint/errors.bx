@@ -30,10 +30,7 @@ fn too_late(what: String) -> Error {
 // The code that the other side's program gave when it closed a connection or gave up a
 // stream; `none` for any other failure.
 fn app_code(e: Error) -> Int? {
-  match e.fields["app"] {
-    some(text) -> text.to_int()
-    none -> none
-  }
+  (e.fields["app"] ?? "").to_int()
 }
 
 // Whether something wasn't done in the time that it was given.
