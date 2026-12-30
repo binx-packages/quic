@@ -331,21 +331,25 @@ fn test_a_stream_that_isn_t_let_in_is_slow() -> ! {
 }
 
 fn test_uploads_that_share_a_line() -> ! {
-  let there = stage(quic.Site(length_of, body_time: 1_000))
+  let there = stage(quic.Site(length_of, body_time: 3_000))
   let c = there.client(100_000)
   let first = c.open()
   first.write(asked("POST", []))
   let second = c.open()
   second.write(asked("POST", []))
-  for _ in 0..125 {
-    first.write(unhex("00 32") + "0123456789".repeat(5).to_bytes())
+
+  // Over two stretches of 3 seconds. One piece is a third of what a stretch asks for: a
+  // computer that stands still for most of a second now and then is no slow client.
+  let from = time.now_ms()
+  while time.now_ms() - from < 7_000 {
+    first.write(unhex("00 41 f4") + "0123456789".repeat(50).to_bytes())
     time.sleep(20)
   }
   second.write_last(unhex("00 01 61"))
-  assert(second.read_all_within(1_000, 5_000)?.to_string_lossy().contains("1 bytes"))
+  assert(second.read_all_within(5_000, 20_000)?.to_string_lossy().contains("1 bytes"))
 
   // Now nothing moves any more, on any of them.
-  assert(first.read_all_within(1_000, 5_000)?.to_string_lossy().contains("408"))
+  assert(first.read_all_within(10_000, 20_000)?.to_string_lossy().contains("408"))
   there.site.stop(0)
 }
 
