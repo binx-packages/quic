@@ -1,0 +1,642 @@
+/*
+  The handshake of TLS: the numbers of RFC 8448, two sides that talk to each other, and
+  one that says what it shouldn't.
+*/
+
+import crypto
+import curves.nist
+import fs
+import json
+import protection.keys
+import tests.kit
+import tls.alerts
+import tls.exchange
+import tls.handshake
+import tls.identity
+import tls.messages
+import tls.schedule
+import tls.tickets
+import wire.codes
+import wire.hex.{unhex}
+import wire.reading.{nothing}
+import x509
+
+// ================================================================ the RFC's numbers
+
+type Printed {
+  first_hello: String
+  first_answer: String
+  first_shared: String
+  first_client_handshake: String
+  first_server_handshake: String
+  first_extensions: String
+  first_certificate: String
+  first_verify: String
+  first_server_finished: String
+  first_client_main: String
+  first_server_main: String
+  first_exporter: String
+  first_client_finished: String
+  first_resume: String
+  first_known: String
+  first_ticket: String
+  second_hello: String
+  second_binder: String
+  second_early: String
+  second_answer: String
+}
+
+fn printed() -> Printed! {
+  json.decode(fs.read("tests/data/rfc8448.json")?)
+}
+
+fn test_a_whole_handshake_of_rfc_8448() -> ! {
+  let p = printed()
+  var t = handshake.new(handshake.Settings(protocols: []), true, nothing(), 0)
+  t.heard.add(unhex(p.first_hello))
+  t.heard.add(unhex(p.first_answer))
+  t.heard.use_hash(crypto.Sha256)
+  t.handshake_keys(unhex(p.first_shared))
+  assert_eq(t.client_secret.hex(), p.first_client_handshake)
+  assert_eq(t.server_secret.hex(), p.first_server_handshake)
+
+  for whole in [p.first_extensions, p.first_certificate, p.first_verify] {
+    t.heard.add(unhex(whole))
+  }
+  assert_eq(messages.message(messages.FINISHED, t.proof(t.server_secret)).hex(), p.first_server_finished)
+  t.heard.add(unhex(p.first_server_finished))
+  t.main_secrets()
+  assert_eq(t.next_secret.hex(), p.first_client_main)
+  assert_eq(t.export_secret.hex(), p.first_exporter)
+  assert_eq(messages.message(messages.FINISHED, t.proof(t.client_secret)).hex(), p.first_client_finished)
+  t.heard.add(unhex(p.first_client_finished))
+
+  let resume = t.now_secret("res master")
+  assert_eq(resume.hex(), p.first_resume)
+  let whole = unhex(p.first_ticket)
+
+  // TLS over TCP says how much early data it takes there, which QUIC refuses.
+  let _ = messages.read_session_ticket(whole.slice(4, whole.len())) catch e {
+    assert(e.message.contains("limit of its own"), e.message)
+    assert_eq(t.keyed().resumption(resume, unhex("0000")).hex(), p.first_known)
+    return
+  }
+  panic("a ticket of TLS over TCP was taken")
+}
+
+fn test_coming_back_in_rfc_8448() -> ! {
+  let p = printed()
+  let whole = unhex(p.second_hello)
+  let start = schedule.schedule(keys.Aes128Gcm, unhex(p.first_known))
+  let secret = start.secret("res binder", crypto.sha256(nothing()))
+  let before = whole.slice(0, whole.len() - 35)
+  assert_eq(start.proof(secret, crypto.sha256(before)).hex(), p.second_binder)
+  assert_eq(start.secret("c e traffic", crypto.sha256(whole)).hex(), p.second_early)
+}
+
+fn test_the_secrets_of_rfc_5903() -> ! {
+  let p256 = nist.times(
+    nist.P256,
+    unhex("c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433"),
+    unhex("04 d12dfb5289c8d4f81208b70270398c342296970a0bccb74c736fc7554494bf6356fbf3ca366cc23e8157854c13c58d6aac23f046ada30f8353e74f33039872ab"),
+  )
+  assert_eq(p256.hex(), "d6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de")
+
+  let p384 = nist.times(
+    nist.P384,
+    unhex("099f3c7034d4a2c699884d73a375a67f7624ef7c6b3c0f160647b67414dce655e35b538041e649ee3faef896783ab194"),
+    unhex("04 e558dbef53eecde3d3fccfc1aea08a89a987475d12fd950d83cfa41732bc509d0d1ac43a0336def96fda41d0774a3571dcfbec7aacf3196472169e838430367f66eebe3c6e70c416dd5f0c68759dd1fff83fa40142209dff5eaad96db9e6386c"),
+  )
+  assert_eq(p384.hex(), "11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4d603135569b9e9d09cf5d4a270f59746")
+}
+
+// ================================================================ both sides
+
+// What the two said to each other, and what they learned.
+type Talk {
+  client: handshake.Tls
+  server: handshake.Tls
+  client_steps: List[handshake.Step] = []
+  server_steps: List[handshake.Step] = []
+
+  // Carries messages back and forth until both are silent.
+  var fn go(self) -> ! {
+    for _ in 0..10 {
+      let from_client = self.client.take()
+      for s in from_client {
+        self.client_steps.push(s)
+        match s {
+          Send(space, data) -> self.server.feed(space, data)?
+          _ -> {}
+        }
+      }
+      let from_server = self.server.take()
+      for s in from_server {
+        self.server_steps.push(s)
+        match s {
+          Send(space, data) -> self.client.feed(space, data)?
+          _ -> {}
+        }
+      }
+    }
+  }
+
+  // The last ticket that the client got.
+  fn learned(self) -> tickets.Remembered! {
+    for i in 0..self.client_steps.len() {
+      match self.client_steps[self.client_steps.len() - 1 - i] {
+        Learned(what) -> return what
+        _ -> {}
+      }
+    }
+    NotFound("no ticket")
+  }
+}
+
+fn talk(client: handshake.Settings, server: handshake.Settings, now: Int) -> Talk! {
+  var c = handshake.new(client, false, "client's".to_bytes(), now)
+  c.begin()?
+  Talk(c, handshake.new(server, true, "server's".to_bytes(), now))
+}
+
+// The secrets that a side was told, as text.
+fn secrets(steps: List[handshake.Step], mine: Bool) -> List[String] {
+  var out: List[String] = []
+  for s in steps {
+    match s {
+      UseKeys(space, early, my, suite, secret) -> if my == mine {
+        out.push("{space} {early} {suite} {secret.hex()}")
+      }
+      _ -> {}
+    }
+  }
+  out
+}
+
+fn has(steps: List[handshake.Step], one: handshake.Step) -> Bool {
+  steps.contains(one)
+}
+
+fn code(e: Error) -> Int {
+  codes.code_of(e) - codes.CRYPTO_ERROR
+}
+
+fn test_two_sides_agree() -> ! {
+  let p = kit.papers()
+  for suite in keys.Suite.all() {
+    for group in exchange.Group.all() {
+      var client = kit.client_settings(p)
+      client.suites = [suite]
+      client.groups = [group]
+      var t = talk(client, kit.server_settings(p)?, 0)
+      t.go()?
+
+      assert_eq(t.client.waiting, handshake.ForNothing)
+      assert_eq(t.server.waiting, handshake.ForNothing)
+      assert_eq(secrets(t.client_steps, true), secrets(t.server_steps, false))
+      assert_eq(secrets(t.client_steps, false), secrets(t.server_steps, true))
+      assert(has(t.client_steps, handshake.Heard("server's".to_bytes())), "the server's parameters")
+      assert(has(t.server_steps, handshake.Heard("client's".to_bytes())), "the client's parameters")
+      assert_eq(t.server.protocol, "cafe")
+      assert_eq(t.server.name, "shop.example")
+      assert_eq(t.client.group, group)
+      assert_eq(t.server.suite, suite)
+      assert_eq(t.client.chain[0].names(), ["shop.example"])
+      let context = "table 4".to_bytes()
+      assert_eq(t.client.exported("cafe", context, 40)?, t.server.exported("cafe", context, 40)?)
+    }
+  }
+}
+
+fn test_nothing_is_exported_too_early() -> ! {
+  let t = talk(kit.client_settings(kit.papers()?), kit.server_settings(kit.papers()?)?, 0)
+  let _ = t.client.exported("cafe", nothing(), 32) catch Unavailable { return }
+  panic("it gave a secret")
+}
+
+fn test_every_kind_of_key_signs() -> ! {
+  let p = kit.papers()
+  for key in [x509.generate_p256()?, x509.generate_p384()?, x509.generate_p521()?, x509.generate_ed25519()?, x509.generate_rsa(2048)?] {
+    var server = kit.server_settings(p)
+    server.identities = [p.with_key(["shop.example"], key)?]
+    var t = talk(kit.client_settings(p), server, 0)
+    t.go()?
+    assert_eq(t.client.waiting, handshake.ForNothing)
+
+    // RSA signs with whichever hash the other side takes.
+    let who = server.identities[0]
+    let data = "a latte".to_bytes()
+    for algorithm in who.signatures() {
+      let made = who.sign([algorithm], data)
+      identity.check_signature(who.leaf.public_key, made.algorithm, data, made.data)?
+      identity.check_signature(who.leaf.public_key, made.algorithm, "a mocha".to_bytes(), made.data) catch e {
+        assert_eq(code(e), alerts.DECRYPT_ERROR)
+      }
+    }
+  }
+}
+
+// A client that takes only one kind of signature, and wants no tickets.
+fn test_a_simple_client() -> ! {
+  let p = kit.papers()
+  var server = kit.server_settings(p)
+  server.identities = [p.with_key(["shop.example"], x509.generate_ed25519()?)?, p.server(["shop.example"])?]
+  var t = talk(kit.client_settings(p), server, 0)
+  let steps = t.client.take()
+  match steps[0] {
+    Send(_, data) -> {
+      var h = messages.read_client_hello(data)
+      h.signatures = [0x0403]
+      t.server.feed(0, messages.client_hello(h, 32))?
+    }
+    _ -> panic("no hello")
+  }
+  assert_eq(t.server.waiting, handshake.ForFinished)
+
+  t = talk(kit.client_settings(p), server, 0)
+  let hello = t.client.take()
+  match hello[0] {
+    Send(_, data) -> t.server.feed(0, data)?
+    _ -> panic("no hello")
+  }
+  t.server.hello.mixes = false
+  t.go()?
+  assert_eq(t.server.waiting, handshake.ForNothing)
+  assert_eq(t.server.steps.len(), 0)
+  let _ = t.learned() catch NotFound { return }
+  panic("it got a ticket")
+}
+
+fn test_the_certificate_for_the_name() -> ! {
+  let p = kit.papers()
+  var server = kit.server_settings(p)
+  server.identities = [p.with_key(["old.example"], x509.generate_ed25519()?)?, p.server(["other.example"])?, p.server(["shop.example"])?]
+  var t = talk(kit.client_settings(p), server, 0)
+  t.go()?
+  assert_eq(t.client.chain[0].names(), ["shop.example"])
+
+  // None fits: the first, and it's for the client to refuse it.
+  server.identities.truncate(2)
+  var u = talk(kit.client_settings(p), server, 0)
+  u.go() catch e {
+    assert_eq(code(e), alerts.BAD_CERTIFICATE)
+    assert_eq(u.client.chain.len(), 0)
+    return
+  }
+  panic("a certificate for another name was taken")
+}
+
+fn test_a_second_question_for_a_group() -> ! {
+  let p = kit.papers()
+  for suite in [keys.Aes128Gcm, keys.Aes256Gcm] {
+    var server = kit.server_settings(p)
+    server.groups = [exchange.P384]
+    server.suites = [suite]
+    var t = talk(kit.client_settings(p), server, 0)
+    t.go()?
+    assert_eq(t.client.group, exchange.P384)
+    assert_eq(secrets(t.client_steps, true), secrets(t.server_steps, false))
+    assert(t.client.asked_again and t.server.asked_again, "it was asked again")
+
+    // The next time it comes back, and is asked again as well.
+    var client = kit.client_settings(p)
+    client.known = t.learned()?
+    client.early = true
+    server.early = true
+    var u = talk(client, server, 1_000)
+    u.go()?
+    assert(u.client.resumed and u.server.resumed and not u.client.early, "it was remembered")
+  }
+
+  // Both hashes offered, and a ticket for the one that isn't chosen.
+  var t = talk(kit.client_settings(p), kit.server_settings(p)?, 0)
+  t.go()?
+  var client = kit.client_settings(p)
+  client.known = t.learned()?
+  client.early = true
+  var server = kit.server_settings(p)
+  server.groups = [exchange.P256]
+  server.suites = [keys.Aes256Gcm]
+  t = talk(client, server, 0)
+  t.client.early = true
+  t.go()?
+  assert(not t.client.resumed, "a ticket for another hash")
+}
+
+// ================================================================ coming back
+
+fn test_coming_back() -> ! {
+  let p = kit.papers()
+  var server = kit.server_settings(p)
+  server.early = true
+  server.limits = [100, 200]
+  server.note = "settings".to_bytes()
+  var first = talk(kit.client_settings(p), server, 1_000_000)
+  first.go()?
+  assert(not first.client.resumed, "nobody knew it")
+
+  var r = first.learned()
+  r.given = 1_000_000
+  assert(r.is_good(1_000_000 + 1_000) and not r.is_good(1_000_000 + 86_400_000) and not r.is_good(5), "a day")
+  var client = kit.client_settings(p)
+  client.known = r
+  client.early = true
+  var second = talk(client, server, 1_005_000)
+  second.go()?
+  assert(second.client.resumed and second.server.resumed, "it was remembered")
+  assert(second.client.early and second.server.early, "early data was taken")
+  assert(has(second.client_steps, handshake.EarlyTaken), "the client knows")
+  assert_eq(secrets(second.client_steps, true), secrets(second.server_steps, false))
+  assert_eq(second.client.chain[0].names(), ["shop.example"])
+
+  // The same ticket brings early data only once: what follows is a normal return.
+  var third = talk(client, server, 1_005_000)
+  third.go()?
+  assert(third.client.resumed and not third.client.early, "early data twice")
+  assert(has(third.client_steps, handshake.EarlyRefused), "the client knows")
+
+  // Too long on the way.
+  var late = talk(client, server, 1_005_000)
+  late.server.now = 1_020_000
+  late.go()?
+  assert(late.server.resumed and not late.server.early, "early data that is late")
+
+  // Limits that shrank, another note, or another protocol.
+  var tighter = server
+  tighter.limits = [100, 199]
+  var noted = server
+  noted.note = nothing()
+  var spoken = server
+  spoken.protocols = ["tea"]
+  var closed = server
+  closed.once = none
+  for s in [tighter, noted, spoken, closed] {
+    var c = client
+    c.protocols = ["cafe", "tea"]
+    var t = talk(c, s, 1_005_000)
+    t.go()?
+    assert(t.server.resumed and not t.server.early, "early data with other settings")
+  }
+
+  // Another name, another version, no tickets at all, or a ticket of another server.
+  var named = client
+  named.name = "other.example"
+  var versioned = client
+  versioned.version = 2
+  let two = p.server(["shop.example", "other.example"])
+  for c in [named, versioned] {
+    var s = server
+    s.identities = [two]
+    s.version = c.version
+    var t = talk(c, s, 1_005_000)
+    t.go()?
+    assert(not t.server.resumed, "a ticket for something else")
+  }
+  var forgetful = server
+  forgetful.sealer = none
+  var t = talk(client, forgetful, 1_005_000)
+  t.go()?
+  assert(not t.server.resumed, "a server without tickets")
+  forgetful.sealer = tickets.sealer(nothing(), tickets.DAY)?
+  t = talk(client, forgetful, 1_005_000)
+  t.go()?
+  assert(not t.server.resumed, "another server's ticket")
+}
+
+fn test_a_ticket_without_its_secret() -> ! {
+  let p = kit.papers()
+  let server = kit.server_settings(p)
+  var first = talk(kit.client_settings(p), server, 0)
+  first.go()?
+  var r = first.learned()
+  r.secret = crypto.random_bytes(32)
+  var client = kit.client_settings(p)
+  client.known = r
+  var t = talk(client, server, 0)
+  t.go() catch e {
+    assert_eq(code(e), alerts.ILLEGAL_PARAMETER)
+    return
+  }
+  panic("a stolen ticket was taken")
+}
+
+fn test_keys_for_tickets() -> ! {
+  let s = tickets.sealer(nothing(), 1_000)
+  let sealed = s.seal(1, "latte".to_bytes(), 5_500)
+  assert_eq(s.open(1, sealed, 5_600) ?? nothing(), "latte".to_bytes())
+  assert_eq(s.open(1, sealed, 6_600) ?? nothing(), "latte".to_bytes())
+  assert_eq(s.open(1, sealed, 7_600), none)
+  assert_eq(s.open(2, sealed, 5_600), none)
+  assert_eq(s.open(1, "short".to_bytes(), 5_600), none)
+
+  // The same key on two machines, whatever the day.
+  let key = crypto.random_bytes(32)
+  let a = tickets.sealer(key, 1_000)
+  let b = tickets.sealer(key, 1_000)
+  assert_eq(b.open(1, a.seal(1, "latte".to_bytes(), 5_500), 60_000) ?? nothing(), "latte".to_bytes())
+  let _ = tickets.sealer("short".to_bytes(), 1_000) catch Invalid { return }
+  panic("a short key was taken")
+}
+
+fn test_tickets_that_make_no_sense() -> ! {
+  let s = tickets.sealer(nothing(), tickets.DAY)
+  let v = tickets.Visit(keys.Aes128Gcm, "secret".to_bytes(), 1_000, 5, "cafe", 1, "shop.example", [1, 2], nothing())
+  assert_eq(tickets.open_visit(s, tickets.seal_visit(s, v), 2_000) ?? panic("lost"), v)
+  assert_eq(tickets.open_visit(s, s.seal(tickets.TICKET, "?".to_bytes(), 1_000), 1_000), none)
+  assert_eq(tickets.open_visit(s, s.seal(tickets.TICKET, unhex("0001 00 01 00000000 00 00000001 0000 00 0000"), 1_000), 1_000), none)
+
+  // A key that never changes, and a ticket of last week.
+  let fixed = tickets.sealer(crypto.random_bytes(32), tickets.DAY)
+  let sealed = tickets.seal_visit(fixed, v)
+  assert_eq(tickets.open_visit(fixed, sealed, 1_000 + 6 * tickets.DAY) ?? panic("lost"), v)
+  assert_eq(tickets.open_visit(fixed, sealed, 1_000 + 8 * tickets.DAY), none)
+}
+
+fn test_early_data_with_too_many_at_once() {
+  let o = tickets.once(1_000, 8)
+  let v = tickets.Visit(keys.Aes128Gcm, nothing(), 0, 0, "cafe", 1, "", [], nothing())
+  var taken = 0
+  for i in 0..10 {
+    if o.is_first(v, "{i}".to_bytes(), 0, 0) {
+      taken += 1
+    }
+  }
+  assert_eq(taken, 2)
+  assert(o.is_first(tickets.Visit(keys.Aes128Gcm, nothing(), 5_000, 0, "cafe", 1, "", [], nothing()), "later".to_bytes(), 0, 5_000), "a new second")
+}
+
+// ================================================================ who they are
+
+fn test_a_server_that_nobody_vouches_for() -> ! {
+  let p = kit.papers()
+  let server = kit.server_settings(kit.papers_of("Laval Test CA")?)
+  var t = talk(kit.client_settings(p), server, 0)
+  t.go() catch e {
+    assert_eq(code(e), alerts.UNKNOWN_CA)
+    return
+  }
+  panic("a stranger's certificate was taken")
+}
+
+fn test_a_certificate_that_ended() -> ! {
+  let p = kit.papers()
+  let key = x509.generate_p256()
+  var template = x509.server_template(["shop.example"], 1)
+  template.not_before = 1_000_000_000
+  template.not_after = 1_000_086_400
+  let old = x509.issue(template, key.public_key()?, p.root, p.root_key)
+  var server = kit.server_settings(p)
+  server.identities = [identity.identity(old.pem(), key.pem())?]
+  var t = talk(kit.client_settings(p), server, 0)
+  t.go() catch e {
+    assert_eq(code(e), alerts.CERTIFICATE_EXPIRED)
+    return
+  }
+  panic("an old certificate was taken")
+}
+
+fn test_clients_with_certificates() -> ! {
+  let p = kit.papers()
+  var server = kit.server_settings(p)
+  server.clients = "known"
+  server.early = true
+  var client = kit.client_settings(p)
+  client.identities = [p.client("barista-3")?]
+  var t = talk(client, server, 0)
+  t.go()?
+  assert_eq(t.server.chain[0].subject.common_name(), "barista-3")
+  assert_eq(secrets(t.client_steps, true), secrets(t.server_steps, false))
+
+  // Coming back, it's still known.
+  client.known = t.learned()?
+  t = talk(client, server, 0)
+  t.go()?
+  assert(t.server.resumed, "it was remembered")
+  assert_eq(t.server.chain[0].subject.common_name(), "barista-3")
+
+  // Asked, and it has none.
+  server.clients = "asked"
+  t = talk(kit.client_settings(p), server, 0)
+  t.go()?
+  assert_eq(t.server.chain.len(), 0)
+
+  // A ticket from then doesn't let it in where a certificate is needed.
+  var nobody = kit.client_settings(p)
+  nobody.known = t.learned()?
+  server.clients = "known"
+  t = talk(nobody, server, 0)
+  t.go() catch e {
+    assert_eq(code(e), alerts.CERTIFICATE_REQUIRED)
+    return
+  }
+  panic("nobody got in")
+}
+
+fn test_one_more_check() -> ! {
+  let p = kit.papers()
+  var client = kit.client_settings(p)
+  client.check = fn(chain) -> ! {
+    if chain[0].names().contains("shop.example") {
+      return Forbidden("not this shop")
+    }
+  }
+  var t = talk(client, kit.server_settings(p)?, 0)
+  t.go() catch Forbidden { return }
+  panic("the program's own check wasn't asked")
+}
+
+fn test_an_identity_whose_key_is_another() -> ! {
+  let p = kit.papers()
+  let cert = p.server(["shop.example"])?.leaf.pem()
+  let _ = identity.identity(cert, x509.generate_p256()?.pem()) catch Invalid { return }
+  panic("a key that isn't the certificate's")
+}
+
+fn test_no_certificate_at_all() -> ! {
+  let _ = identity.identity("", x509.generate_p256()?.pem()) catch Invalid { return }
+  panic("an identity of nothing")
+}
+
+fn test_identities_from_files() -> ! {
+  let folder = fs.temp_dir()
+  let p = kit.papers()
+  let key = x509.generate_p256()
+  let cert = x509.issue(x509.server_template(["shop.example"], 30)?, key.public_key()?, p.root, p.root_key)
+  fs.write("{folder}/cert.pem", cert.pem())?
+  fs.write("{folder}/key.pem", key.pem())?
+  let who = identity.identity_files("{folder}/cert.pem", "{folder}/key.pem")
+  assert_eq(who.leaf.names(), ["shop.example"])
+
+  // Authorities: what can't be read is left out.
+  fs.write("{folder}/roots.pem", p.root.pem() + "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")?
+  assert_eq(identity.roots_in(["{folder}/nothing.pem", "{folder}/roots.pem"])?, [p.root])
+  assert(identity.system_roots()?.len() > 0, "this computer trusts nobody")
+  let _ = identity.roots_in(["{folder}/nothing.pem"]) catch NotFound { return }
+  panic("roots from nowhere")
+}
+
+// ================================================================ nothing in common
+
+fn refused(client: handshake.Settings, server: handshake.Settings, why: Int) -> ! {
+  var t = talk(client, server, 0)
+  t.go() catch e {
+    assert_eq(code(e), why)
+    return
+  }
+  panic("they agreed")
+}
+
+fn test_nothing_in_common() -> ! {
+  let p = kit.papers()
+  let server = kit.server_settings(p)
+  var client = kit.client_settings(p)
+  client.protocols = ["tea"]
+  refused(client, server, alerts.NO_APPLICATION_PROTOCOL)?
+
+  client = kit.client_settings(p)
+  client.suites = [keys.Aes128Gcm]
+  var picky = server
+  picky.suites = [keys.Aes256Gcm]
+  refused(client, picky, alerts.HANDSHAKE_FAILURE)?
+
+  client.groups = [exchange.X25519]
+  picky = server
+  picky.groups = [exchange.P256]
+  refused(client, picky, alerts.HANDSHAKE_FAILURE)?
+
+  picky = server
+  picky.identities = []
+  refused(client, picky, alerts.HANDSHAKE_FAILURE)?
+}
+
+fn test_a_processor_without_aes() -> ! {
+  let p = kit.papers()
+  var client = kit.client_settings(p)
+  client.suites = [keys.ChaCha20Poly1305, keys.Aes128Gcm]
+  var t = talk(client, kit.server_settings(p)?, 0)
+  t.go()?
+  assert_eq(t.server.suite, keys.ChaCha20Poly1305)
+}
+
+fn test_the_key_log() -> ! {
+  let p = kit.papers()
+  let lines: Channel[String] = channel(16)
+  var client = kit.client_settings(p)
+  client.key_log = fn(line) => lines.send(line)
+  var t = talk(client, kit.server_settings(p)?, 0)
+  t.go()?
+  let first = lines.receive() ?? ""
+  assert(first.starts_with("CLIENT_HANDSHAKE_TRAFFIC_SECRET {t.client.random.hex()} "), first)
+}
+
+// Addresses don't go into the hello, and are checked all the same.
+fn test_a_server_by_its_address() -> ! {
+  let p = kit.papers()
+  var server = kit.server_settings(p)
+  server.identities = [p.server(["127.0.0.1"])?]
+  var client = kit.client_settings(p)
+  client.name = "127.0.0.1"
+  var t = talk(client, server, 0)
+  t.go()?
+  assert_eq(t.server.name, "")
+}

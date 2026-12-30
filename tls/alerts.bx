@@ -1,0 +1,24 @@
+/*
+  tls/alerts.bx: what TLS calls each thing that can go wrong (RFC 8446, 6). In QUIC an
+  alert ends the connection, as the code 256 plus its number.
+*/
+
+import wire.codes.{CRYPTO_ERROR, broken}
+
+let UNEXPECTED_MESSAGE = 10
+let HANDSHAKE_FAILURE = 40
+let BAD_CERTIFICATE = 42
+let CERTIFICATE_EXPIRED = 45
+let ILLEGAL_PARAMETER = 47
+let UNKNOWN_CA = 48
+let DECODE_ERROR = 50
+let DECRYPT_ERROR = 51
+let PROTOCOL_VERSION = 70
+let MISSING_EXTENSION = 109
+let UNSUPPORTED_EXTENSION = 110
+let CERTIFICATE_REQUIRED = 116
+let NO_APPLICATION_PROTOCOL = 120
+
+fn alert(number: Int, why: String) -> Error {
+  broken(CRYPTO_ERROR + number, why)
+}

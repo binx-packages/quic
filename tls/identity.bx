@@ -1,0 +1,156 @@
+/*
+  tls/identity.bx: who a side is: its certificates, its key, and how the other side's are
+  checked.
+*/
+
+import crypto
+import env
+import fs
+import tls.alerts.{BAD_CERTIFICATE, CERTIFICATE_EXPIRED, DECRYPT_ERROR, HANDSHAKE_FAILURE, ILLEGAL_PARAMETER, UNKNOWN_CA, alert}
+import x509
+
+// The signatures that are taken, the best one first. The last three are only for the
+// certificates of authorities: a side itself may not sign with them (RFC 8446, 4.2.3).
+let SIGNATURES = [0x0403, 0x0807, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+
+// A side's certificates, its own first, and its private key.
+type Identity {
+  chain: List[Bytes]
+  leaf: x509.Certificate
+  #[Sensitive]
+  private key: x509.PrivateKey
+  #[Sensitive]
+  private pem: String
+
+  // The signatures that the key can make.
+  fn signatures(self) -> List[Int] {
+    match self.key.kind {
+      P256 -> [0x0403]
+      P384 -> [0x0503]
+      P521 -> [0x0603]
+      Ed25519 -> [0x0807]
+      _ -> [0x0804, 0x0805, 0x0806]
+    }
+  }
+
+  // Signs with the first of its signatures that the other side takes.
+  fn sign(self, taken: List[Int], data: Bytes) -> Signature! {
+    for algorithm in self.signatures() {
+      if taken.contains(algorithm) {
+        let made = match algorithm {
+          0x0804 -> crypto.rsa_pss_sign(self.pem, data, crypto.Sha256)
+          0x0805 -> crypto.rsa_pss_sign(self.pem, data, crypto.Sha384)
+          0x0806 -> crypto.rsa_pss_sign(self.pem, data, crypto.Sha512)
+          _ -> self.key.sign(data)
+        }
+        return Signature(algorithm, made)
+      }
+    }
+    alert(HANDSHAKE_FAILURE, "the other side takes no signature that this side's key can make")
+  }
+}
+
+type Signature {
+  algorithm: Int
+  data: Bytes
+}
+
+/*
+  A side's certificates and key, from PEM text. The certificate of the side itself comes
+  first, then those that link it to an authority. Invalid when the key isn't the first
+  certificate's.
+*/
+fn identity(certificates: String, key: String) -> Identity! {
+  let chain = x509.parse_bundle(certificates)
+  let secret = x509.private_key_pem(key)
+  if not secret.public_key()?.same(chain[0].public_key) {
+    return Invalid("the private key doesn't belong to the certificate of {chain[0].names().join(", ")}")
+  }
+  Identity(chain.map(fn(c) => c.der), chain[0], secret, secret.pem())
+}
+
+// The same from two files.
+fn identity_files(certificates: String, key: String) -> Identity! {
+  identity(fs.read(certificates)?, fs.read(key)?)
+}
+
+// What is signed: 64 spaces, who signs, and the hash of all that was said (4.4.3).
+fn to_sign(server: Bool, heard: Bytes) -> Bytes {
+  " ".repeat(64).to_bytes() + "TLS 1.3, {server ? "server" : "client"} CertificateVerify\0".to_bytes() + heard
+}
+
+// Whether the owner of `key` signed `data`. An algorithm that doesn't go with the key, or
+// that is too weak for this, is refused.
+fn check_signature(key: x509.PublicKey, algorithm: Int, data: Bytes, signature: Bytes) -> ! {
+  let kind = match algorithm {
+    0x0403 -> x509.P256
+    0x0503 -> x509.P384
+    0x0603 -> x509.P521
+    0x0807 -> x509.Ed25519
+    0x0804, 0x0805, 0x0806 -> x509.Rsa
+    _ -> x509.OtherKey
+  }
+  if kind == x509.OtherKey or key.kind != kind {
+    return alert(ILLEGAL_PARAMETER, "a signature {algorithm} that doesn't go with the certificate's key")
+  }
+  let good = match algorithm {
+    0x0804 -> key.verify_pss(data, signature, crypto.Sha256)
+    0x0805 -> key.verify_pss(data, signature, crypto.Sha384)
+    0x0806 -> key.verify_pss(data, signature, crypto.Sha512)
+    _ -> key.verify(data, signature)
+  }
+  if not good {
+    return alert(DECRYPT_ERROR, "the other side doesn't have the key of its certificate")
+  }
+}
+
+// The certificates of the other side, once they were checked.
+fn check_chain(chain: List[Bytes], roots: List[x509.Certificate], name: String, usage: x509.Usage) -> List[x509.Certificate]! {
+  let all = chain.map(fn(der) => x509.parse(der)) catch e {
+    return alert(BAD_CERTIFICATE, e.message)
+  }
+  let how = x509.Check(roots: roots, intermediates: all.slice(1, all.len()), name: name, usage: usage)
+  x509.verify(all[0], how) catch e {
+    return alert(match x509.reason(e) {
+      Expired, NotYetValid -> CERTIFICATE_EXPIRED
+      Untrusted -> UNKNOWN_CA
+      _ -> BAD_CERTIFICATE
+    }, e.message)
+  }
+  all
+}
+
+let ROOT_FILES = [
+  "/etc/ssl/cert.pem",
+  "/etc/ssl/certs/ca-certificates.crt",
+  "/etc/pki/tls/certs/ca-bundle.crt",
+  "/etc/ssl/ca-bundle.pem",
+]
+
+/*
+  The authorities that this computer trusts: the file that the variable SSL_CERT_FILE
+  names, or the system's own. NotFound when there's none, as in an empty container.
+*/
+fn system_roots() -> List[x509.Certificate]! {
+  let own = env.get("SSL_CERT_FILE") ?? ""
+  roots_in(own == "" ? ROOT_FILES : [own])
+}
+
+private fn roots_in(files: List[String]) -> List[x509.Certificate]! {
+  for path in files {
+    let text = fs.read(path) ?? ""
+    var out: List[x509.Certificate] = []
+
+    // One that can't be read doesn't take the others along.
+    for block in x509.pem_blocks(text) ?? [] {
+      match x509.parse(block.der) {
+        ok(c) -> out.push(c)
+        err(_) -> {}
+      }
+    }
+    if out.len() > 0 {
+      return out
+    }
+  }
+  NotFound("no authorities to trust in {files.join(", ")}: give them in `roots`, or name their file in SSL_CERT_FILE")
+}

@@ -1,0 +1,310 @@
+/*
+  tls/server.bx: the server's half of the handshake.
+*/
+
+import crypto
+import protection.keys
+import tls.alerts.{CERTIFICATE_REQUIRED, HANDSHAKE_FAILURE, ILLEGAL_PARAMETER, MISSING_EXTENSION, PROTOCOL_VERSION, alert}
+import tls.exchange
+import tls.handshake.{Tls}
+import tls.identity
+import tls.messages
+import tls.schedule
+import tls.tickets
+import wire.hex.{unhex}
+import wire.reading.{nothing}
+
+// How many tickets of one hello are tried: each costs an opening.
+let MOST_TRIED = 2
+
+extend Tls {
+  var fn server_message(self, m: messages.Message) -> ! {
+    match self.waiting {
+      ForHello -> {
+        if m.kind != messages.CLIENT_HELLO {
+          return self.unexpected(m)
+        }
+        self.answer(messages.read_client_hello(m.whole)?, m.whole)?
+      }
+
+      ForCertificate -> {
+        if m.kind != messages.CERTIFICATE {
+          return self.unexpected(m)
+        }
+        self.heard.add(m.whole)
+        let chain = messages.read_certificate(m.body)?
+        if chain.len() > 0 {
+          self.look_at(chain)?
+          self.waiting = handshake.ForVerify
+          return
+        }
+        if self.settings.clients == handshake.Known {
+          return alert(CERTIFICATE_REQUIRED, "a client without a certificate")
+        }
+        self.waiting = handshake.ForFinished
+      }
+
+      ForVerify -> {
+        if m.kind != messages.CERTIFICATE_VERIFY {
+          return self.unexpected(m)
+        }
+        self.check_owner(m.body)?
+        self.heard.add(m.whole)
+        self.waiting = handshake.ForFinished
+      }
+
+      ForFinished -> {
+        if m.kind != messages.FINISHED {
+          return self.unexpected(m)
+        }
+        self.check_proof(self.client_secret, m.body)?
+        self.heard.add(m.whole)
+        self.resume_secret = self.now_secret("res master")
+        self.steps.push(handshake.UseKeys(2, false, false, self.suite, self.next_secret))
+        self.steps.push(handshake.Finished)
+        self.waiting = handshake.ForNothing
+        self.give_tickets()
+      }
+
+      // A client has nothing more to say, not even that it renews its keys: QUIC does
+      // that in its own way (RFC 9001, 6).
+      _ -> return self.unexpected(m)
+    }
+  }
+
+  private fn choose_suite(self, theirs: List[Int]) -> keys.Suite! {
+    let mine = self.settings.suites
+
+    // Who puts ChaCha20 first has a processor without AES's instructions.
+    if theirs[0] == keys.ChaCha20Poly1305.number() and mine.contains(keys.ChaCha20Poly1305) {
+      return keys.ChaCha20Poly1305
+    }
+    for s in mine {
+      if theirs.contains(s.number()) {
+        return s
+      }
+    }
+    alert(HANDSHAKE_FAILURE, "no suite in common")
+  }
+
+  private var fn answer(self, h: messages.ClientHello, whole: Bytes) -> ! {
+    if not h.versions.contains(messages.TLS_1_3) {
+      return alert(PROTOCOL_VERSION, "a client that doesn't speak TLS 1.3")
+    }
+    let theirs = match h.parameters {
+      some(p) -> p
+      none -> return alert(MISSING_EXTENSION, "a client without transport parameters")
+    }
+    if not h.has_shares or h.groups.len() == 0 {
+      return alert(MISSING_EXTENSION, "a client without a share")
+    }
+
+    if self.asked_again {
+      // Only what was asked for may be different (4.1.2).
+      if h.random != self.random or h.name != self.name or h.early or h.suites != self.hello.suites {
+        return alert(ILLEGAL_PARAMETER, "a second hello that says something else")
+      }
+    } else {
+      self.random = h.random
+      self.name = h.name
+      self.suite = self.choose_suite(h.suites)?
+    }
+    self.hello = h
+
+    let chosen = match self.choose_share(h) {
+      some(s) -> s
+      none -> return self.ask_again(h, whole)
+    }
+    self.group = exchange.Group.of(chosen.group) ?? self.group
+
+    self.protocol = self.choose_protocol(h.protocols)?
+    let known = self.find_known(h, whole)?
+    if not self.asked_again {
+      self.heard.use_hash(self.suite.hash())
+    }
+    self.heard.add(whole)
+    self.steps.push(handshake.Heard(theirs))
+
+    // The number of the ticket, or -1.
+    if self.early {
+      let secret = self.now_secret("c e traffic")
+      self.log("CLIENT_EARLY_TRAFFIC_SECRET", secret)
+      self.steps.push(handshake.UseKeys(2, true, false, self.suite, secret))
+      self.steps.push(handshake.EarlyTaken)
+    }
+
+    let agreed = exchange.agree(self.group, chosen.data)?
+    let random = crypto.random_bytes(32)
+    let mine = messages.Share(self.group.number(), agreed.public)
+    self.say(0, messages.server_hello(messages.ServerHello(random: random, suite: self.suite.number(), share: mine, known: known)))
+    self.handshake_keys(agreed.secret)
+    self.say(1, messages.encrypted_extensions(messages.Extras(self.protocol, self.parameters, self.early)))
+
+    self.waiting = handshake.ForFinished
+    if known < 0 {
+      if self.settings.clients != handshake.Anybody {
+        self.say(1, messages.certificate_request(identity.SIGNATURES))
+        self.waiting = handshake.ForCertificate
+      }
+      self.show(self.my_identity(h)?, h.signatures)?
+    }
+    self.say(1, messages.message(messages.FINISHED, self.proof(self.server_secret)))
+    self.main_secrets()
+  }
+
+  // The client's share of the group that comes first here.
+  private fn choose_share(self, h: messages.ClientHello) -> messages.Share? {
+    for g in self.settings.groups {
+      for one in h.shares {
+        if one.group == g.number() {
+          return one
+        }
+      }
+    }
+    none
+  }
+
+  // The client has no share of a group that is spoken here, but it knows one (4.1.4).
+  private var fn ask_again(self, h: messages.ClientHello, whole: Bytes) -> ! {
+    for g in self.settings.groups {
+      if h.groups.contains(g.number()) and not self.asked_again {
+        self.asked_again = true
+        self.heard.add(whole)
+        self.heard.again(self.suite.hash())
+        self.heard.use_hash(self.suite.hash())
+        self.say(0, messages.server_hello(messages.ServerHello(random: unhex(messages.AGAIN), suite: self.suite.number(), group: g.number())))
+        return
+      }
+    }
+    return alert(HANDSHAKE_FAILURE, "no group in common to share a secret")
+  }
+
+  private fn choose_protocol(self, theirs: List[String]) -> String! {
+    for name in self.settings.protocols {
+      if theirs.contains(name) {
+        return name
+      }
+    }
+    self.no_protocol(theirs)
+  }
+
+  // Which of the client's tickets is taken: its number, or -1 for a whole handshake.
+  private var fn find_known(self, h: messages.ClientHello, whole: Bytes) -> Int! {
+    let s = self.settings
+    let sealer = match s.sealer {
+      some(one) -> one
+      none -> return -1
+    }
+    if not h.mixes {
+      return -1
+    }
+
+    for i, k in h.known {
+      if i == MOST_TRIED {
+        break
+      }
+      let v = match tickets.open_visit(sealer, k.ticket, self.now) {
+        some(one) -> one
+        none -> continue
+      }
+      // Another hash, another name or another version: as if it had no ticket. A client
+      // that has to show a certificate now, and didn't then, shows it.
+      let fits = v.suite.hash() == self.suite.hash() and v.name == h.name and v.version == s.version
+      if not fits or (s.clients == handshake.Known and v.chain.len() == 0) {
+        continue
+      }
+
+      let start = schedule.schedule(self.suite, v.secret)
+      let before = whole.slice(0, h.proofs_at)
+      let hash = self.suite.hash()
+      let proof = start.proof(start.secret("res binder", schedule.hashed(hash, nothing())), self.heard.hash_with(hash, before))
+      if not crypto.equal(proof, h.proofs[i]) {
+        return alert(ILLEGAL_PARAMETER, "a client that has a ticket and not its secret")
+      }
+
+      // Its certificate is looked at again: it may have ended meanwhile.
+      if v.chain.len() > 0 and s.clients != handshake.Anybody {
+        self.look_at(v.chain)?
+      }
+      self.schedule = start
+      self.resumed = true
+      self.early = h.early and i == 0 and self.takes_early(v, k)
+      return i
+    }
+    -1
+  }
+
+  private fn takes_early(self, v: tickets.Visit, k: messages.Known) -> Bool {
+    let s = self.settings
+    if not s.early or v.suite != self.suite or v.protocol != self.protocol or v.note != s.note or v.limits.len() != s.limits.len() {
+      return false
+    }
+    // Nothing may be tighter now than what the client believes.
+    for i, n in v.limits {
+      if s.limits[i] < n {
+        return false
+      }
+    }
+    match s.once {
+      some(o) -> o.is_first(v, k.ticket, k.age, self.now)
+      none -> false
+    }
+  }
+
+  // The certificate for the name that the client asked for, whose key makes a signature
+  // that the client takes.
+  private fn my_identity(self, h: messages.ClientHello) -> identity.Identity! {
+    var first: identity.Identity? = none
+    for one in self.settings.identities {
+      var usable = false
+      for algorithm in one.signatures() {
+        usable = usable or h.signatures.contains(algorithm)
+      }
+      if not usable {
+        continue
+      }
+      if one.leaf.is_for(h.name) {
+        return one
+      }
+      first = first ?? one
+    }
+    match first {
+      some(one) -> one
+      none -> return alert(HANDSHAKE_FAILURE, "no certificate whose signature the client takes")
+    }
+  }
+
+  private var fn give_tickets(self) {
+    let s = self.settings
+    let sealer = match s.sealer {
+      some(one) -> one
+      none -> return
+    }
+    if not self.hello.mixes {
+      return
+    }
+    let chain = self.chain.map(fn(c) => c.der)
+    for i in 0..s.tickets {
+      let nonce = "{i}".to_bytes()
+      let add = crypto.random_bytes(4).uint32_be(0)
+      let visit = tickets.Visit(
+        suite: self.suite,
+        secret: self.keyed().resumption(self.resume_secret, nonce),
+        given: self.now,
+        add: add,
+        protocol: self.protocol,
+        version: s.version,
+        name: self.name,
+        limits: s.limits,
+        note: s.note,
+        chain: chain,
+      )
+      let sealed = tickets.seal_visit(sealer, visit)
+
+      // One that doesn't fit into a client's hello is of no use.
+      if sealed.len() < 0x4000 {
+        self.steps.push(handshake.Send(2, messages.session_ticket(messages.Ticket(86_400, add, nonce, sealed, s.early))))
+      }
+    }
+  }
+}

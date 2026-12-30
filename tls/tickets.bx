@@ -1,0 +1,224 @@
+/*
+  tls/tickets.bx: coming back without the whole handshake. A server gives its clients
+  tickets: what it has to remember about them, sealed with a key that only it has, so that
+  it has nothing to keep. A client keeps the ticket, and the secret that goes with it.
+*/
+
+import crypto
+import protection.keys.{Suite}
+import shared
+import wire.reading.{Reader}
+import wire.writing.{Writer}
+
+// A ticket is good for so long at most (RFC 8446, 4.6.1): 7 days.
+let LONGEST_LIFE = 604_800
+
+// What a server remembers about a client, in the ticket itself.
+type Visit {
+  suite: Suite
+  #[Sensitive]
+  secret: Bytes
+  // When it was given, in milliseconds.
+  given: Int
+  add: Int
+  protocol: String
+  version: Int
+  name: String
+  // How much the server took at first: early data counts on it.
+  limits: List[Int]
+  // What the program added: HTTP/3's settings.
+  note: Bytes
+  // Who the client is, when it showed a certificate.
+  chain: List[Bytes] = []
+}
+
+// What a client remembers about a server.
+type Remembered {
+  suite: Suite
+  #[Sensitive]
+  secret: Bytes
+  #[Sensitive]
+  ticket: Bytes
+  given: Int
+  // Milliseconds.
+  life: Int
+  add: Int
+  protocol: String
+  version: Int
+  early: Bool
+  // The server's transport parameters, for early data.
+  parameters: Bytes = "".to_bytes()
+  chain: List[Bytes] = []
+  note: Bytes = "".to_bytes()
+
+  fn is_good(self, now: Int) -> Bool {
+    now >= self.given and now - self.given < self.life
+  }
+}
+
+/*
+  The keys that tickets are sealed with. A new one every day by itself, so that somebody
+  who steals one opens the tickets of a day, and the one before it still opens. Several
+  servers behind one address need the same: give all of them the same `key`, and change
+  it now and then.
+*/
+type Sealer {
+  private fixed: Bool
+  private table: shared.Table[Int, Bytes]
+  // Milliseconds of one key.
+  private turn: Int
+
+  // The key of a moment: its number goes with what it sealed.
+  private fn key(self, number: Int) -> Bytes {
+    if self.fixed {
+      return self.table.get(0) ?? "".to_bytes()
+    }
+    self.table.update(number, fn(k) => k ?? crypto.random_bytes(32)) ?? "".to_bytes()
+  }
+
+  // `kind` keeps apart what is sealed for different uses.
+  fn seal(self, kind: Int, plain: Bytes, now: Int) -> Bytes {
+    let number = now / self.turn
+    let key = self.key(number)
+    self.table.forget(self.fixed ? -1 : number - 2)
+    let nonce = crypto.random_bytes(12)
+    var w = Writer()
+    w.byte(kind)
+    w.number(number & 0xFFFF_FFFF, 4)
+    w.raw(nonce)
+    let head = w.done()
+    head + crypto.aes256_gcm_seal(key, nonce, plain, head.slice(0, 5))
+  }
+
+  // `none` for what wasn't sealed here, or too long ago.
+  fn open(self, kind: Int, sealed: Bytes, now: Int) -> Bytes? {
+    if sealed.len() < 17 + 16 or sealed.byte(0) != kind {
+      return none
+    }
+    let number = now / self.turn
+    let theirs = sealed.uint32_be(1)
+    let back = (number - theirs) & 0xFFFF_FFFF
+    if back > 1 and not self.fixed {
+      return none
+    }
+    crypto.aes256_gcm_open(self.key(number - back), sealed.slice(5, 17), sealed.slice(17, sealed.len()), sealed.slice(0, 5))
+  }
+}
+
+let DAY = 86_400_000
+
+// `key`: 32 bytes, or empty for keys that are made here and change every `turn` ms.
+fn sealer(key: Bytes, turn: Int) -> Sealer! {
+  if key.len() != 0 and key.len() != 32 {
+    return Invalid("a key for tickets and tokens has 32 bytes, and this one {key.len()}")
+  }
+  let table: shared.Table[Int, Bytes] = shared.table()
+  if key.len() == 32 {
+    table.put(0, key)
+  }
+  Sealer(key.len() == 32, table, turn)
+}
+
+let TICKET = 1
+
+fn seal_visit(s: Sealer, v: Visit) -> Bytes {
+  var w = Writer()
+  w.number(v.suite.number(), 2)
+  w.vector(1, v.secret)
+  w.varint(v.given)
+  w.number(v.add, 4)
+  w.vector(1, v.protocol.to_bytes())
+  w.number(v.version, 4)
+  w.vector(2, v.name.to_bytes())
+  w.varint(v.limits.len())
+  for n in v.limits {
+    w.varint(n)
+  }
+  w.vector(2, v.note)
+  for one in v.chain {
+    w.vector(3, one)
+  }
+  s.seal(TICKET, w.done(), v.given)
+}
+
+// `none` for a ticket that isn't ours, or that is too old.
+fn open_visit(s: Sealer, ticket: Bytes, now: Int) -> Visit? {
+  match s.open(TICKET, ticket, now) {
+    some(plain) -> match read_visit(plain) {
+      ok(v) -> now - v.given < LONGEST_LIFE * 1000 ? v : none
+      err(_) -> none
+    }
+    none -> none
+  }
+}
+
+private fn read_visit(plain: Bytes) -> Visit! {
+  var r = Reader(plain)
+  let suite = r.number(2)
+  let secret = r.vector(1)
+  let given = r.varint()
+  let add = r.number(4)
+  let protocol = r.vector(1)
+  let version = r.number(4)
+  let name = r.vector(2)
+  let count = r.varint()
+  var limits: List[Int] = []
+  for _ in 0..count {
+    let n = r.varint()
+    limits.push(n)
+  }
+  let note = r.vector(2)
+  var chain: List[Bytes] = []
+  while not r.is_done() {
+    let one = r.vector(3)
+    chain.push(one)
+  }
+  match Suite.of(suite) {
+    some(s) -> Visit(s, secret, given, add, protocol.to_string_lossy(), version, name.to_string_lossy(), limits, note, chain)
+    none -> Invalid("a ticket for a suite that isn't known")
+  }
+}
+
+/*
+  Early data can be recorded by somebody on the way and sent again (RFC 8446, 8). A
+  ticket counts once here, and only for a few seconds around the moment that it says: what
+  comes later, or a second time, goes through the whole handshake.
+*/
+type Once {
+  private seen: shared.Table[String, Bool]
+  // How many came in each window, by its number.
+  private counts: shared.Table[Int, Int]
+  private most: Int
+  // Milliseconds.
+  window: Int
+
+  // Whether this is the first time that this ticket brings early data, at about the
+  // moment `age` after it was given.
+  fn is_first(self, v: Visit, ticket: Bytes, age: Int, now: Int) -> Bool {
+    let away = now - v.given - ((age - v.add) & 0xFFFF_FFFF)
+    if away > self.window or away < -self.window {
+      return false
+    }
+
+    // Too many to remember: nobody's early data is taken, rather than somebody's twice.
+    let turn = now / self.window
+    self.counts.forget(turn - 2)
+    if (self.counts.update(turn, fn(n) => (n ?? 0) + 1) ?? 0) > self.most / 4 {
+      return false
+    }
+
+    let name = crypto.sha256(ticket).hex()
+    if not self.seen.add(name, true) {
+      return false
+    }
+    self.seen.put_for(name, true, self.window * 3)
+    true
+  }
+}
+
+// Remembers at most `most` tickets at a time, each for three windows.
+fn once(window: Int, most: Int) -> Once {
+  let seen: shared.Table[String, Bool] = shared.table()
+  let counts: shared.Table[Int, Int] = shared.table()
+  Once(seen, counts, most, window)
+}

@@ -1,0 +1,52 @@
+/*
+  tests/kit.bx: what several tests need: an authority with certificates, and settings.
+*/
+
+import tls.handshake
+import tls.identity
+import tls.tickets
+import x509
+
+type Papers {
+  root: x509.Certificate
+  root_key: x509.PrivateKey
+
+  // A certificate of this authority for a server, with its key.
+  fn server(self, names: List[String]) -> identity.Identity! {
+    self.with_key(names, x509.generate_p256()?)
+  }
+
+  fn with_key(self, names: List[String], key: x509.PrivateKey) -> identity.Identity! {
+    let cert = x509.issue(x509.server_template(names, 30)?, key.public_key()?, self.root, self.root_key)
+    identity.identity(cert.pem(), key.pem())
+  }
+
+  fn client(self, name: String) -> identity.Identity! {
+    let key = x509.generate_p256()
+    let cert = x509.issue(x509.client_template(name, 30)?, key.public_key()?, self.root, self.root_key)
+    identity.identity(cert.pem(), key.pem())
+  }
+}
+
+fn papers() -> Papers! {
+  papers_of("Montreal Test CA")
+}
+
+fn papers_of(name: String) -> Papers! {
+  let key = x509.generate_p256()
+  Papers(x509.self_signed(x509.ca_template(name, 30)?, key)?, key)
+}
+
+fn server_settings(p: Papers) -> handshake.Settings! {
+  handshake.Settings(
+    protocols: ["cafe"],
+    identities: [p.server(["shop.example"])?],
+    roots: [p.root],
+    sealer: tickets.sealer("".to_bytes(), tickets.DAY)?,
+    once: tickets.once(10_000, 1_000),
+  )
+}
+
+fn client_settings(p: Papers) -> handshake.Settings {
+  handshake.Settings(protocols: ["cafe"], roots: [p.root], name: "shop.example")
+}

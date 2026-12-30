@@ -1,0 +1,236 @@
+/*
+  curves/modular.bx: calculating modulo a large odd number, for the key exchanges that
+  BinX's `crypto` doesn't have: the NIST curves.
+
+  Montgomery's way, with 30 bits in each part of a number. What a step does, and which
+  places it reads, never depends on the numbers: no part of a secret is asked about, or
+  used as a position. So the time it takes says nothing about them.
+*/
+
+let BITS = 30
+let MASK = 0x3FFF_FFFF
+
+// A modulus, and what is worked out once for it.
+type Modulus {
+  parts: List[Int]
+  // How many bytes a number below it has.
+  size: Int
+  // -1/m modulo 2^30.
+  private inverse: Int
+  // 1 and R², in Montgomery's form and out of it.
+  one: List[Int]
+  private square: List[Int]
+
+  // a·b/R.
+  fn times(self, a: List[Int], b: List[Int]) -> List[Int] {
+    product(a, b, self.parts, self.inverse)
+  }
+
+  fn plus(self, a: List[Int], b: List[Int]) -> List[Int] {
+    sum(a, b, self.parts)
+  }
+
+  fn minus(self, a: List[Int], b: List[Int]) -> List[Int] {
+    difference(a, b, self.parts)
+  }
+
+  // From bytes, the highest first, into Montgomery's form. The number has to be below
+  // the modulus.
+  fn enter(self, data: Bytes) -> List[Int] {
+    self.times(parts_of(data, self.parts.len()), self.square)
+  }
+
+  // And back: `size` bytes.
+  fn leave(self, a: List[Int]) -> Bytes {
+    var plain: List[Int] = List.filled(self.parts.len(), 0)
+    plain[0] = 1
+    bytes_of(self.times(a, plain), self.size)
+  }
+
+  // base^exponent, in Montgomery's form. Four bits of the exponent at a time, and each
+  // time all sixteen powers are read.
+  fn power(self, base: List[Int], exponent: Bytes) -> List[Int] {
+    let table = self.powers(base)
+    var out = self.one
+    for i in 0..exponent.len() {
+      let byte = exponent.byte(i)
+      for half in [byte >> 4, byte & 15] {
+        for _ in 0..4 {
+          out = self.times(out, out)
+        }
+        out = self.times(out, chosen(table, self.parts.len(), half))
+      }
+    }
+    out
+  }
+
+  // base^0 to base^15, one after the other in one list.
+  private fn powers(self, base: List[Int]) -> List[Int] {
+    var table: List[Int] = []
+    var next = self.one
+    for _ in 0..16 {
+      table.append(next)
+      next = self.times(next, base)
+    }
+    table
+  }
+}
+
+// What is needed for calculating modulo `m`, an odd number whose first byte has its
+// first bit set.
+fn modulus(m: Bytes) -> Modulus {
+  let count = (m.len() * 8 + BITS - 1) / BITS
+  let parts = parts_of(m, count)
+
+  // Newton's way to 1/m modulo 2^30: each step doubles the right bits.
+  var inverse = 1
+  for _ in 0..5 {
+    inverse = (inverse * ((2 - parts[0] * inverse) & MASK)) & MASK
+  }
+  let negative = (0 - inverse) & MASK
+
+  // R modulo m, from 1 by doubling. Then 2^k·R, by squaring and doubling, up to R².
+  var one: List[Int] = List.filled(count, 0)
+  one[0] = 1
+  for _ in 0..count * BITS {
+    one = sum(one, one, parts)
+  }
+  var square = one
+  let bits = count * BITS
+  var at = 62
+  while at >= 0 {
+    square = product(square, square, parts, negative)
+    if (bits >> at) & 1 == 1 {
+      square = sum(square, square, parts)
+    }
+    at -= 1
+  }
+
+  Modulus(parts, m.len(), negative, one, square)
+}
+
+// ================================================================ the steps
+
+private fn product(a: List[Int], b: List[Int], m: List[Int], inverse: Int) -> List[Int] {
+  let n = m.len()
+  var t = List.filled(n + 1, 0)
+  for i in 0..n {
+    let one = a[i]
+    let first = t[0] + one * b[0]
+    let u = ((first & MASK) * inverse) & MASK
+    var carry = (first + u * m[0]) >> BITS
+    for j in 1..n {
+      let s = t[j] + one * b[j] + u * m[j] + carry
+      t[j - 1] = s & MASK
+      carry = s >> BITS
+    }
+    let last = t[n] + carry
+    t[n - 1] = last & MASK
+    t[n] = last >> BITS
+  }
+  below(t, m)
+}
+
+private fn sum(a: List[Int], b: List[Int], m: List[Int]) -> List[Int] {
+  let n = m.len()
+  var t = List.filled(n + 1, 0)
+  var carry = 0
+  for i in 0..n {
+    let s = a[i] + b[i] + carry
+    t[i] = s & MASK
+    carry = s >> BITS
+  }
+  t[n] = carry
+  below(t, m)
+}
+
+private fn difference(a: List[Int], b: List[Int], m: List[Int]) -> List[Int] {
+  let n = m.len()
+  var t = List.filled(n, 0)
+  var owed = 0
+  for i in 0..n {
+    let s = a[i] - b[i] - owed
+    t[i] = s & MASK
+    owed = (s >> BITS) & 1
+  }
+
+  // Below zero: the modulus once more. Otherwise 0 is added, in as many steps.
+  let mask = 0 - owed
+  var carry = 0
+  for i in 0..n {
+    let s = t[i] + (m[i] & mask) + carry
+    t[i] = s & MASK
+    carry = s >> BITS
+  }
+  t
+}
+
+// `t`, one part longer than `m` and below 2m, brought below m.
+private fn below(t: List[Int], m: List[Int]) -> List[Int] {
+  let n = m.len()
+  var out = List.filled(n, 0)
+  var owed = 0
+  for i in 0..n {
+    let s = t[i] - m[i] - owed
+    out[i] = s & MASK
+    owed = (s >> BITS) & 1
+  }
+  let mask = 0 - ((t[n] - owed) >> BITS & 1)
+  for i in 0..n {
+    out[i] = (out[i] & (mask ^ MASK)) | (t[i] & mask & MASK)
+  }
+  out
+}
+
+// The number `which` of the table's numbers of `n` parts each. It reads them all.
+fn chosen(table: List[Int], n: Int, which: Int) -> List[Int] {
+  var out = List.filled(n, 0)
+  for i in 0..table.len() / n {
+    let mask = ((i ^ which) - 1) >> 63
+    for j in 0..n {
+      out[j] = out[j] | (table[i * n + j] & mask)
+    }
+  }
+  out
+}
+
+// ================================================================ to and from bytes
+
+private fn parts_of(data: Bytes, count: Int) -> List[Int] {
+  var out: List[Int] = List.filled(count, 0)
+  var held = 0
+  var bits = 0
+  var at = 0
+  for i in 0..data.len() {
+    held = held | (data.byte(data.len() - 1 - i) << bits)
+    bits += 8
+    if bits >= BITS and at < count {
+      out[at] = held & MASK
+      held = held >> BITS
+      bits -= BITS
+      at++
+    }
+  }
+  if at < count {
+    out[at] = held
+  }
+  out
+}
+
+private fn bytes_of(parts: List[Int], size: Int) -> Bytes {
+  var back: List[Byte] = []
+  var held = 0
+  var bits = 0
+  for part in parts {
+    held = held | (part << bits)
+    bits += BITS
+    while bits >= 8 {
+      back.push(held & 255)
+      held = held >> 8
+      bits -= 8
+    }
+  }
+  back.truncate(size)
+  back.reverse()
+  back.to_bytes()
+}

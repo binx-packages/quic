@@ -1,0 +1,170 @@
+/*
+  curves/nist.bx: the secret that two sides share on the curves P-256 and P-384, for
+  other sides that don't have X25519. The same file as in the package `ssh`. BinX's `crypto` signs with these curves, and makes and checks their keys.
+  What it doesn't have yet is this one step, a point times a secret number.
+
+  The points are added with Renes, Costello and Batina's complete formulas
+  (https://eprint.iacr.org/2015/1060, algorithm 4): one calculation for every pair of
+  points, with no special case that would take another time.
+*/
+
+import base64
+import crypto
+import curves.modular.{Modulus, chosen, modulus}
+import json
+import wire.hex.{unhex}
+
+enum Curve {
+  P256 = "P-256"
+  P384 = "P-384"
+
+  // How many bytes a coordinate has.
+  fn size(self) -> Int {
+    match self {
+      P256 -> 32
+      P384 -> 48
+    }
+  }
+
+  // The prime, and the curve's b.
+  fn numbers(self) -> List[String] {
+    match self {
+      P256 -> [
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+      ]
+      P384 -> [
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+        "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+      ]
+    }
+  }
+
+  fn generate(self) -> String {
+    match self {
+      P256 -> crypto.p256_generate()
+      P384 -> crypto.p384_generate()
+    }
+  }
+
+  // The public key (PEM) of a private one.
+  fn public_key(self, private_key: String) -> String! {
+    match self {
+      P256 -> crypto.p256_public_key(private_key)
+      P384 -> crypto.p384_public_key(private_key)
+    }
+  }
+
+  // A public key's point: 4, x and y.
+  fn point(self, public_key: String) -> Bytes! {
+    match self {
+      P256 -> crypto.p256_point(public_key)
+      P384 -> crypto.p384_point(public_key)
+    }
+  }
+
+  // A public key (PEM) from its point. Invalid when that isn't on the curve, or isn't
+  // written whole.
+  fn from_point(self, point: Bytes) -> String! {
+    if point.len() != 1 + 2 * self.size() {
+      return Invalid("a point of {self} has {1 + 2 * self.size()} bytes, and this one {point.len()}")
+    }
+    match self {
+      P256 -> crypto.p256_from_point(point)
+      P384 -> crypto.p384_from_point(point)
+    }
+  }
+
+  // The secret number of a private key.
+  fn secret(self, private_key: String) -> Bytes! {
+    let jwk: Jwk = json.decode(match self {
+      P256 -> crypto.p256_to_jwk(private_key)
+      P384 -> crypto.p384_to_jwk(private_key)
+    })
+    base64.url_decode(jwk.d) ?? "".to_bytes()
+  }
+
+}
+
+private type Jwk {
+  #[Sensitive]
+  d: String = ""
+}
+
+// The x of `point` times the secret number: what both sides get. Invalid when the point
+// isn't on the curve.
+fn shared(curve: Curve, private_key: String, point: Bytes) -> Bytes! {
+  let _ = curve.from_point(point)
+  times(curve, curve.secret(private_key), point)
+}
+
+// The same with the number itself. `point` has to be on the curve.
+private fn times(curve: Curve, secret: Bytes, point: Bytes) -> Bytes {
+  let numbers = curve.numbers()
+  let field = modulus(unhex(numbers[0]))
+  let size = curve.size()
+  let b = field.enter(unhex(numbers[1]))
+  let base = Point(field.enter(point.slice(1, 1 + size)), field.enter(point.slice(1 + size, 1 + 2 * size)), field.one)
+
+  // 0 to 15 times the point; 0 is the curve's own "nowhere", (0, 1, 0).
+  let zero: List[Int] = List.filled(field.parts.len(), 0)
+  var xs: List[Int] = []
+  var ys: List[Int] = []
+  var zs: List[Int] = []
+  var next = Point(zero, field.one, zero)
+  for _ in 0..16 {
+    xs.append(next.x)
+    ys.append(next.y)
+    zs.append(next.z)
+    next = add(field, b, next, base)
+  }
+
+  let n = field.parts.len()
+  var out = Point(zero, field.one, zero)
+  for i in 0..secret.len() {
+    for half in [secret.byte(i) >> 4, secret.byte(i) & 15] {
+      for _ in 0..4 {
+        out = add(field, b, out, out)
+      }
+      out = add(field, b, out, Point(chosen(xs, n, half), chosen(ys, n, half), chosen(zs, n, half)))
+    }
+  }
+
+  // x/z, with 1/z = z^(p-2).
+  let two = unhex(numbers[0])
+  var exponent = two.to_list()
+  exponent[two.len() - 1] = two.byte(two.len() - 1) - 2
+  field.leave(field.times(out.x, field.power(out.z, exponent.to_bytes())))
+}
+
+private type Point {
+  x: List[Int]
+  y: List[Int]
+  z: List[Int]
+}
+
+private fn add(f: Modulus, b: List[Int], p: Point, q: Point) -> Point {
+  let xx = f.times(p.x, q.x)
+  let yy = f.times(p.y, q.y)
+  let zz = f.times(p.z, q.z)
+
+  let xy = f.minus(f.times(f.plus(p.x, p.y), f.plus(q.x, q.y)), f.plus(xx, yy))
+  let yz = f.minus(f.times(f.plus(p.y, p.z), f.plus(q.y, q.z)), f.plus(yy, zz))
+  let xz = f.minus(f.times(f.plus(p.x, p.z), f.plus(q.x, q.z)), f.plus(xx, zz))
+
+  let c = f.minus(xz, f.times(b, zz))
+  let c3 = f.plus(c, f.plus(c, c))
+  let low = f.minus(yy, c3)
+  let high = f.plus(yy, c3)
+
+  let zz3 = f.plus(zz, f.plus(zz, zz))
+  let e = f.minus(f.minus(f.times(b, xz), zz3), xx)
+  let e3 = f.plus(e, f.plus(e, e))
+  let g = f.minus(f.plus(xx, f.plus(xx, xx)), zz3)
+
+  Point(
+    f.minus(f.times(xy, high), f.times(yz, e3)),
+    f.plus(f.times(high, low), f.times(g, e3)),
+    f.plus(f.times(yz, low), f.times(xy, g)),
+  )
+}

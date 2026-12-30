@@ -1,0 +1,616 @@
+/*
+  tls/messages.bx: the messages of TLS 1.3's handshake (RFC 8446, 4), as far as QUIC has
+  use for them. Everything here only reads and writes: whether a message makes sense at
+  its moment is for client.bx and server.bx to say.
+*/
+
+import tls.alerts.{DECODE_ERROR, ILLEGAL_PARAMETER, UNSUPPORTED_EXTENSION, alert}
+import wire.hex.{unhex}
+import wire.reading.{Reader, nothing}
+import wire.writing.{Writer}
+
+let CLIENT_HELLO = 1
+let SERVER_HELLO = 2
+let NEW_SESSION_TICKET = 4
+let ENCRYPTED_EXTENSIONS = 8
+let CERTIFICATE = 11
+let CERTIFICATE_REQUEST = 13
+let CERTIFICATE_VERIFY = 15
+let FINISHED = 20
+let MESSAGE_HASH = 254
+
+let SERVER_NAME = 0
+let SUPPORTED_GROUPS = 10
+let SIGNATURE_ALGORITHMS = 13
+let PROTOCOLS = 16
+let PRE_SHARED_KEY = 41
+let EARLY_DATA = 42
+let SUPPORTED_VERSIONS = 43
+let COOKIE = 44
+let KEY_EXCHANGE_MODES = 45
+let KEY_SHARE = 51
+let TRANSPORT_PARAMETERS = 57
+
+let TLS_1_3 = 0x0304
+
+// What a server's first answer has as its random number when it asks for another
+// ClientHello: the SHA-256 of "HelloRetryRequest".
+let AGAIN = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c"
+
+type Share {
+  group: Int
+  data: Bytes
+}
+
+// Something both sides know from an earlier connection.
+type Known {
+  ticket: Bytes
+  // Milliseconds since it was given, with a number added that only the two know.
+  age: Int
+}
+
+type ClientHello {
+  random: Bytes
+  suites: List[Int]
+  name: String = ""
+  groups: List[Int] = []
+  signatures: List[Int] = []
+  protocols: List[String] = []
+  shares: List[Share] = []
+  // Whether the message named any share, even an empty list.
+  has_shares: Bool = false
+  versions: List[Int] = []
+  parameters: Bytes? = none
+  cookie: Bytes = "".to_bytes()
+  // Whether a known key may be used with a new exchange beside it.
+  mixes: Bool = false
+  early: Bool = false
+  known: List[Known] = []
+  proofs: List[Bytes] = []
+  // Where the proofs begin in the message: they are made from what is before them.
+  proofs_at: Int = 0
+}
+
+type ServerHello {
+  random: Bytes
+  suite: Int
+  version: Int = 0
+  share: Share? = none
+  // Asks for a ClientHello with a share of this group.
+  group: Int = 0
+  cookie: Bytes = "".to_bytes()
+  known: Int = -1
+}
+
+type Extras {
+  protocol: String = ""
+  parameters: Bytes? = none
+  early: Bool = false
+}
+
+type Ticket {
+  // Seconds.
+  life: Int
+  add: Int
+  nonce: Bytes
+  ticket: Bytes
+  early: Bool
+}
+
+type Message {
+  kind: Int
+  // Without the 4 bytes before it, and with them.
+  body: Bytes
+  whole: Bytes
+}
+
+// ================================================================ writing
+
+// A message with its kind and its length.
+fn message(kind: Int, body: Bytes) -> Bytes {
+  var w = Writer()
+  w.byte(kind)
+  w.vector(3, body)
+  w.done()
+}
+
+extend Writer {
+  var fn extension(self, kind: Int, body: Bytes) {
+    self.number(kind, 2)
+    self.vector(2, body)
+  }
+
+  // Numbers of 2 bytes, with the length of all of them before.
+  var fn numbers(self, size: Int, all: List[Int]) {
+    self.number(all.len() * 2, size)
+    for n in all {
+      self.number(n, 2)
+    }
+  }
+}
+
+private fn list_of(numbers: List[Int], size: Int) -> Bytes {
+  var w = Writer()
+  w.numbers(size, numbers)
+  w.done()
+}
+
+private fn protocols_of(names: List[String]) -> Bytes {
+  var inner = Writer()
+  for name in names {
+    inner.vector(1, name.to_bytes())
+  }
+  var w = Writer()
+  w.vector(2, inner.done())
+  w.done()
+}
+
+private fn share_of(s: Share) -> Bytes {
+  var w = Writer()
+  w.number(s.group, 2)
+  w.vector(2, s.data)
+  w.done()
+}
+
+// The whole message. The proofs are `size` bytes of zeros each: `with_proofs` puts them in.
+fn client_hello(h: ClientHello, size: Int) -> Bytes {
+  var x = Writer()
+  if h.name != "" {
+    var inner = Writer()
+    inner.byte(0)
+    inner.vector(2, h.name.to_bytes())
+    var list = Writer()
+    list.vector(2, inner.done())
+    x.extension(SERVER_NAME, list.done())
+  }
+  x.extension(SUPPORTED_GROUPS, list_of(h.groups, 2))
+  x.extension(SIGNATURE_ALGORITHMS, list_of(h.signatures, 2))
+  x.extension(PROTOCOLS, protocols_of(h.protocols))
+  x.extension(SUPPORTED_VERSIONS, list_of(h.versions, 1))
+
+  var shares = Writer()
+  for s in h.shares {
+    shares.raw(share_of(s))
+  }
+  var all_shares = Writer()
+  all_shares.vector(2, shares.done())
+  x.extension(KEY_SHARE, all_shares.done())
+  x.extension(TRANSPORT_PARAMETERS, h.parameters ?? nothing())
+  if h.cookie.len() > 0 {
+    var c = Writer()
+    c.vector(2, h.cookie)
+    x.extension(COOKIE, c.done())
+  }
+  // "A known key, with a new exchange beside it."
+  x.extension(KEY_EXCHANGE_MODES, "\u{1}\u{1}".to_bytes())
+  if h.early {
+    x.extension(EARLY_DATA, nothing())
+  }
+
+  // Always the last one (4.2.11).
+  if h.known.len() > 0 {
+    var keys = Writer()
+    var proofs = Writer()
+    for k in h.known {
+      keys.vector(2, k.ticket)
+      keys.number(k.age, 4)
+      proofs.byte(size)
+      for _ in 0..size {
+        proofs.byte(0)
+      }
+    }
+    var both = Writer()
+    both.vector(2, keys.done())
+    both.vector(2, proofs.done())
+    x.extension(PRE_SHARED_KEY, both.done())
+  }
+
+  var w = Writer()
+  w.number(0x0303, 2)
+  w.raw(h.random)
+  w.byte(0)
+  w.numbers(2, h.suites)
+  w.vector(1, "\0".to_bytes())
+  w.vector(2, x.done())
+  message(CLIENT_HELLO, w.done())
+}
+
+fn server_hello(h: ServerHello) -> Bytes {
+  var x = Writer()
+  x.extension(SUPPORTED_VERSIONS, "\u{3}\u{4}".to_bytes())
+  match h.share {
+    some(s) -> x.extension(KEY_SHARE, share_of(s))
+    none -> {
+      var g = Writer()
+      g.number(h.group, 2)
+      x.extension(KEY_SHARE, g.done())
+    }
+  }
+  if h.known >= 0 {
+    var k = Writer()
+    k.number(h.known, 2)
+    x.extension(PRE_SHARED_KEY, k.done())
+  }
+
+  var w = Writer()
+  w.number(0x0303, 2)
+  w.raw(h.random)
+  w.byte(0)
+  w.number(h.suite, 2)
+  w.byte(0)
+  w.vector(2, x.done())
+  message(SERVER_HELLO, w.done())
+}
+
+fn encrypted_extensions(e: Extras) -> Bytes {
+  var x = Writer()
+  x.extension(PROTOCOLS, protocols_of([e.protocol]))
+  x.extension(TRANSPORT_PARAMETERS, e.parameters ?? nothing())
+  if e.early {
+    x.extension(EARLY_DATA, nothing())
+  }
+  var w = Writer()
+  w.vector(2, x.done())
+  message(ENCRYPTED_EXTENSIONS, w.done())
+}
+
+fn certificate_request(signatures: List[Int]) -> Bytes {
+  var x = Writer()
+  x.extension(SIGNATURE_ALGORITHMS, list_of(signatures, 2))
+  var w = Writer()
+  w.byte(0)
+  w.vector(2, x.done())
+  message(CERTIFICATE_REQUEST, w.done())
+}
+
+fn certificate(chain: List[Bytes]) -> Bytes {
+  var list = Writer()
+  for one in chain {
+    list.vector(3, one)
+    list.number(0, 2)
+  }
+  var w = Writer()
+  w.byte(0)
+  w.vector(3, list.done())
+  message(CERTIFICATE, w.done())
+}
+
+fn certificate_verify(algorithm: Int, signature: Bytes) -> Bytes {
+  var w = Writer()
+  w.number(algorithm, 2)
+  w.vector(2, signature)
+  message(CERTIFICATE_VERIFY, w.done())
+}
+
+fn session_ticket(t: Ticket) -> Bytes {
+  var x = Writer()
+  if t.early {
+    // In QUIC the limit is said by the parameters, and here always this number
+    // (RFC 9001, 4.6.1).
+    x.extension(EARLY_DATA, unhex("ffffffff"))
+  }
+  var w = Writer()
+  w.number(t.life, 4)
+  w.number(t.add, 4)
+  w.vector(1, t.nonce)
+  w.vector(2, t.ticket)
+  w.vector(2, x.done())
+  message(NEW_SESSION_TICKET, w.done())
+}
+
+// ================================================================ reading
+
+// The extensions of a message, by number. None may come twice.
+private fn extensions(data: Bytes) -> Map[Int, Bytes]! {
+  var out: Map[Int, Bytes] = {}
+  var r = Reader(data)
+  while not r.is_done() {
+    let kind = r.number(2)
+    let body = r.vector(2)
+    if out.has(kind) {
+      return alert(ILLEGAL_PARAMETER, "an extension came twice: {kind}")
+    }
+    out[kind] = body
+  }
+  out
+}
+
+private fn numbers_in(data: Bytes, size: Int) -> List[Int]! {
+  var r = Reader(data)
+  let all = r.vector(size)
+  r.end()
+  if all.len() < 2 or all.len() % 2 != 0 {
+    return alert(DECODE_ERROR, "a list of numbers has {all.len()} bytes")
+  }
+  all.records(2).map(fn(one) => one.uint16_be(0))
+}
+
+private fn names_in(data: Bytes) -> List[String]! {
+  var outer = Reader(data)
+  let all = outer.vector(2)
+  outer.end()
+  var out: List[String] = []
+  var r = Reader(all)
+  while not r.is_done() {
+    let name = r.vector(1)
+    match name.to_string() {
+      some(text) -> {
+        if text == "" {
+          return alert(DECODE_ERROR, "a protocol without a name")
+        }
+        out.push(text)
+      }
+      // Such names are allowed, and none of ours.
+      none -> {}
+    }
+  }
+  out
+}
+
+private fn legacy(r: Reader) -> Reader! {
+  var next = r
+  let version = next.number(2)
+  if version != 0x0303 {
+    return alert(DECODE_ERROR, "a hello with the version {version}")
+  }
+  next
+}
+
+fn read_client_hello(whole: Bytes) -> ClientHello! {
+  let body = whole.slice(4, whole.len())
+  var r = legacy(Reader(body))
+  let random = r.take(32)
+  var h = ClientHello(random: random, suites: [])
+  let session = r.vector(1)
+  if session.len() > 0 {
+    // It's for hiding TLS 1.3 from old machines on the way, which QUIC has no use for
+    // (RFC 9001, 8.4).
+    return alert(ILLEGAL_PARAMETER, "a session id in QUIC")
+  }
+  let suites = r.vector(2)
+  if suites.len() < 2 or suites.len() % 2 != 0 {
+    return alert(DECODE_ERROR, "a list of suites has {suites.len()} bytes")
+  }
+  h.suites = suites.records(2).map(fn(one) => one.uint16_be(0))
+  let compression = r.vector(1)
+  if compression != "\0".to_bytes() {
+    return alert(ILLEGAL_PARAMETER, "compression, which TLS 1.3 doesn't have")
+  }
+  let extra = r.vector(2)
+  r.end()
+
+  let all = extensions(extra)
+  for kind, data in all {
+    match kind {
+      0 -> h.name = name_in(data)
+      10 -> h.groups = numbers_in(data, 2)
+      13 -> h.signatures = numbers_in(data, 2)
+      16 -> h.protocols = names_in(data)
+      43 -> h.versions = numbers_in(data, 1)
+      44 -> {
+        var c = Reader(data)
+        h.cookie = c.vector(2)
+        c.end()
+      }
+      45 -> {
+        var m = Reader(data)
+        let modes = m.vector(1)
+        m.end()
+        h.mixes = (modes.find("\u{1}".to_bytes()) ?? -1) >= 0
+      }
+      42 -> h.early = true
+      51 -> {
+        h.has_shares = true
+        h.shares = shares_in(data)
+      }
+      57 -> h.parameters = data
+      _ -> {}
+    }
+  }
+
+  match all[PRE_SHARED_KEY] {
+    some(data) -> {
+      if whole.len() < data.len() or whole.slice(whole.len() - data.len(), whole.len()) != data {
+        return alert(ILLEGAL_PARAMETER, "the known keys aren't the last extension")
+      }
+      var k = Reader(data)
+      let keys = k.vector(2)
+      h.proofs_at = whole.len() - k.left()
+      let proofs = k.vector(2)
+      k.end()
+
+      var one = Reader(keys)
+      while not one.is_done() {
+        let ticket = one.vector(2)
+        let age = one.number(4)
+        h.known.push(Known(ticket, age))
+      }
+      var two = Reader(proofs)
+      while not two.is_done() {
+        let proof = two.vector(1)
+        h.proofs.push(proof)
+      }
+      if h.known.len() == 0 or h.known.len() != h.proofs.len() {
+        return alert(ILLEGAL_PARAMETER, "{h.known.len()} known keys with {h.proofs.len()} proofs")
+      }
+    }
+    none -> {}
+  }
+  h
+}
+
+private fn name_in(data: Bytes) -> String! {
+  var outer = Reader(data)
+  let list = outer.vector(2)
+  var r = Reader(list)
+  let kind = r.byte()
+  let name = r.vector(2)
+  match name.to_string() {
+    some(text) -> {
+      if kind == 0 and text != "" and is_name(text) {
+        return text.lower()
+      }
+      alert(ILLEGAL_PARAMETER, "a server name that can't be one")
+    }
+    none -> alert(ILLEGAL_PARAMETER, "a server name that isn't text")
+  }
+}
+
+// Letters, digits, dots, hyphens and underscores.
+private fn is_name(text: String) -> Bool {
+  for i in 0..text.len() {
+    let c = text.byte(i) | 0x20
+    let good = (c >= 97 and c <= 122) or (text.byte(i) >= 45 and text.byte(i) <= 57 and text.byte(i) != 47) or text.byte(i) == 95
+    if not good {
+      return false
+    }
+  }
+  text.len() < 256
+}
+
+private fn shares_in(data: Bytes) -> List[Share]! {
+  var outer = Reader(data)
+  let all = outer.vector(2)
+  outer.end()
+  var out: List[Share] = []
+  var r = Reader(all)
+  while not r.is_done() {
+    let group = r.number(2)
+    let share = r.vector(2)
+    for s in out {
+      if s.group == group {
+        return alert(ILLEGAL_PARAMETER, "two shares of one group")
+      }
+    }
+    out.push(Share(group, share))
+  }
+  out
+}
+
+fn read_server_hello(body: Bytes) -> ServerHello! {
+  var r = legacy(Reader(body))
+  let random = r.take(32)
+  let session = r.vector(1)
+  let suite = r.number(2)
+  let compression = r.byte()
+  let extra = r.vector(2)
+  r.end()
+  if session.len() > 0 or compression != 0 {
+    return alert(ILLEGAL_PARAMETER, "a server hello of an older TLS")
+  }
+
+  var h = ServerHello(random, suite)
+  for kind, data in extensions(extra) {
+    var x = Reader(data)
+    match kind {
+      43 -> h.version = x.number(2)
+      44 -> h.cookie = x.vector(2)
+      41 -> h.known = x.number(2)
+      51 -> {
+        let group = x.number(2)
+        if x.is_done() {
+          h.group = group
+        } else {
+          let share = x.vector(2)
+          h.share = Share(group, share)
+        }
+      }
+      _ -> return alert(UNSUPPORTED_EXTENSION, "an extension nobody asked for: {kind}")
+    }
+    x.end()
+  }
+  h
+}
+
+fn read_extras(body: Bytes) -> Extras! {
+  var r = Reader(body)
+  let extra = r.vector(2)
+  r.end()
+  var e = Extras()
+  for kind, data in extensions(extra) {
+    match kind {
+      16 -> {
+        let names = names_in(data)
+        if names.len() != 1 {
+          return alert(ILLEGAL_PARAMETER, "{names.len()} protocols where one is chosen")
+        }
+        e.protocol = names[0]
+      }
+      42 -> e.early = true
+      57 -> e.parameters = data
+      // What the server thinks of the name and the groups: nothing to do.
+      0, 10 -> {}
+      _ -> return alert(UNSUPPORTED_EXTENSION, "an extension nobody asked for: {kind}")
+    }
+  }
+  e
+}
+
+// The signatures that the server takes from a client.
+fn read_certificate_request(body: Bytes) -> List[Int]! {
+  var r = Reader(body)
+  let context = r.vector(1)
+  let extra = r.vector(2)
+  r.end()
+  if context.len() > 0 {
+    return alert(ILLEGAL_PARAMETER, "a request for a certificate with a context")
+  }
+  match extensions(extra)?[SIGNATURE_ALGORITHMS] {
+    some(data) -> numbers_in(data, 2)
+    none -> alert(ILLEGAL_PARAMETER, "a request for a certificate without signatures")
+  }
+}
+
+// The certificates, the one of the other side itself first.
+fn read_certificate(body: Bytes) -> List[Bytes]! {
+  var r = Reader(body)
+  let context = r.vector(1)
+  let list = r.vector(3)
+  r.end()
+  if context.len() > 0 {
+    return alert(ILLEGAL_PARAMETER, "a certificate with a context")
+  }
+  var out: List[Bytes] = []
+  var one = Reader(list)
+  while not one.is_done() {
+    let der = one.vector(3)
+    let _ = one.vector(2)
+    out.push(der)
+  }
+  out
+}
+
+type Signed {
+  algorithm: Int
+  signature: Bytes
+}
+
+fn read_certificate_verify(body: Bytes) -> Signed! {
+  var r = Reader(body)
+  let algorithm = r.number(2)
+  let signature = r.vector(2)
+  r.end()
+  Signed(algorithm, signature)
+}
+
+fn read_session_ticket(body: Bytes) -> Ticket! {
+  var r = Reader(body)
+  let life = r.number(4)
+  let add = r.number(4)
+  let nonce = r.vector(1)
+  let ticket = r.vector(2)
+  let extra = r.vector(2)
+  r.end()
+
+  var early = false
+  match extensions(extra)?[EARLY_DATA] {
+    some(data) -> {
+      if data != unhex("ffffffff") {
+        return alert(ILLEGAL_PARAMETER, "a ticket with a limit of its own for early data")
+      }
+      early = true
+    }
+    none -> {}
+  }
+  Ticket(life, add, nonce, ticket, early)
+}

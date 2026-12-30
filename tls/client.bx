@@ -1,0 +1,327 @@
+/*
+  tls/client.bx: the client's half of the handshake.
+*/
+
+import crypto
+import protection.keys.{Suite}
+import tls.alerts.{DECODE_ERROR, ILLEGAL_PARAMETER, MISSING_EXTENSION, PROTOCOL_VERSION, UNSUPPORTED_EXTENSION, alert}
+import tls.exchange
+import tls.identity.{SIGNATURES}
+import tls.messages
+import tls.schedule
+import tls.tickets.{LONGEST_LIFE, Remembered}
+import tls.handshake.{Tls}
+import wire.hex.{unhex}
+import wire.reading.{nothing}
+import wire.writing.{Writer}
+import x509
+
+extend Tls {
+  // The client's first message.
+  var fn begin(self) -> ! {
+    let s = self.settings
+    self.random = crypto.random_bytes(32)
+    self.name = s.name
+    let suites = s.suites.map(fn(one) => one.number())
+    let groups = s.groups.map(fn(g) => g.number())
+    self.hello = messages.ClientHello(
+      random: self.random,
+      suites: suites,
+      name: x509_name(s.name) ? s.name : "",
+      groups: groups,
+      signatures: SIGNATURES,
+      protocols: s.protocols,
+      versions: [messages.TLS_1_3],
+      parameters: self.parameters,
+    )
+
+    // A share of the first group, and an old one beside the hybrid: nearly every server
+    // takes one of them, and no second question is needed.
+    self.share(s.groups[0])?
+    if s.groups[0] == exchange.X25519MLKEM768 and s.groups.contains(exchange.X25519) {
+      self.share(exchange.X25519)?
+    }
+
+    match s.known {
+      some(r) -> {
+        self.hello.known = [messages.Known(r.ticket, (self.now - r.given + r.add) & 0xFFFF_FFFF)]
+        self.early = s.early and r.early
+        self.hello.early = self.early
+        self.suite = r.suite
+        self.schedule = schedule.schedule(r.suite, r.secret)
+      }
+      none -> {}
+    }
+    self.greet()
+
+    if self.early {
+      let secret = self.keyed().secret("c e traffic", self.heard.hash(self.suite.hash()))
+      self.log("CLIENT_EARLY_TRAFFIC_SECRET", secret)
+      self.steps.push(handshake.UseKeys(2, true, true, self.suite, secret))
+    }
+  }
+
+  private var fn share(self, group: exchange.Group) -> ! {
+    let half = exchange.half(group)?
+    self.halves.push(half)
+    self.hello.shares.push(messages.Share(group.number(), half.public))
+  }
+
+  // Sends the hello, with the proof that the remembered secret is known.
+  private var fn greet(self) {
+    let size = self.suite == keys.Aes256Gcm ? 48 : 32
+    var whole = messages.client_hello(self.hello, size)
+    if self.hello.known.len() > 0 {
+      let before = whole.slice(0, whole.len() - size - 3)
+      let s = self.keyed()
+      let hash = self.suite.hash()
+      let secret = s.secret("res binder", schedule.hashed(hash, nothing()))
+      var w = Writer()
+      w.raw(before)
+      w.number(size + 1, 2)
+      w.vector(1, s.proof(secret, self.heard.hash_with(hash, before)))
+      whole = w.done()
+    }
+    self.say(0, whole)
+  }
+
+  var fn client_message(self, m: messages.Message) -> ! {
+    match self.waiting {
+      ForHello -> {
+        if m.kind != messages.SERVER_HELLO {
+          return self.unexpected(m)
+        }
+        let h = messages.read_server_hello(m.body)?
+        if h.random == unhex(messages.AGAIN) {
+          self.hello_again(h, m)?
+        } else {
+          self.answered(h, m)?
+        }
+      }
+
+      ForExtras -> {
+        if m.kind != messages.ENCRYPTED_EXTENSIONS {
+          return self.unexpected(m)
+        }
+        self.heard.add(m.whole)
+        self.extras(m)?
+      }
+
+      ForRequest, ForCertificate -> {
+        if m.kind == messages.CERTIFICATE_REQUEST and self.waiting == handshake.ForRequest {
+          self.wanted = messages.read_certificate_request(m.body)?
+          self.heard.add(m.whole)
+          self.waiting = handshake.ForCertificate
+          return
+        }
+        if m.kind != messages.CERTIFICATE {
+          return self.unexpected(m)
+        }
+        self.heard.add(m.whole)
+        let chain = messages.read_certificate(m.body)?
+        if chain.len() == 0 {
+          return alert(DECODE_ERROR, "a server without a certificate")
+        }
+        self.look_at(chain)?
+        self.waiting = handshake.ForVerify
+      }
+
+      ForVerify -> {
+        if m.kind != messages.CERTIFICATE_VERIFY {
+          return self.unexpected(m)
+        }
+        self.check_owner(m.body)?
+        self.heard.add(m.whole)
+        self.waiting = handshake.ForFinished
+      }
+
+      ForFinished -> {
+        if m.kind != messages.FINISHED {
+          return self.unexpected(m)
+        }
+        self.check_proof(self.server_secret, m.body)?
+        self.heard.add(m.whole)
+        self.finish()?
+      }
+
+      ForNothing -> {
+        if m.kind != messages.NEW_SESSION_TICKET {
+          return self.unexpected(m)
+        }
+        self.learn(m)?
+      }
+    }
+  }
+
+  // The server wants a share of another group (4.1.4).
+  private var fn hello_again(self, h: messages.ServerHello, m: messages.Message) -> ! {
+    self.check_hello(h)?
+    let group = exchange.Group.of(h.group)
+    let named = match group {
+      some(g) -> self.settings.groups.contains(g) and not self.halves.map(fn(one) => one.group).contains(g)
+      none -> false
+    }
+    if self.asked_again or (h.group != 0 and not named) or (h.group == 0 and h.cookie.len() == 0) {
+      return alert(ILLEGAL_PARAMETER, "a server that asks again for what it had")
+    }
+    self.asked_again = true
+
+    let suite = Suite.of(h.suite) ?? self.suite
+    self.heard.again(suite.hash())
+    self.heard.add(m.whole)
+    self.hello.cookie = h.cookie
+    match group {
+      some(g) -> {
+        self.halves = []
+        self.hello.shares = []
+        self.share(g)?
+      }
+      none -> {}
+    }
+
+    // Early data was for the first question.
+    if self.early {
+      self.early = false
+      self.hello.early = false
+      self.steps.push(handshake.EarlyRefused)
+    }
+    if self.suite.hash() != suite.hash() {
+      self.hello.known = []
+      self.schedule = none
+    }
+    self.suite = suite
+    match self.settings.known {
+      some(r) -> if self.hello.known.len() > 0 {
+        self.hello.known = [messages.Known(r.ticket, self.hello.known[0].age)]
+      }
+      none -> {}
+    }
+    self.greet()
+  }
+
+  private fn check_hello(self, h: messages.ServerHello) -> ! {
+    if h.version != messages.TLS_1_3 {
+      return alert(PROTOCOL_VERSION, "a server that doesn't speak TLS 1.3")
+    }
+    let offered = match Suite.of(h.suite) {
+      some(s) -> self.settings.suites.contains(s) and (not self.asked_again or s == self.suite)
+      none -> false
+    }
+    if not offered {
+      return alert(ILLEGAL_PARAMETER, "a suite that wasn't offered: {h.suite}")
+    }
+  }
+
+  private var fn answered(self, h: messages.ServerHello, m: messages.Message) -> ! {
+    self.check_hello(h)?
+    let suite = Suite.of(h.suite) ?? self.suite
+    if h.known >= 0 {
+      if h.known != 0 or self.hello.known.len() == 0 or suite.hash() != self.suite.hash() {
+        return alert(ILLEGAL_PARAMETER, "a server that remembers what it wasn't told")
+      }
+      self.resumed = true
+      var s = self.keyed()
+      s.suite = suite
+      self.schedule = s
+    } else {
+      self.schedule = none
+    }
+    self.suite = suite
+    self.heard.add(m.whole)
+    self.heard.use_hash(suite.hash())
+
+    let theirs = h.share ?? messages.Share(-1, nothing())
+    for half in self.halves {
+      if half.group.number() == theirs.group {
+        self.group = half.group
+        self.handshake_keys(half.shared(theirs.data)?)
+        self.halves = []
+        self.waiting = handshake.ForExtras
+        return
+      }
+    }
+    return alert(ILLEGAL_PARAMETER, "a share of a group that wasn't offered: {theirs.group}")
+  }
+
+  private var fn extras(self, m: messages.Message) -> ! {
+    let e = messages.read_extras(m.body)?
+    if not self.settings.protocols.contains(e.protocol) {
+      return self.no_protocol([e.protocol])
+    }
+    self.protocol = e.protocol
+    match e.parameters {
+      some(p) -> self.steps.push(handshake.Heard(p))
+      none -> return alert(MISSING_EXTENSION, "a server without transport parameters")
+    }
+
+    let remembered = self.settings.known ?? unknown()
+    if e.early {
+      if not self.early or not self.resumed or remembered.protocol != e.protocol {
+        return alert(UNSUPPORTED_EXTENSION, "a server that takes early data nobody sent")
+      }
+      self.steps.push(handshake.EarlyTaken)
+    } else if self.early {
+      self.early = false
+      self.steps.push(handshake.EarlyRefused)
+    }
+
+    if self.resumed {
+      // Who it is was proven the last time, and only it can know the secret.
+      self.chain = remembered.chain.map(fn(der) => x509.parse(der))?
+      self.waiting = handshake.ForFinished
+    } else {
+      self.waiting = handshake.ForRequest
+    }
+  }
+
+  private var fn finish(self) -> ! {
+    self.main_secrets()
+    match self.wanted {
+      some(taken) -> {
+        if self.settings.identities.len() > 0 {
+          self.show(self.settings.identities[0], taken)?
+        } else {
+          self.say(1, messages.certificate([]))
+        }
+      }
+      none -> {}
+    }
+    self.say(1, messages.message(messages.FINISHED, self.proof(self.client_secret)))
+    self.resume_secret = self.now_secret("res master")
+    self.steps.push(handshake.UseKeys(2, false, false, self.suite, self.next_secret))
+    self.steps.push(handshake.Finished)
+    self.waiting = handshake.ForNothing
+  }
+
+  private var fn learn(self, m: messages.Message) -> ! {
+    let t = messages.read_session_ticket(m.body)?
+    if t.life == 0 or t.ticket.len() == 0 {
+      return
+    }
+    let chain = self.chain.map(fn(c) => c.der)
+    self.steps.push(handshake.Learned(Remembered(
+      suite: self.suite,
+      secret: self.keyed().resumption(self.resume_secret, t.nonce),
+      ticket: t.ticket,
+      given: 0,
+      life: (t.life > LONGEST_LIFE ? LONGEST_LIFE : t.life) * 1000,
+      add: t.add,
+      protocol: self.protocol,
+      version: self.settings.version,
+      early: t.early,
+      chain: chain,
+    )))
+  }
+}
+
+private fn unknown() -> Remembered {
+  Remembered("TLS_AES_128_GCM_SHA256", nothing(), nothing(), 0, 0, 0, "", 0, false)
+}
+
+// Whether the server's name goes into the hello: an address doesn't (RFC 6066, 3).
+private fn x509_name(name: String) -> Bool {
+  match x509.parse_ip(name) {
+    some(_) -> false
+    none -> true
+  }
+}

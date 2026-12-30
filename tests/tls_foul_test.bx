@@ -1,0 +1,422 @@
+/*
+  What a stranger may say in the handshake: messages that are cut, that say things twice,
+  that come at the wrong moment, or that lie.
+*/
+
+import crypto
+import curves.nist
+import tests.kit
+import tls.alerts
+import tls.exchange
+import tls.handshake
+import tls.identity
+import tls.messages
+import tls.tickets
+import wire.codes
+import wire.hex.{unhex}
+import wire.reading.{nothing}
+import wire.writing.{Writer}
+
+// An extension: its number, and what it says in hexadecimal digits.
+type Part {
+  kind: Int
+  data: String
+}
+
+fn with(all: List[Part], more: List[Part]) -> List[Part] {
+  var out = all
+  out.append(more)
+  out
+}
+
+fn parts(all: List[Part]) -> Bytes {
+  var x = Writer()
+  for p in all {
+    x.extension(p.kind, unhex(p.data))
+  }
+  x.done()
+}
+
+// A hello of a client, or of a server: version, random, session, what is between, and
+// the extensions.
+fn hello(kind: Int, session: String, middle: String, extra: List[Part]) -> Bytes {
+  var w = Writer()
+  w.number(0x0303, 2)
+  w.raw(unhex("11".repeat(32)))
+  w.vector(1, unhex(session))
+  w.raw(unhex(middle))
+  w.vector(2, parts(extra))
+  messages.message(kind, w.done())
+}
+
+fn from_client(middle: String, extra: List[Part]) -> Bytes {
+  hello(messages.CLIENT_HELLO, "", middle, extra)
+}
+
+fn from_server(suite: String, extra: List[Part]) -> Bytes {
+  hello(messages.SERVER_HELLO, "", suite + "00", extra)
+}
+
+let SUITES = "0002 1301 01 00"
+let VERSION = Part(43, "02 0304")
+let GROUPS = Part(10, "0002 001d")
+let SHARE = Part(51, "0002 001d")
+let NAMES = Part(16, "0005 04 63616665")
+let PARAMETERS = Part(57, "")
+
+fn why(e: Error) -> Int {
+  let code = codes.code_of(e)
+  code > 255 ? code - 256 : -code
+}
+
+// What a new server thinks of a message.
+fn server_says(whole: Bytes) -> Int! {
+  let p = kit.papers()
+  var t = handshake.new(kit.server_settings(p)?, true, nothing(), 0)
+  t.feed(0, whole) catch e { return why(e) }
+  0
+}
+
+fn new_client(settings: handshake.Settings) -> handshake.Tls! {
+  var t = handshake.new(settings, false, nothing(), 0)
+  t.begin()?
+  t
+}
+
+fn client_says(whole: Bytes) -> Int! {
+  var t = new_client(kit.client_settings(kit.papers()?))
+  t.feed(0, whole) catch e { return why(e) }
+  0
+}
+
+fn test_hellos_that_a_server_refuses() -> ! {
+  let share = "0024 001d 0020 {crypto.x25519_public_key(crypto.random_bytes(32)).hex()}"
+  let good = [VERSION, PARAMETERS, GROUPS, NAMES, Part(13, "0002 0403"), Part(51, share)]
+  assert_eq(server_says(from_client(SUITES, good))?, 0)
+
+  // The head of it.
+  let older = messages.message(messages.CLIENT_HELLO, unhex("0302"))
+  assert_eq(server_says(older)?, alerts.DECODE_ERROR)
+  assert_eq(server_says(messages.message(1, unhex("0303 11")))?, alerts.DECODE_ERROR)
+  assert_eq(server_says(hello(1, "05", SUITES, good))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(server_says(from_client("0003 130101 01 00", good))?, alerts.DECODE_ERROR)
+  assert_eq(server_says(from_client("0002 1301 01 01", good))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(server_says(from_client("0002 1301 02 0001", good))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(server_says(from_client("0002 9999 01 00", good))?, alerts.HANDSHAKE_FAILURE)
+
+  // What is missing.
+  assert_eq(server_says(from_client(SUITES, [PARAMETERS]))?, alerts.PROTOCOL_VERSION)
+  assert_eq(server_says(from_client(SUITES, [VERSION]))?, alerts.MISSING_EXTENSION)
+  assert_eq(server_says(from_client(SUITES, [VERSION, PARAMETERS]))?, alerts.MISSING_EXTENSION)
+
+  // What is wrong.
+  let wrong = [
+    [VERSION, VERSION],
+    [Part(0, "0005 01 0002 6162")],
+    [Part(0, "0005 00 0002 ff62")],
+    [Part(0, "0005 00 0002 6120")],
+    [Part(0, "0003 00 0000")],
+    [Part(0, "0104 00 0101 {"61".repeat(257)}")],
+    [Part(51, "000a 001d 0001 aa 001d 0001 bb")],
+    [Part(41, "0007 0001 aa 00000000 0002 01 aa"), VERSION],
+    [Part(41, "0007 0001 aa 00000000 0004 01 aa 01 bb")],
+    [Part(41, "0000 0000")],
+    [VERSION, PARAMETERS, GROUPS, Part(16, "0005 04 63616665"), Part(13, "0002 0403"), Part(51, "0008 001d 0004 aabbccdd")],
+  ]
+  for one in wrong {
+    assert_eq(server_says(from_client(SUITES, one))?, alerts.ILLEGAL_PARAMETER)
+  }
+  let cut = [
+    [Part(10, "0003 001d00")],
+    [Part(10, "0000")],
+    [Part(16, "0001 00")],
+    [Part(16, "0005 04 636166")],
+    [Part(44, "0003 aabb")],
+    [Part(45, "01 01 01")],
+    [Part(51, "0002 001d 00")],
+  ]
+  for one in cut {
+    assert_eq(server_says(from_client(SUITES, one))?, alerts.DECODE_ERROR)
+  }
+
+  // A name of a protocol that isn't text is allowed, and isn't ours.
+  assert_eq(server_says(from_client(SUITES, [VERSION, PARAMETERS, GROUPS, Part(16, "0003 02 ffff"), Part(51, share)]))?, alerts.NO_APPLICATION_PROTOCOL)
+
+  // Known keys without the way to use them, and more of them than are tried.
+  let known = "{"0001 aa 00000000".repeat(3)}"
+  let proofs = "{"01 aa".repeat(3)}"
+  let three = Part(41, "0015 {known} 0006 {proofs}")
+  assert_eq(server_says(from_client(SUITES, with(good, [three])))?, 0)
+  assert_eq(server_says(from_client(SUITES, with(good, [Part(45, "01 01"), three])))?, 0)
+}
+
+fn test_a_second_hello_that_is_another() -> ! {
+  var server = kit.server_settings(kit.papers()?)
+  server.groups = [exchange.P256]
+  var t = handshake.new(server, true, nothing(), 0)
+  let first = [VERSION, PARAMETERS, Part(10, "0002 0017"), NAMES, SHARE_OF_NOTHING]
+  t.feed(0, from_client(SUITES, first))?
+  assert(t.asked_again, "it asked for a share")
+  t.feed(0, from_client(SUITES, with(first, [Part(42, "")]))) catch e {
+    assert_eq(why(e), alerts.ILLEGAL_PARAMETER)
+
+    // Still no share.
+    t = handshake.new(server, true, nothing(), 0)
+    t.feed(0, from_client(SUITES, first))?
+    t.feed(0, from_client(SUITES, first)) catch again {
+      assert_eq(why(again), alerts.HANDSHAKE_FAILURE)
+      return
+    }
+  }
+  panic("it was taken")
+}
+
+let SHARE_OF_NOTHING = Part(51, "0000")
+
+fn test_answers_that_a_client_refuses() -> ! {
+  let share = Part(51, "001d 0020 {crypto.x25519_public_key(crypto.random_bytes(32)).hex()}")
+  let version = Part(43, "0304")
+  assert_eq(client_says(from_server("1301", [version, share]))?, 0)
+  assert_eq(client_says(messages.message(messages.FINISHED, nothing()))?, alerts.UNEXPECTED_MESSAGE)
+  assert_eq(client_says(hello(2, "05", "1301 00", [version, share]))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(client_says(from_server("1301", [share]))?, alerts.PROTOCOL_VERSION)
+  assert_eq(client_says(from_server("1305", [version, share]))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(client_says(from_server("1301", [version]))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(client_says(from_server("1301", [version, Part(51, "0017 0001 04")]))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(client_says(from_server("1301", [version, share, Part(41, "0000")]))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(client_says(from_server("1301", [version, share, Part(0, "")]))?, alerts.UNSUPPORTED_EXTENSION)
+
+  // A share that is no point, or all zeros.
+  assert_eq(client_says(from_server("1301", [version, Part(51, "001d 0020 {"00".repeat(32)}")]))?, alerts.ILLEGAL_PARAMETER)
+  assert_eq(client_says(from_server("1301", [version, Part(51, "11ec 0001 04")]))?, alerts.ILLEGAL_PARAMETER)
+}
+
+fn asks_again(extra: List[Part]) -> Bytes {
+  var w = Writer()
+  w.number(0x0303, 2)
+  w.raw(unhex(messages.AGAIN))
+  w.byte(0)
+  w.raw(unhex("1301 00"))
+  w.vector(2, parts(with([Part(43, "0304")], extra)))
+  messages.message(messages.SERVER_HELLO, w.done())
+}
+
+fn test_a_server_that_asks_again() -> ! {
+  for extra in [[], [Part(51, "001d")], [Part(51, "9999")]] {
+    assert_eq(client_says(asks_again(extra))?, alerts.ILLEGAL_PARAMETER)
+  }
+
+  // Something to say back, and no other group.
+  var t = new_client(kit.client_settings(kit.papers()?))
+  t.feed(0, asks_again([Part(44, "0002 aabb")]))?
+  let steps = t.take()
+  match steps[steps.len() - 1] {
+    Send(_, data) -> {
+      let h = messages.read_client_hello(data)
+      assert_eq(h.cookie, unhex("aabb"))
+      assert_eq(h.shares.len(), 2)
+    }
+    _ -> panic("no second hello")
+  }
+  t.feed(0, asks_again([Part(44, "0002 aabb")])) catch e {
+    assert_eq(why(e), alerts.ILLEGAL_PARAMETER)
+    return
+  }
+  panic("it asked three times")
+}
+
+// ================================================================ the later messages
+
+type Late {
+  waiting: handshake.Waiting
+  whole: Bytes
+  code: Int
+}
+
+fn body(kind: Int, digits: String) -> Bytes {
+  messages.message(kind, unhex(digits))
+}
+
+fn extras(all: List[Part]) -> Bytes {
+  var w = Writer()
+  w.vector(2, parts(all))
+  messages.message(messages.ENCRYPTED_EXTENSIONS, w.done())
+}
+
+fn test_what_a_server_says_later() -> ! {
+  let p = kit.papers()
+  let who = p.server(["shop.example"])
+  let cafe = NAMES
+  let garbage = messages.certificate(["not a certificate".to_bytes()])
+  let all = [
+    Late(handshake.ForExtras, body(20, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForExtras, extras([]), alerts.NO_APPLICATION_PROTOCOL),
+    Late(handshake.ForExtras, extras([cafe]), alerts.MISSING_EXTENSION),
+    Late(handshake.ForExtras, extras([cafe, PARAMETERS, Part(42, "")]), alerts.UNSUPPORTED_EXTENSION),
+    Late(handshake.ForExtras, extras([cafe, PARAMETERS, Part(13, "")]), alerts.UNSUPPORTED_EXTENSION),
+    Late(handshake.ForExtras, extras([Part(16, "000a 04 63616665 04 63616665")]), alerts.ILLEGAL_PARAMETER),
+    Late(handshake.ForExtras, extras([cafe, Part(0, ""), Part(10, "0002 001d"), PARAMETERS]), 0),
+    Late(handshake.ForRequest, body(20, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForRequest, body(13, "01 aa 0000"), alerts.ILLEGAL_PARAMETER),
+    Late(handshake.ForRequest, body(13, "00 0000"), alerts.ILLEGAL_PARAMETER),
+    Late(handshake.ForRequest, messages.certificate_request([0x0403]), 0),
+    Late(handshake.ForCertificate, messages.certificate_request([0x0403]), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForRequest, messages.certificate([]), alerts.DECODE_ERROR),
+    Late(handshake.ForRequest, body(11, "01 aa 000000"), alerts.ILLEGAL_PARAMETER),
+    Late(handshake.ForRequest, garbage, alerts.BAD_CERTIFICATE),
+    Late(handshake.ForRequest, messages.certificate(who.chain), 0),
+    Late(handshake.ForVerify, body(20, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForVerify, messages.certificate_verify(0x0401, nothing()), alerts.ILLEGAL_PARAMETER),
+    Late(handshake.ForVerify, messages.certificate_verify(0x0503, nothing()), alerts.ILLEGAL_PARAMETER),
+    Late(handshake.ForVerify, messages.certificate_verify(0x0403, "no".to_bytes()), alerts.DECRYPT_ERROR),
+    Late(handshake.ForFinished, body(15, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForFinished, body(20, "00".repeat(32)), alerts.DECRYPT_ERROR),
+    Late(handshake.ForNothing, body(24, "00"), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForNothing, body(4, "00000000 00000000 00 0001 aa 0000"), 0),
+    Late(handshake.ForNothing, body(4, "00000001 00000000 00 0001 aa 0008 002a 0004 00000001"), alerts.ILLEGAL_PARAMETER),
+  ]
+  for one in all {
+    var t = new_client(kit.client_settings(p))
+    t.chain = [who.leaf]
+    let _ = t.take()
+    t.waiting = one.waiting
+    var got = 0
+    t.feed(one.waiting == handshake.ForNothing ? 2 : 1, one.whole) catch e { got = why(e) }
+    assert_eq(got, one.code)
+  }
+}
+
+fn test_what_a_client_says_later() -> ! {
+  let all = [
+    Late(handshake.ForHello, body(20, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForCertificate, body(20, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForVerify, body(20, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForFinished, body(15, ""), alerts.UNEXPECTED_MESSAGE),
+    Late(handshake.ForNothing, body(4, ""), alerts.UNEXPECTED_MESSAGE),
+  ]
+  for one in all {
+    var t = handshake.new(kit.server_settings(kit.papers()?)?, true, nothing(), 0)
+    t.waiting = one.waiting
+    let space = one.waiting == handshake.ForHello ? 0 : one.waiting == handshake.ForNothing ? 2 : 1
+    var got = 0
+    t.feed(space, one.whole) catch e { got = why(e) }
+    assert_eq(got, one.code)
+
+    // The right message in the wrong space.
+    got = 0
+    t.feed((space + 1) % 3, one.whole) catch e { got = why(e) }
+    assert_eq(got, alerts.UNEXPECTED_MESSAGE)
+  }
+}
+
+fn test_pieces_of_messages() -> ! {
+  let p = kit.papers()
+  var client = new_client(kit.client_settings(p))
+  var server = handshake.new(kit.server_settings(p)?, true, nothing(), 0)
+  let steps = client.take()
+  let whole = match steps[0] {
+    Send(_, data) -> data
+    _ -> panic("no hello")
+  }
+  for i in 0..whole.len() {
+    assert_eq(server.waiting, handshake.ForHello)
+    server.feed(0, whole.slice(i, i + 1))?
+    assert(server.has_rest(0) == (i < whole.len() - 1), "what is left")
+  }
+  assert_eq(server.waiting, handshake.ForFinished)
+
+  // One that says it's enormous is refused by its first bytes.
+  server.feed(1, unhex("14 ffffff")) catch e {
+    assert_eq(codes.code_of(e), codes.CRYPTO_BUFFER_EXCEEDED)
+    return
+  }
+  panic("16 MB were taken")
+}
+
+fn test_shares_of_the_wrong_size() -> ! {
+  for group in exchange.Group.all() {
+    let mine = exchange.half(group)
+    var refused = 0
+    let _ = mine.shared("no".to_bytes()) catch _ {
+      refused += 1
+      nothing()
+    }
+    let _ = exchange.agree(group, "no".to_bytes()) catch _ {
+      refused += 1
+      exchange.Agreed(nothing(), nothing())
+    }
+    assert_eq(refused, 2)
+  }
+
+  // The right size, and not a key of ML-KEM.
+  var refused = false
+  let _ = exchange.agree(exchange.X25519MLKEM768, unhex("ff".repeat(1216))) catch _ {
+    refused = true
+    exchange.Agreed(nothing(), nothing())
+  }
+  assert(refused, "numbers above the modulus")
+  assert_eq(exchange.Group.of(1), none)
+
+  // Seen as a point only when it's written whole.
+  let _ = nist.P256.from_point(unhex("02 {"11".repeat(32)}")) catch Invalid { return }
+  panic("half a point was taken")
+}
+
+fn test_a_client_that_takes_no_signature_of_ours() -> ! {
+  let who = kit.papers()?.server(["shop.example"])
+  let _ = who.sign([0x0807], nothing()) catch e {
+    assert_eq(why(e), alerts.HANDSHAKE_FAILURE)
+    return
+  }
+  panic("it signed")
+}
+
+fn test_a_secret_before_there_is_any() -> ! {
+  let t = new_client(kit.client_settings(kit.papers()?))
+  assert_eq(t.now_secret("c hs traffic").len(), 0)
+}
+
+// Bytes that mean nothing, in every reader: an error at most.
+fn test_random_messages() -> ! {
+  let p = kit.papers()
+  let who = p.server(["shop.example"])
+  var c = new_client(kit.client_settings(p))
+  let steps = c.take()
+  let samples = [
+    match steps[0] {
+      Send(_, data) -> data
+      _ -> nothing()
+    },
+    from_server("1301", [Part(43, "0304"), Part(51, "001d 0002 aabb"), Part(41, "0000")]),
+    extras([NAMES, PARAMETERS, Part(42, "")]),
+    messages.certificate(who.chain),
+    messages.certificate_request(identity.SIGNATURES),
+    messages.certificate_verify(0x0403, "signature".to_bytes()),
+    messages.session_ticket(messages.Ticket(5, 5, "1".to_bytes(), "ticket".to_bytes(), true)),
+  ]
+  let sealer = tickets.sealer(nothing(), tickets.DAY)
+  for sample in samples {
+    for round in 0..400 {
+      var bytes = sample.to_list()
+      let luck = crypto.random_bytes(8)
+      for i in 0..1 + round % 3 {
+        bytes[luck.uint16_be(i * 2) % bytes.len()] = luck.byte(7 - i)
+      }
+      if round % 5 == 0 {
+        bytes.truncate(luck.uint16_be(0) % bytes.len())
+      }
+      let whole = bytes.to_bytes()
+      let body = whole.slice(whole.len() < 4 ? whole.len() : 4, whole.len())
+      if whole.len() >= 4 {
+        let _ = messages.read_client_hello(whole) catch _ { messages.ClientHello(nothing(), []) }
+      }
+      let _ = messages.read_server_hello(body) catch _ { messages.ServerHello(nothing(), 0) }
+      let _ = messages.read_extras(body) catch _ { messages.Extras() }
+      let _ = messages.read_certificate(body) catch _ { [] }
+      let _ = messages.read_certificate_request(body) catch _ { [] }
+      let _ = messages.read_certificate_verify(body) catch _ { messages.Signed(0, nothing()) }
+      let _ = messages.read_session_ticket(body) catch _ { messages.Ticket(0, 0, nothing(), nothing(), false) }
+      assert_eq(tickets.open_visit(sealer, whole, 0), none)
+    }
+  }
+}

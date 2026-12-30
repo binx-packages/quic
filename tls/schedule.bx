@@ -1,0 +1,123 @@
+/*
+  tls/schedule.bx: every key of a connection, made from what the two sides agreed on and
+  from all that they said (RFC 8446, 7.1).
+*/
+
+import crypto
+import protection.keys.{Suite, expand}
+import tls.messages.{MESSAGE_HASH, message}
+import wire.reading.{nothing}
+
+// Everything both sides said until now. The hash depends on the suite, which is only
+// known after the first messages.
+type Transcript {
+  private early: List[Byte] = []
+  private hasher: crypto.Hasher? = none
+
+  var fn add(self, whole: Bytes) {
+    self.early.append(whole)
+    self.settle()
+  }
+
+  // From now on with this hash.
+  var fn use_hash(self, hash: crypto.Hash) {
+    self.hasher = crypto.hasher(hash)
+    self.settle()
+  }
+
+  // The first ClientHello, when the server asked for a second one, counts as its hash
+  // only (4.4.1). Before `use_hash`.
+  var fn again(self, hash: crypto.Hash) {
+    let first = self.early.to_bytes()
+    self.early = message(MESSAGE_HASH, hashed(hash, first)).to_list()
+  }
+
+  // The hash of everything, and of `more` after it, which isn't added.
+  fn hash_with(self, hash: crypto.Hash, more: Bytes) -> Bytes {
+    var h = self.hasher ?? crypto.hasher(hash)
+    h.add(self.early.to_bytes())
+    h.add(more)
+    h.done()
+  }
+
+  fn hash(self, hash: crypto.Hash) -> Bytes {
+    self.hash_with(hash, nothing())
+  }
+
+  private var fn settle(self) {
+    match self.hasher {
+      some(h) -> {
+        var next = h
+        next.add(self.early.to_bytes())
+        self.hasher = next
+        self.early = []
+      }
+      none -> {}
+    }
+  }
+}
+
+fn hashed(hash: crypto.Hash, data: Bytes) -> Bytes {
+  match hash {
+    Sha384 -> crypto.sha384(data)
+    _ -> crypto.sha256(data)
+  }
+}
+
+private fn mac(hash: crypto.Hash, key: Bytes, data: Bytes) -> Bytes {
+  match hash {
+    Sha384 -> crypto.hmac_sha384(key, data)
+    _ -> crypto.hmac_sha256(key, data)
+  }
+}
+
+// One secret grows into the next. The names are those of the RFC.
+#[Sensitive]
+type Schedule {
+  suite: Suite
+  private hash: crypto.Hash
+  private now: Bytes
+
+  private fn size(self) -> Int {
+    self.suite == keys.Aes256Gcm ? 48 : 32
+  }
+
+  // Derive-Secret, with the hash of what was said.
+  fn secret(self, label: String, heard: Bytes) -> Bytes {
+    expand(self.hash, self.now, label, heard, self.size())
+  }
+
+  // On to the next secret, with something new.
+  var fn grow(self, input: Bytes) {
+    let salt = self.secret("derived", hashed(self.hash, nothing()))
+    self.now = crypto.hkdf_extract(self.hash, input.len() == 0 ? zeros(self.size()) : input, salt)
+  }
+
+  // What proves a key known from before, or the end of a side's messages.
+  fn proof(self, secret: Bytes, heard: Bytes) -> Bytes {
+    mac(self.hash, expand(self.hash, secret, "finished", nothing(), self.size()), heard)
+  }
+
+  // The key for a next connection.
+  fn resumption(self, secret: Bytes, nonce: Bytes) -> Bytes {
+    expand(self.hash, secret, "resumption", nonce, self.size())
+  }
+
+  // A secret for the program's own use (7.5).
+  fn exported(self, secret: Bytes, label: String, context: Bytes, size: Int) -> Bytes {
+    let own = expand(self.hash, secret, label, hashed(self.hash, nothing()), self.size())
+    expand(self.hash, own, "exporter", hashed(self.hash, context), size)
+  }
+}
+
+private fn zeros(size: Int) -> Bytes {
+  let all: List[Byte] = List.filled(size, 0)
+  all.to_bytes()
+}
+
+// The first secret, from a key known from before, or from none.
+fn schedule(suite: Suite, known: Bytes) -> Schedule {
+  let hash = suite.hash()
+  let size = suite == keys.Aes256Gcm ? 48 : 32
+  Schedule(suite, hash, crypto.hkdf_extract(hash, known.len() == 0 ? zeros(size) : known, zeros(size)))
+}

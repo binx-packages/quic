@@ -1,0 +1,122 @@
+/*
+  tls/exchange.bx: agreeing on a secret that nobody on the way can work out
+  (RFC 8446, 4.2.8; the hybrid: draft-ietf-tls-ecdhe-mlkem).
+*/
+
+import crypto
+import curves.nist
+import tls.alerts.{ILLEGAL_PARAMETER, alert}
+
+enum Group {
+  // X25519 together with ML-KEM-768, which a quantum computer can't undo: somebody would
+  // have to break both.
+  X25519MLKEM768 = "X25519MLKEM768"
+  X25519 = "X25519"
+  P256 = "P-256"
+  P384 = "P-384"
+
+  fn number(self) -> Int {
+    match self {
+      X25519MLKEM768 -> 0x11EC
+      X25519 -> 0x001D
+      P256 -> 0x0017
+      P384 -> 0x0018
+    }
+  }
+
+  fn of(number: Int) -> Group? {
+    for g in Group.all() {
+      if g.number() == number {
+        return g
+      }
+    }
+    none
+  }
+}
+
+let MLKEM_KEY = 1184
+let MLKEM_ANSWER = 1088
+
+// This side's half: what stays secret, and what is sent.
+type Half {
+  group: Group
+  public: Bytes
+  #[Sensitive]
+  private x: Bytes = "".to_bytes()
+  #[Sensitive]
+  private seed: Bytes = "".to_bytes()
+  #[Sensitive]
+  private pem: String = ""
+
+  // The secret, once the server's half is here.
+  fn shared(self, theirs: Bytes) -> Bytes! {
+    match self.group {
+      X25519MLKEM768 -> {
+        if theirs.len() != MLKEM_ANSWER + 32 {
+          return wrong(self.group, theirs)
+        }
+        let strong = crypto.mlkem768_decapsulate(self.seed, theirs.slice(0, MLKEM_ANSWER))
+        strong + x25519(self.x, theirs.slice(MLKEM_ANSWER, theirs.len()))
+      }
+      X25519 -> x25519(self.x, theirs)
+      P256 -> on_curve(nist.P256, self.pem, theirs)
+      P384 -> on_curve(nist.P384, self.pem, theirs)
+    }
+  }
+}
+
+private fn wrong(group: Group, theirs: Bytes) -> Error {
+  alert(ILLEGAL_PARAMETER, "a share of {group} with {theirs.len()} bytes that can't be one")
+}
+
+private fn x25519(mine: Bytes, theirs: Bytes) -> Bytes! {
+  crypto.x25519_shared(mine, theirs) catch _ { return wrong(X25519, theirs) }
+}
+
+private fn on_curve(curve: nist.Curve, pem: String, theirs: Bytes) -> Bytes! {
+  nist.shared(curve, pem, theirs) catch _ { return wrong(curve == nist.P256 ? P256 : P384, theirs) }
+}
+
+// A client's new half.
+fn half(group: Group) -> Half! {
+  match group {
+    X25519MLKEM768 -> {
+      let x = crypto.random_bytes(32)
+      let seed = crypto.random_bytes(64)
+      Half(group: group, public: crypto.mlkem768_public_key(seed) + crypto.x25519_public_key(x), x: x, seed: seed)
+    }
+    X25519 -> {
+      let x = crypto.random_bytes(32)
+      Half(group: group, public: crypto.x25519_public_key(x), x: x)
+    }
+    P256 -> of_curve(group, nist.P256)
+    P384 -> of_curve(group, nist.P384)
+  }
+}
+
+private fn of_curve(group: Group, curve: nist.Curve) -> Half! {
+  let pem = curve.generate()
+  Half(group: group, public: curve.point(curve.public_key(pem)), pem: pem)
+}
+
+type Agreed {
+  // What the client needs for the same secret.
+  public: Bytes
+  #[Sensitive]
+  secret: Bytes
+}
+
+// The server's side in one step, for a client's half.
+fn agree(group: Group, theirs: Bytes) -> Agreed! {
+  if group != X25519MLKEM768 {
+    let mine = half(group)
+    return Agreed(mine.public, mine.shared(theirs)?)
+  }
+  if theirs.len() != MLKEM_KEY + 32 {
+    return wrong(group, theirs)
+  }
+  let sent = crypto.mlkem768_encapsulate(theirs.slice(0, MLKEM_KEY)) catch _ { return wrong(group, theirs) }
+  let x = crypto.random_bytes(32)
+  let secret = x25519(x, theirs.slice(MLKEM_KEY, theirs.len()))
+  Agreed(sent.ciphertext + crypto.x25519_public_key(x), sent.secret + secret)
+}

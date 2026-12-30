@@ -1,0 +1,298 @@
+/*
+  tls/handshake.bx: the handshake of TLS 1.3 as QUIC uses it (RFC 8446 and 9001): it takes the
+  bytes of CRYPTO frames and gives steps to do, and never touches the network.
+
+    var t = client(settings, parameters)      server(settings, parameters)
+    t.begin()?
+    t.feed(space, data)?
+    for step in t.take() { ... }
+
+  client.bx and server.bx have what only one side does.
+*/
+
+import crypto
+import protection.keys.{Suite}
+import tls.alerts.{DECODE_ERROR, DECRYPT_ERROR, NO_APPLICATION_PROTOCOL, UNEXPECTED_MESSAGE, alert}
+import tls.client
+import tls.exchange
+import tls.identity
+import tls.messages
+import tls.schedule
+import tls.server
+import tls.tickets.{Once, Remembered, Sealer}
+import wire.codes.{CRYPTO_BUFFER_EXCEEDED, FRAME_ENCODING_ERROR, broken, code_of}
+import wire.reading.{nothing}
+import x509
+
+// What a server asks of its clients.
+enum Clients {
+  // Nothing: who they are is for the program to find out.
+  Anybody = "anybody"
+  // A certificate if they have one, and it's checked.
+  Asked = "asked"
+  // Nobody gets in without one.
+  Known = "known"
+}
+
+type Settings {
+  // The names of what is spoken over the connection, the best one first.
+  protocols: List[String]
+  suites: List[Suite] = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
+  groups: List[exchange.Group] = ["X25519MLKEM768", "X25519", "P-256", "P-384"]
+  // Who this side is. A server takes the one whose names fit, or the first.
+  identities: List[identity.Identity] = []
+  // The authorities that the other side's certificate has to come from.
+  roots: List[x509.Certificate] = []
+  // One more look at the other side's certificates, after they were checked.
+  check: (fn(List[x509.Certificate]) -> !)? = none
+  // The version of QUIC, by its number.
+  version: Int = 1
+  // Whether early data is sent, or taken.
+  early: Bool = false
+  // How many bytes a message may have.
+  most: Int = 65_536
+
+  // A client's: the server's name, and what is remembered about it.
+  name: String = ""
+  known: Remembered? = none
+
+  // A server's.
+  clients: Clients = "anybody"
+  sealer: Sealer? = none
+  once: Once? = none
+  // Tickets for every client.
+  tickets: Int = 2
+  limits: List[Int] = []
+  note: Bytes = "".to_bytes()
+
+  // Gets every secret as a line of a key log, for Wireshark: never in production.
+  key_log: (fn(String))? = none
+}
+
+// What has to be done now, in this order.
+enum Step {
+  Send(space: Int, data: Bytes)
+  UseKeys(space: Int, early: Bool, mine: Bool, suite: Suite, secret: Bytes)
+  // The other side's transport parameters.
+  Heard(parameters: Bytes)
+  EarlyTaken
+  EarlyRefused
+  Finished
+  // Something to remember for the next time.
+  Learned(what: Remembered)
+}
+
+enum Waiting {
+  ForHello
+  ForExtras
+  ForRequest
+  ForCertificate
+  ForVerify
+  ForFinished
+  ForNothing
+}
+
+type Tls {
+  settings: Settings
+  is_server: Bool
+  // This side's transport parameters.
+  parameters: Bytes
+  waiting: Waiting = ForHello
+  steps: List[Step] = []
+  // What came in and isn't a whole message yet, for each space.
+  held: List[Bytes]
+  heard: schedule.Transcript = schedule.Transcript()
+
+  suite: Suite = "TLS_AES_128_GCM_SHA256"
+  group: exchange.Group = "X25519"
+  protocol: String = ""
+  // What the client asked for, and who the other side is.
+  name: String = ""
+  chain: List[x509.Certificate] = []
+  resumed: Bool = false
+  early: Bool = false
+
+  // The client's random number names a connection in a key log.
+  random: Bytes = "".to_bytes()
+  hello: messages.ClientHello = messages.ClientHello(random: "".to_bytes(), suites: [])
+  #[Sensitive]
+  halves: List[exchange.Half] = []
+  asked_again: Bool = false
+  schedule: schedule.Schedule? = none
+  // Milliseconds: when the handshake began.
+  now: Int
+  // What the server takes as signatures of a client that it asked for a certificate.
+  wanted: List[Int]? = none
+
+  #[Sensitive]
+  client_secret: Bytes = "".to_bytes()
+  #[Sensitive]
+  server_secret: Bytes = "".to_bytes()
+  #[Sensitive]
+  next_secret: Bytes = "".to_bytes()
+  #[Sensitive]
+  export_secret: Bytes = "".to_bytes()
+  #[Sensitive]
+  resume_secret: Bytes = "".to_bytes()
+
+  // Everything there is to do since the last time.
+  var fn take(self) -> List[Step] {
+    let all = self.steps
+    self.steps = []
+    all
+  }
+
+  // The next bytes of a space, in order.
+  var fn feed(self, space: Int, data: Bytes) -> ! {
+    var rest = self.held[space].len() == 0 ? data : self.held[space] + data
+    while rest.len() >= 4 {
+      let size = (rest.byte(1) << 16) | rest.uint16_be(2)
+      if size > self.settings.most {
+        return broken(CRYPTO_BUFFER_EXCEEDED, "a message of the handshake with {size} bytes: at most {self.settings.most} are taken")
+      }
+      if rest.len() < size + 4 {
+        break
+      }
+      let whole = rest.slice(0, size + 4)
+      rest = rest.slice(size + 4, rest.len())
+      self.message(space, messages.Message(whole.byte(0), whole.slice(4, whole.len()), whole)) catch e {
+        // A message that doesn't fit its own lengths has a code of its own in TLS.
+        return code_of(e) == FRAME_ENCODING_ERROR ? alert(DECODE_ERROR, e.message) : e
+      }
+    }
+    self.held[space] = rest
+  }
+
+  // Whether something is left of a space that will get no more.
+  fn has_rest(self, space: Int) -> Bool {
+    self.held[space].len() > 0
+  }
+
+  private var fn message(self, space: Int, m: messages.Message) -> ! {
+    // Each message belongs to one space, and to one moment.
+    let place = self.waiting == ForHello ? 0 : self.waiting == ForNothing ? 2 : 1
+    if space != place {
+      return self.unexpected(m)
+    }
+    if self.is_server {
+      self.server_message(m)?
+    } else {
+      self.client_message(m)?
+    }
+  }
+
+  fn unexpected(self, m: messages.Message) -> Error {
+    alert(UNEXPECTED_MESSAGE, "a message of kind {m.kind} at the wrong moment")
+  }
+
+  // ---- what both sides do
+
+  fn now_secret(self, label: String) -> Bytes {
+    match self.schedule {
+      some(s) -> s.secret(label, self.heard.hash(self.suite.hash()))
+      none -> nothing()
+    }
+  }
+
+  fn keyed(self) -> schedule.Schedule {
+    self.schedule ?? schedule.schedule(self.suite, nothing())
+  }
+
+  // The keys of the handshake, once the secret is shared.
+  var fn handshake_keys(self, shared: Bytes) {
+    var s = self.keyed()
+    s.grow(shared)
+    self.schedule = s
+    self.client_secret = self.now_secret("c hs traffic")
+    self.server_secret = self.now_secret("s hs traffic")
+    self.log("CLIENT_HANDSHAKE_TRAFFIC_SECRET", self.client_secret)
+    self.log("SERVER_HANDSHAKE_TRAFFIC_SECRET", self.server_secret)
+    self.steps.push(UseKeys(1, false, false, self.suite, self.is_server ? self.client_secret : self.server_secret))
+    self.steps.push(UseKeys(1, false, true, self.suite, self.is_server ? self.server_secret : self.client_secret))
+  }
+
+  // The secrets of everything after it. `server_secret` and `client_secret` stay those of
+  // the handshake, which the last proofs are made with.
+  var fn main_secrets(self) {
+    var s = self.keyed()
+    s.grow(nothing())
+    self.schedule = s
+    let client = self.now_secret("c ap traffic")
+    let server = self.now_secret("s ap traffic")
+    self.log("CLIENT_TRAFFIC_SECRET_0", client)
+    self.log("SERVER_TRAFFIC_SECRET_0", server)
+    self.export_secret = self.now_secret("exp master")
+    self.next_secret = self.is_server ? client : server
+    self.steps.push(UseKeys(2, false, true, self.suite, self.is_server ? server : client))
+  }
+
+  // Adds a message to what was said, and sends it.
+  var fn say(self, space: Int, whole: Bytes) {
+    self.heard.add(whole)
+    self.steps.push(Send(space, whole))
+  }
+
+  // The proof that a side said what the other heard.
+  fn proof(self, secret: Bytes) -> Bytes {
+    self.keyed().proof(secret, self.heard.hash(self.suite.hash()))
+  }
+
+  fn check_proof(self, secret: Bytes, theirs: Bytes) -> ! {
+    if not crypto.equal(self.proof(secret), theirs) {
+      return alert(DECRYPT_ERROR, "the end of the handshake doesn't agree with what was said")
+    }
+  }
+
+  // This side's certificates, and the proof that it has the key.
+  var fn show(self, who: identity.Identity, taken: List[Int]) -> ! {
+    self.say(1, messages.certificate(who.chain))
+    let made = who.sign(taken, identity.to_sign(self.is_server, self.heard.hash(self.suite.hash())))?
+    self.say(1, messages.certificate_verify(made.algorithm, made.data))
+  }
+
+  // The other side's certificates.
+  var fn look_at(self, chain: List[Bytes]) -> ! {
+    let s = self.settings
+    let all = identity.check_chain(chain, s.roots, s.name, self.is_server ? x509.Client : x509.Server)?
+    match s.check {
+      some(f) -> f(all)?
+      none -> {}
+    }
+    self.chain = all
+  }
+
+  // The proof that the other side has the key of its certificate.
+  fn check_owner(self, body: Bytes) -> ! {
+    let signed = messages.read_certificate_verify(body)?
+    let heard = identity.to_sign(not self.is_server, self.heard.hash(self.suite.hash()))
+    identity.check_signature(self.chain[0].public_key, signed.algorithm, heard, signed.signature)?
+  }
+
+  fn no_protocol(self, theirs: List[String]) -> Error {
+    alert(NO_APPLICATION_PROTOCOL, "no protocol in common: here {self.settings.protocols.join(", ")}, there {theirs.join(", ")}")
+  }
+
+  /*
+    A secret of `size` bytes that only the two sides of this connection have, for the
+    program's own use: `label` says what for (RFC 8446, 7.5). Unavailable before the
+    handshake is over.
+  */
+  fn exported(self, label: String, context: Bytes, size: Int) -> Bytes! {
+    if self.export_secret.len() == 0 {
+      return Unavailable("the handshake isn't over")
+    }
+    self.keyed().exported(self.export_secret, label, context, size)
+  }
+
+  fn log(self, label: String, secret: Bytes) {
+    match self.settings.key_log {
+      some(f) -> f("{label} {self.random.hex()} {secret.hex()}")
+      none -> {}
+    }
+  }
+}
+
+fn new(settings: Settings, is_server: Bool, parameters: Bytes, now: Int) -> Tls {
+  let none_ = nothing()
+  Tls(settings: settings, is_server: is_server, parameters: parameters, held: [none_, none_, none_], now: now)
+}
