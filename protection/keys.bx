@@ -1,0 +1,259 @@
+/*
+  protection/keys.bx: packets, sealed and opened (RFC 9001, 5 and 6; version 2: RFC 9369).
+
+  A packet's frames are encrypted, and its number and some bits of its first byte are
+  hidden with a mask made from a piece of what was encrypted: nobody on the way can count
+  a connection's packets.
+*/
+
+import crypto
+import wire.hex.{unhex}
+import wire.packets.{Head, Kind, Version, whole_number}
+import wire.writing.{Writer}
+
+// What a connection is encrypted with: TLS 1.3's three.
+enum Suite {
+  Aes128Gcm = "TLS_AES_128_GCM_SHA256"
+  Aes256Gcm = "TLS_AES_256_GCM_SHA384"
+  ChaCha20Poly1305 = "TLS_CHACHA20_POLY1305_SHA256"
+
+  fn number(self) -> Int {
+    match self {
+      Aes128Gcm -> 0x1301
+      Aes256Gcm -> 0x1302
+      ChaCha20Poly1305 -> 0x1303
+    }
+  }
+
+  fn of(number: Int) -> Suite? {
+    match number {
+      0x1301 -> Aes128Gcm
+      0x1302 -> Aes256Gcm
+      0x1303 -> ChaCha20Poly1305
+      _ -> none
+    }
+  }
+
+  fn hash(self) -> crypto.Hash {
+    self == Aes256Gcm ? crypto.Sha384 : crypto.Sha256
+  }
+
+  fn key_size(self) -> Int {
+    self == Aes128Gcm ? 16 : 32
+  }
+
+  // How many packets one key may seal (RFC 9001, 6.6).
+  fn most_sealed(self) -> Int {
+    self == ChaCha20Poly1305 ? 1 << 62 : 1 << 23
+  }
+
+  // How many packets that don't open are too many, over all keys.
+  fn most_forged(self) -> Int {
+    self == ChaCha20Poly1305 ? 1 << 36 : 1 << 52
+  }
+}
+
+// How long a packet's seal is.
+let SEAL = 16
+
+// TLS 1.3's way to make one secret from another (RFC 8446, 7.1).
+fn expand(hash: crypto.Hash, secret: Bytes, label: String, context: Bytes, size: Int) -> Bytes {
+  var w = Writer()
+  w.number(size, 2)
+  w.vector(1, "tls13 {label}".to_bytes())
+  w.vector(1, context)
+  crypto.hkdf_expand(hash, secret, w.done(), size)
+}
+
+private fn label(version: Version, name: String) -> String {
+  version == packets.Version1 ? "quic {name}" : "quicv2 {name}"
+}
+
+// The keys of one direction.
+#[Sensitive]
+type Keys {
+  suite: Suite
+  version: Version
+  secret: Bytes
+  private key: Bytes
+  // The nonce of packet 0: the first 4 bytes, and the 8 that the number changes.
+  private front: Int
+  private back: Int
+  // What the mask is made with. It stays when the keys are renewed.
+  private mask_key: Bytes
+
+  private fn nonce(self, number: Int) -> Bytes {
+    var out: List[Byte] = []
+    out.push_int32_be(self.front)
+    out.push_int64_be(self.back ^ number)
+    out.to_bytes()
+  }
+
+  // `plain`, encrypted, with the proof that nobody changed it or `head`.
+  fn seal(self, number: Int, head: Bytes, plain: Bytes) -> Bytes {
+    let nonce = self.nonce(number)
+    match self.suite {
+      Aes128Gcm -> crypto.aes128_gcm_seal(self.key, nonce, plain, head)
+      Aes256Gcm -> crypto.aes256_gcm_seal(self.key, nonce, plain, head)
+      ChaCha20Poly1305 -> crypto.chacha20_poly1305_seal(self.key, nonce, plain, head)
+    }
+  }
+
+  // The plain bytes again, or `none` when anything was changed.
+  fn open(self, number: Int, head: Bytes, sealed: Bytes) -> Bytes? {
+    let nonce = self.nonce(number)
+    match self.suite {
+      Aes128Gcm -> crypto.aes128_gcm_open(self.key, nonce, sealed, head)
+      Aes256Gcm -> crypto.aes256_gcm_open(self.key, nonce, sealed, head)
+      ChaCha20Poly1305 -> crypto.chacha20_poly1305_open(self.key, nonce, sealed, head)
+    }
+  }
+
+  // 5 bytes to hide a packet's first byte and its number with. `sample` is 16 bytes of
+  // what was sealed.
+  fn mask(self, sample: Bytes) -> Bytes {
+    if self.suite == ChaCha20Poly1305 {
+      return crypto.chacha20(self.mask_key, sample.slice(4, 16), sample.uint32_le(0), "\0\0\0\0\0".to_bytes())
+    }
+
+    // AES of the sample alone is what counting from it adds to zeros.
+    crypto.aes_ctr(self.mask_key, sample, "\0\0\0\0\0".to_bytes())
+  }
+
+  // The keys after these (RFC 9001, 6.1).
+  fn next(self) -> Keys {
+    let hash = self.suite.hash()
+    let secret = expand(hash, self.secret, label(self.version, "ku"), "".to_bytes(), self.secret.len())
+    var k = keys(self.suite, self.version, secret)
+    k.mask_key = self.mask_key
+    k
+  }
+}
+
+// The keys that TLS's secret for one direction gives.
+fn keys(suite: Suite, version: Version, secret: Bytes) -> Keys {
+  let hash = suite.hash()
+  let none_ = "".to_bytes()
+  let iv = expand(hash, secret, label(version, "iv"), none_, 12)
+  Keys(
+    suite: suite,
+    version: version,
+    secret: secret,
+    key: expand(hash, secret, label(version, "key"), none_, suite.key_size()),
+    front: iv.uint32_be(0),
+    back: iv.int64_be(4),
+    mask_key: expand(hash, secret, label(version, "hp"), none_, suite.key_size()),
+  )
+}
+
+// Both directions.
+#[Sensitive]
+type Pair {
+  client: Keys
+  server: Keys
+}
+
+/*
+  The keys of the first packets. Everybody can make them from the id that the client
+  chose: they only prove that both sides speak the same version, and who changes a packet
+  on the way has to have seen it.
+*/
+fn first_keys(version: Version, id: Bytes) -> Pair {
+  let salt = match version {
+    Version1 -> unhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+    Version2 -> unhex("0dede3def700a6db819381be6e269dcbf9bd2ed9")
+  }
+  let secret = crypto.hkdf_extract(crypto.Sha256, id, salt)
+  let of = fn(label: String) => expand(crypto.Sha256, secret, label, "".to_bytes(), 32)
+  Pair(
+    client: keys(Aes128Gcm, version, of("client in")),
+    server: keys(Aes128Gcm, version, of("server in")),
+  )
+}
+
+// The 16 bytes that prove that a Retry comes from somebody who saw the first packet.
+// `original` is the id that the client chose, `retry` the packet without them.
+fn retry_seal(version: Version, original: Bytes, retry: Bytes) -> Bytes {
+  var w = Writer()
+  w.vector(1, original)
+  w.raw(retry)
+  let nobody = "".to_bytes()
+  match version {
+    Version1 -> crypto.aes128_gcm_seal(unhex("be0c690b9f66575a1d766b54e368c84e"), unhex("461599d35d632bf2239825bb"), nobody, w.done())
+    Version2 -> crypto.aes128_gcm_seal(unhex("8fb4b01b56ac48e260fbcbcead7ccc92"), unhex("d86969bc2d7c6d9990efb04a"), nobody, w.done())
+  }
+}
+
+// ================================================================ whole packets
+
+/*
+  Seals a packet and puts it at the end of `out`. `head` ends with the number, which takes
+  `number_size` bytes. A payload shorter than 4 bytes with its number can't be: there
+  would be nothing to make the mask from.
+*/
+extend Writer {
+  var fn seal(self, k: Keys, number: Int, number_size: Int, head: Bytes, plain: Bytes) {
+    let sealed = k.seal(number, head, plain)
+    let mask = k.mask(sealed.slice(4 - number_size, 20 - number_size))
+    let at = self.out.len()
+    self.out.append(head)
+    self.out.append(sealed)
+
+    let first = head.byte(0)
+    self.out[at] = first ^ (mask.byte(0) & (first >= 128 ? 0x0F : 0x1F))
+    let from = head.len() - number_size
+    for i in 0..number_size {
+      self.out[at + from + i] = head.byte(from + i) ^ mask.byte(i + 1)
+    }
+  }
+}
+
+// A packet whose mask was taken off, not opened yet.
+type Bare {
+  // The first byte, as it was before it was hidden.
+  first: Int
+  number: Int
+  head: Bytes
+  sealed: Bytes
+
+  // Which of two keys it was sealed with: it changes when the keys are renewed.
+  fn phase(self) -> Int {
+    (self.first >> 2) & 1
+  }
+
+  // Bits that have to be 0, and that show only now.
+  fn has_reserved(self) -> Bool {
+    self.first & (self.first >= 128 ? 0x0C : 0x18) != 0
+  }
+}
+
+// Takes the mask off. `none` when there's too little for one. `largest` is the highest
+// number that arrived, or -1.
+fn unmask(k: Keys, datagram: Bytes, h: Head, largest: Int) -> Bare? {
+  let at = h.number_at
+  if h.end - at < 20 {
+    return none
+  }
+  let mask = k.mask(datagram.slice(at + 4, at + 20))
+  let first = datagram.byte(h.at) ^ (mask.byte(0) & (h.kind == packets.OneRtt ? 0x1F : 0x0F))
+  let size = (first & 3) + 1
+
+  var head = datagram.slice(h.at, at + size).to_list()
+  head[0] = first
+  var short = 0
+  for i in 0..size {
+    let one = datagram.byte(at + i) ^ mask.byte(i + 1)
+    head[at - h.at + i] = one
+    short = (short << 8) | one
+  }
+  Bare(first, whole_number(short, size, largest), head.to_bytes(), datagram.slice(at + size, h.end))
+}
+
+// Which of the three lines of numbers a packet belongs to.
+fn space_of(kind: Kind) -> Int {
+  match kind {
+    Initial -> 0
+    Handshake -> 1
+    _ -> 2
+  }
+}
