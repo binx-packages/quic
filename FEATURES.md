@@ -29,6 +29,7 @@ The features of quic-go 0.67 with its `http3`, and of quinn 0.11 with h3 0.0.9, 
 | Retry | ✓ | ✓ | ✓ | `retry_after`, `decide` |
 | Tokens for the next time | ✓ | ✓ | ✓ | `token_life` |
 | Refusing, ignoring, asking by visitor | ✓ | ✓ | ✓ | `decide`, `settings_for` |
+| Connections for each visitor, and for all networks of one IPv6 customer | – | – | ✓ | `per_visitor` |
 | Going on from another address | ✓ | ✓ | ✓ | by itself; `migration` |
 | Trying another way on purpose | ✓ | – (another socket) | ✓ | `try_way`, `use_way` |
 | Address that a server prefers | – | ✓ | ✓ | `preferred` |
@@ -95,6 +96,8 @@ The features of quic-go 0.67 with its `http3`, and of quinn 0.11 with h3 0.0.9, 
 | Priorities (RFC 9218) | ✓ | – | ✓ | `prioritize`, by itself from the header |
 | Goodbye that lets requests finish | ✓ | ✓ | ✓ | `stop(seconds)` |
 | Limits for headers, times | ✓ | ✓ (headers) | ✓ | `max_head`, `head_time` ... |
+| Clients that are too slow | – | – | ✓ | `slowest`, `any_speed` |
+| Bodies in memory for one connection | – | – | ✓ | `max_kept` |
 | Early requests, only harmless ones | ✓ | – | ✓ | `early` |
 | Connections that are kept and shared | ✓ | – | ✓ | `quic.web` |
 | Only over a connection that is open | ✓ | – | ✓ | `Ask.only_open` |

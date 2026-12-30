@@ -264,7 +264,7 @@ extend Connection {
     at = sooner(at, self.ask_at())
     at = sooner(at, self.send_at)
     at = sooner(at, self.ways_at())
-    if self.settings.keep_alive > 0 and self.confirmed {
+    if self.quiet_for() > 0 {
       at = sooner(at, self.keep_at())
     }
     at
@@ -272,7 +272,19 @@ extend Connection {
 
   private fn keep_at(self) -> Int {
     let since = self.heard_at > self.sent_at ? self.heard_at : self.sent_at
-    since + self.settings.keep_alive * 1_000
+    since + self.quiet_for()
+  }
+
+  // How long nothing is said before this side asks for a sign of life, in microseconds; 0
+  // when it doesn't.
+  private fn quiet_for(self) -> Int {
+    if not self.confirmed {
+      return 0
+    }
+    if self.settings.keep_alive > 0 {
+      return self.settings.keep_alive * 1_000
+    }
+    self.is_waited_for and self.idle_time() < FOR_EVER ? self.idle_time() / 3 : 0
   }
 
   // It's time for something: `fill` has to be called after it.
@@ -305,7 +317,7 @@ extend Connection {
     if not any_lost and at > 0 and now >= at {
       self.ask_again(now)
     }
-    if self.settings.keep_alive > 0 and self.confirmed and now >= self.keep_at() {
+    if self.quiet_for() > 0 and now >= self.keep_at() {
       self.ping = true
     }
     if self.ways_at() > 0 and now >= self.ways_at() {

@@ -9,6 +9,7 @@ import endpoint.errors.{cut, ended, too_late}
 import endpoint.hub.{Hub, Route}
 import endpoint.mail.{Fate, How, Mail, Piece, Report, StreamReport}
 import endpoint.memory.{Memory}
+import endpoint.pace.{Pace, Stretch}
 import endpoint.socket.{Socket, address_text, local_text}
 import os
 import time
@@ -44,6 +45,19 @@ type Reading {
   how: How
 }
 
+// The other side has to take what it's sent, at some speed.
+private type Taker {
+  pace: Pace
+  stretch: Stretch
+  // Since when somebody waits for it, or -1.
+  since: Int = -1
+
+  // When this stretch is over, if nobody stops waiting.
+  fn until(self) -> Int {
+    self.since + self.pace.time * 1_000 - self.stretch.waited
+  }
+}
+
 type Keeper {
   core: Connection
   hub: Hub
@@ -60,7 +74,8 @@ type Keeper {
 
   // Who waits, and for which stream.
   private reads: Map[Int, Reading] = {}
-  private writes: Map[Int, Waiting[Int]] = {}
+  private writes: Map[Int, List[Waiting[Int]]] = {}
+  private takers: Map[Int, Taker] = {}
   private arrivals: Map[Int, List[Waiting[Int]]] = {}
   private opens: List[List[Waiting[Int]]] = [[], []]
   private nexts: List[List[Waiting[Int?]]] = [[], []]
@@ -195,7 +210,7 @@ type Keeper {
         let one = self.stream_report(id)
         reply.send(one)
       }
-      Write(id, data, last, until, reply) -> self.write(id, data, last, Waiting(reply, until))
+      Write(id, data, last, until, pace, reply) -> self.write(id, data, last, Waiting(reply, until), pace)
       OpenStream(kind, until, reply) -> self.open(kind, Waiting(reply, until))
       NextStream(kind, until, reply) -> {
         var nexts = self.nexts[kind]
@@ -213,7 +228,10 @@ type Keeper {
         let code = self.stopped[id]
         reply.send(code)
       }
-      FinishStream(id) -> self.core.finish_stream(id)
+      FinishStream(id, pace) -> {
+        self.core.finish_stream(id)
+        self.last_part(id, pace)
+      }
       ResetStream(id, code, keep) -> {
         self.core.reset(id, code, keep)
         self.all_arrived(id)
@@ -286,7 +304,7 @@ type Keeper {
       got = self.core.read(id, r.most, now)
     }
     match got {
-      Got(data) -> r.wait.reply.send(Piece(data, early, self.core.given_at(id)))
+      Got(data) -> r.wait.reply.send(Piece(data, early, self.core.given_at(id), self.core.in_total))
       Done -> r.wait.reply.send(Piece(none, early))
       Broken(code) -> r.wait.reply.send(cut(id, code))
       Unknown -> r.wait.reply.send(self.no_stream(id))
@@ -314,6 +332,7 @@ type Keeper {
       size: s.got.size,
       urgency: s.urgency,
       takes_turns: s.takes_turns,
+      came_on_all: self.core.in_total,
     )
   }
 
@@ -325,20 +344,123 @@ type Keeper {
     }
   }
 
-  private var fn write(self, id: Int, data: Bytes, last: Bool, w: Waiting[Int]) {
+  private var fn write(self, id: Int, data: Bytes, last: Bool, w: Waiting[Int], pace: Pace) {
     let has_room = self.core.write(id, data) catch e {
       w.reply.send(self.why_not(id, e))
       return
     }
     if last {
       self.core.finish_stream(id)
+      self.last_part(id, pace)
     }
     if has_room or last {
       w.reply.send(data.len())
       return
     }
-    self.writes[id] = w
+    var all = self.writes[id] ?? []
+    all.push(w)
+    self.writes[id] = all
     self.be_patient(w.until)
+    self.hurry(id, pace)
+  }
+
+  // ---- how fast the other side takes what it's sent
+
+  // Nothing more will be written to it: what is left has to arrive.
+  private var fn last_part(self, id: Int, pace: Pace) {
+    if pace.to_end {
+      self.hurry(id, pace)
+    }
+  }
+
+  // Somebody waits from now on for the other side to take more.
+  private var fn hurry(self, id: Int, pace: Pace) {
+    if pace.time == 0 or self.stream(id).sending != streams.Going {
+      return
+    }
+    let now = time.now_ns() / 1_000
+    var t = self.takers[id] ?? Taker(pace, self.new_stretch(id))
+    if t.since < 0 {
+      t.since = now
+    }
+    self.takers[id] = t
+    self.core.is_waited_for = true
+    self.be_patient(t.until())
+  }
+
+  // Nobody waits for now: what the program does meanwhile isn't the other side's time.
+  private var fn calm(self, id: Int) {
+    match self.takers[id] {
+      some(one) -> if one.since >= 0 {
+        var t = one
+        t.stretch.waited += time.now_ns() / 1_000 - t.since
+        t.since = -1
+        self.takers[id] = t
+      }
+      none -> {}
+    }
+  }
+
+  // A stream, or an empty one that is over.
+  private fn stream(self, id: Int) -> streams.Stream {
+    self.core.streams[id] ?? streams.Stream(id, sending: streams.Over)
+  }
+
+  private fn new_stretch(self, id: Int) -> Stretch {
+    Stretch(self.stream(id).out.acked_to, self.core.out_arrived)
+  }
+
+  /*
+    Whether the other side took enough in this stretch. When the line was busy with other
+    streams, theirs counts, as long as this one could have come too: a stream that isn't
+    let in is one that nobody reads.
+  */
+  private fn took_enough(self, id: Int, t: Taker) -> Bool {
+    let s = self.stream(id)
+    if t.stretch.is_enough(t.pace, s.out.acked_to) {
+      return true
+    }
+    let rest = s.out.end - t.stretch.from
+    let may = (s.most < s.out.end ? s.most : s.out.end) - t.stretch.from
+    may >= (rest < t.pace.least ? rest : t.pace.least) and t.stretch.is_enough_of_all(t.pace, self.core.out_arrived)
+  }
+
+  // Gives streams up whose stretch is over without enough.
+  private var fn check_takers(self, now: Int) {
+    var any = false
+    for id, one in self.takers {
+      var t = one
+      if t.since < 0 {
+        continue
+      }
+      if t.until() <= now {
+        if not self.took_enough(id, t) {
+          self.too_slow(id, t.pace)
+          continue
+        }
+        t.stretch = self.new_stretch(id)
+        t.since = now
+        self.takers[id] = t
+      }
+      any = true
+      self.be_patient(t.until())
+    }
+    self.core.is_waited_for = any
+  }
+
+  private var fn too_slow(self, id: Int, pace: Pace) {
+    self.core.reset(id, pace.code, 0)
+    self.tell_writers(id, too_late("the other side: what stream {id} sends"))
+    self.all_arrived(id)
+  }
+
+  // A failure for everybody who waits to write to a stream.
+  private var fn tell_writers(self, id: Int, e: Error) {
+    let all = self.writes[id] ?? []
+    self.writes.remove(id)
+    for w in all {
+      w.reply.send(e)
+    }
   }
 
   private var fn try_write(self, id: Int, data: Bytes, reply: Channel[Int!]) {
@@ -588,9 +710,12 @@ type Keeper {
         none -> {}
       }
       Writable(id) -> match self.writes[id] {
-        some(w) -> {
+        some(all) -> {
           self.writes.remove(id)
-          w.reply.send(0)
+          self.calm(id)
+          for w in all {
+            w.reply.send(0)
+          }
         }
         none -> {}
       }
@@ -673,17 +798,16 @@ type Keeper {
       self.stopped = {}
     }
     self.stopped[id] = code
-    match self.writes[id] {
-      some(w) -> {
-        self.writes.remove(id)
-        w.reply.send(cut(id, code))
-      }
-      none -> {}
-    }
+    self.tell_writers(id, cut(id, code))
     self.all_arrived(id)
   }
 
+  // Nothing more leaves on this stream.
   private var fn all_arrived(self, id: Int) {
+    if self.takers.has(id) {
+      self.takers.remove(id)
+      self.core.is_waited_for = self.takers.len() > 0
+    }
     match self.arrivals[id] {
       some(all) -> {
         self.arrivals.remove(id)
@@ -710,8 +834,10 @@ type Keeper {
     for r in self.reads.values() {
       r.wait.reply.send(e)
     }
-    for w in self.writes.values() {
-      w.reply.send(e)
+    for all in self.writes.values() {
+      for w in all {
+        w.reply.send(e)
+      }
     }
     for all in self.arrivals.values() {
       for w in all {
@@ -732,6 +858,7 @@ type Keeper {
     }
     self.reads = {}
     self.writes = {}
+    self.takers = {}
     self.arrivals = {}
     self.readies = []
     self.ways = {}
@@ -758,14 +885,15 @@ type Keeper {
         self.be_patient(r.wait.until)
       }
     }
-    for id, w in self.writes {
-      if w.is_late(now) {
+    for id, all in self.writes {
+      let left = self.still(all, now, "writing to stream {id}")
+      if left.len() == 0 {
         self.writes.remove(id)
-        w.reply.send(too_late("writing to stream {id}"))
       } else {
-        self.be_patient(w.until)
+        self.writes[id] = left
       }
     }
+    self.check_takers(now)
     for id, all in self.arrivals {
       let left = self.still(all, now, "the arrival of stream {id}")
       self.arrivals[id] = left

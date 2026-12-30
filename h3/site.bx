@@ -7,11 +7,12 @@ import endpoint.conn.{Conn, Stream}
 import endpoint.endpoint.{Endpoint}
 import endpoint.hub.{Totals}
 import endpoint.mail.{Fate}
+import endpoint.pace.{pace}
 import endpoint.server.{Server}
 import endpoint.socket.{Place}
 import h3.codes
 import h3.fields.{Asked}
-import h3.flow.{Capsule, Flow, Link, Priority}
+import h3.flow.{Capsule, Flow, Link, Manners, Priority}
 import h3.frames.{Terms}
 import http
 import process.{Exited}
@@ -34,11 +35,19 @@ type Site {
   max_head: Int = 65_536
   // The body of a request to `handler`, which is kept in memory: a larger one gets a 413.
   max_body: Int = 16_777_216
-  // Milliseconds for the headers to come, for each next part of a body, and for the client
-  // to take the next part of an answer.
+  // Bytes of the bodies that one connection may have in memory at once, for `handler` and
+  // `read_all`: a request for which there's no room gets a 503. One body of `max_body`
+  // always fits. 0 is any number.
+  max_kept: Int = 33_554_432
+  // Milliseconds for all the headers to come. Then, only while the server waits for the
+  // client: for the next part of a body to come, and for the client to take the next part
+  // of an answer. A large body may take as long as it needs, as long as it moves.
   head_time: Int = 10_000
   body_time: Int = 60_000
   send_time: Int = 60_000
+  // The fewest bytes a second in both directions while the server waits. With 500, each 60
+  // seconds have to bring 30 KB, or the rest. 0 is any speed.
+  slowest: Int = 500
   // Bytes of headers that a client may have this server remember, and how many requests
   // may wait for them.
   table: Int = 4_096
@@ -196,7 +205,9 @@ private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
     some(f) -> fn(kind: Int, one: Stream) { f(c, kind, one) }
     none -> none
   }
-  let l = flow.link(c, s.terms(), s.compress, others) catch _ { return }
+  let code = codes.REQUEST_CANCELLED
+  let with = Manners(s.compress, pace(s.body_time, s.slowest, code, false), pace(s.send_time, s.slowest, code, true), s.max_kept)
+  let l = flow.link(c, s.terms(), with, others) catch _ { return }
   let control = l.begin() catch _ { return }
 
   // Only so many requests are worked on at once: a client that gives its requests up as
@@ -206,7 +217,7 @@ private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
     places.send(true)
   }
   let exits: Channel[Exited[Int]] = channel(most)
-  spawn mind(l, control, leaving, places, exits, s.send_time)
+  spawn mind(l, control, leaving, places, exits)
   while true {
     let _ = places.receive()
     match c.accept() {
@@ -221,7 +232,7 @@ private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
 }
 
 // Gives places back, and says goodbye when the site closes.
-private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], exits: Channel[Exited[Int]], send_time: Int) {
+private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], exits: Channel[Exited[Int]]) {
   let over = l.conn.end_channel()
   let leave = leaving.channel()
   var ended = 0
@@ -258,8 +269,9 @@ private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], 
     }
   }
 
-  // The last answers get there first.
-  l.conn.settle(send_time) catch _ {}
+  // The last answers get there first: each has to be taken at some speed, and `stop` says
+  // how long all of it may take.
+  l.conn.settle(0) catch _ {}
   l.conn.close(codes.NO_ERROR, "")
 }
 
@@ -268,6 +280,7 @@ private fn give_back(l: Link, e: Exited[Int]?, places: Channel[Bool]) {
   match e {
     some(one) -> match one.how {
       Crashed(_) -> {
+        l.let_go(one.who)
         l.conn.stream(one.who).reset(codes.INTERNAL_ERROR) catch _ {}
         l.conn.stream(one.who).stop(codes.INTERNAL_ERROR) catch _ {}
       }
@@ -329,12 +342,19 @@ type Incoming {
 
   // The next piece, `none` at the end.
   fn read(self) -> Bytes?! {
-    self.flow.read(262_144, self.site.body_time)?
+    self.flow.read(262_144)?
   }
 
   // All of it, or a failure when it's more than `limit` bytes.
   fn read_all(self, limit: Int) -> Bytes! {
-    self.flow.read_all(limit, self.site.body_time)?
+    self.flow.read_all(limit)?
+  }
+
+  // For a body that stays open and brings something now and then: it may be as slow as it
+  // likes from now on, but each next part still has `body_time`. After a CONNECT that's how
+  // it is.
+  fn any_speed(self) {
+    self.flow.set_pace(self.flow.link.gives.of_any_speed())
   }
 
   // The headers after the body, once it was read to its end.
@@ -366,7 +386,7 @@ type Incoming {
   }
 
   fn write(self, data: Bytes) -> ! {
-    self.flow.write(data, self.site.send_time)?
+    self.flow.write(data)?
   }
 
   fn write_text(self, text: String) -> ! {
@@ -375,7 +395,7 @@ type Incoming {
 
   fn finish(self) -> ! {
     self.answered.set(2)
-    self.flow.stream.finish()?
+    self.flow.finish()?
   }
 
   // Ends the answer with headers that weren't known before: a checksum, how it went.
@@ -473,6 +493,9 @@ private fn answer_one(f: Flow, site: Site) -> ! {
   }
   urgent(f, asked)
   f.begin_body(asked.method == "CONNECT" ? -1 : asked.length)
+  if asked.method == "CONNECT" {
+    f.set_pace(f.link.gives.of_any_speed())
+  }
 
   match site.incoming {
     some(run) -> {
@@ -493,7 +516,7 @@ private fn answer_one(f: Flow, site: Site) -> ! {
       run(r)
       match answered.get() {
         0 -> refuse(f, site, 500)?
-        1 -> f.stream.finish()?
+        1 -> f.finish()?
         _ -> {}
       }
       // What wasn't read isn't wanted.
@@ -518,12 +541,15 @@ private fn handle(f: Flow, asked: Asked, site: Site, handler: fn(http.Request) -
       f.write_head(fields.write_answer(100, [])?, nothing(), false)?
     }
   }
-  let body = f.read_all(site.max_body, site.body_time) catch e {
+  let body = f.read_all(site.max_body) catch e {
     if e.fields.has("too_large") {
       return refuse(f, site, 413)
     }
     if e.fields.has("timeout") {
       return refuse(f, site, 408)
+    }
+    if e.fields.has("no_room") {
+      return refuse(f, site, 503)
     }
     return e
   }
@@ -533,7 +559,8 @@ private fn handle(f: Flow, asked: Asked, site: Site, handler: fn(http.Request) -
 
 // An answer that says only what was wrong. The rest of the request isn't wanted.
 private fn refuse(f: Flow, site: Site, code: Int) -> ! {
-  respond(f, site, "", http.text("{code} {http.reason(code)}\n").status(code))?
+  let said = http.text("{code} {http.reason(code)}\n").status(code)
+  respond(f, site, "", code == 503 ? said.with_header("Retry-After", "1") : said)?
   f.stream.stop(codes.NO_ERROR)?
 }
 
@@ -577,11 +604,11 @@ private fn respond(f: Flow, site: Site, method: String, r: http.Response) -> ! {
       if method != "HEAD" {
         run(http.Stream(
           conn: f.stream.id,
-          put: fn(_id: Int, text: String) -> Bool { put(f, text, site.send_time) },
+          put: fn(_id: Int, text: String) -> Bool { put(f, text) },
           gone: fn(_id: Int) -> Bool { is_gone(f) },
           chunked: false,
         ))
-        f.stream.finish()?
+        f.finish()?
       }
       return
     }
@@ -603,8 +630,8 @@ private fn clean(text: String) -> String {
   text.replace("\r", " ").replace("\n", " ").replace("\0", " ")
 }
 
-private fn put(f: Flow, text: String, ms: Int) -> Bool {
-  match f.write(text.to_bytes(), ms) {
+private fn put(f: Flow, text: String) -> Bool {
+  match f.write(text.to_bytes()) {
     ok -> true
     err(_) -> false
   }

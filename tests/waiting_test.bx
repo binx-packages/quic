@@ -198,3 +198,26 @@ fn test_an_answer_in_the_same_moment_as_the_end() -> ! {
     err(e) -> assert(e.message.contains("nothing arrived"), e.message)
   }
 }
+
+// Two processes that write to the same stream both go on once there's room.
+fn test_two_writers_of_one_stream() -> ! {
+  let p = pair(21_209, quic.Settings(stream_window: 20_000, max_stream_window: 20_000), quic.Settings(send_buffer: 30_000))
+  let s = p.here.open()
+  s.write("x".to_bytes())
+  let t = p.there.accept() ?? panic("no stream")
+  let big = "x".repeat(50_000).to_bytes()
+  let one = soon(fn() => s.write_within(big, 3_000))
+  let two = soon(fn() => s.write_within(big, 3_000))
+  time.sleep(50)
+  assert_eq(t.read_exact(100_001).len(), 100_001)
+  assert_eq(one.receive() ?? "", "ok")
+  assert_eq(two.receive() ?? "", "ok")
+
+  // And both hear that nobody wants it any more, or that it took too long.
+  let three = soon(fn() => s.write_within(big, 100))
+  let four = soon(fn() => s.write_within(big, 3_000))
+  assert_eq(three.receive() ?? "", "writing to stream 0 took too long")
+  t.stop(7)
+  assert((four.receive() ?? "").contains("7"))
+  finish(p)
+}

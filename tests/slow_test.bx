@@ -1,0 +1,489 @@
+/*
+  tests/slow_test.bx: another side that moves a byte now and then to keep its place, or
+  nothing at all while it says that it's still there; and one that is slow but honest.
+*/
+
+import endpoint.pace
+import h3.codes
+import h3.flow
+import h3.frames.{Terms}
+import h3.qpack.{Field}
+import http
+import quic
+import shared
+import tests.kit.{Papers}
+import time
+import transport.connection
+import wire.hex.{unhex}
+
+private fn local() -> quic.Place {
+  quic.Place(address: "127.0.0.1")
+}
+
+private type Stage {
+  papers: Papers
+  site: quic.OpenSite
+
+  // A client that writes its bytes by hand, and lets `window` bytes of each answer come.
+  fn client(self, window: Int) -> quic.Conn! {
+    var c = quic.Client(protocols: ["h3"], roots: [self.papers.root], name: "shop.example")
+    c.settings.stream_window = window
+    c.settings.max_stream_window = window
+    c.settings.keep_alive = 100
+    quic.connect("127.0.0.1", self.site.port, c)?
+  }
+}
+
+private fn stage(s: quic.Site) -> Stage! {
+  let p = kit.papers()
+  Stage(p, quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), s)?)
+}
+
+private fn asked(method: String, more: List[Field]) -> Bytes {
+  var all = [Field(":method", method), Field(":scheme", "https"), Field(":authority", "shop.example"), Field(":path", "/")]
+  all.append(more)
+  frames.frame(frames.HEADERS, qpack.write_alone(all))
+}
+
+private fn big(size: Int) -> fn(http.Request) -> http.Response {
+  let text = "0123456789".repeat(size / 10)
+  fn(_r: http.Request) => http.text(text)
+}
+
+private fn length_of(r: http.Request) -> http.Response {
+  http.text("{r.body.len()} bytes")
+}
+
+// How an answer went on: what came, and whether the server gave it up.
+private type Taken {
+  bytes: Int
+  cut: Bool
+}
+
+// Takes `each` bytes every 50 milliseconds, for `ms` milliseconds at most.
+private fn take_slowly(s: quic.Stream, each: Int, ms: Int) -> Taken {
+  let until = time.now_ms() + ms
+  var got = 0
+  while time.now_ms() < until {
+    time.sleep(50)
+    if each > 0 {
+      let piece = s.read_most(each) catch _ { return Taken(got, true) }
+      match piece {
+        some(data) -> got += data.len()
+        none -> return Taken(got, false)
+      }
+    }
+  }
+  // What is still there is taken at once: it was either cut, or goes on.
+  while true {
+    let piece = s.read_within(300) catch e { return Taken(got, not quic.timed_out(e)) }
+    match piece {
+      some(data) -> got += data.len()
+      none -> return Taken(got, false)
+    }
+  }
+}
+
+// ================================================================ requests
+
+fn test_a_head_that_drips() -> ! {
+  let there = stage(quic.Site(length_of, head_time: 500))
+  let s = there.client(100_000)?.open()
+  let head = asked("GET", [Field("x-long", "v".repeat(500))])
+  let begun = time.now_ms()
+  var i = 0
+  while i < head.len() and time.now_ms() - begun < 3_000 {
+    s.write(head.slice(i, i + 1)) catch _ { break }
+    i += 1
+    time.sleep(50)
+  }
+  assert(time.now_ms() - begun < 2_000, "it kept its place for {time.now_ms() - begun} ms")
+  there.site.stop(0)
+}
+
+fn test_a_body_that_drips() -> ! {
+  let there = stage(quic.Site(length_of, body_time: 500))
+  let s = there.client(100_000)?.open()
+  s.write(asked("POST", [Field("content-length", "10000")]))
+  let begun = time.now_ms()
+  while time.now_ms() - begun < 3_000 {
+    s.write(unhex("00 01 61")) catch _ { break }
+    match s.look(1, 1) {
+      ok(_) -> break
+      err(_) -> {}
+    }
+    time.sleep(50)
+  }
+  assert(time.now_ms() - begun < 2_000, "it kept its place for {time.now_ms() - begun} ms")
+  assert(s.read_all_within(10_000, 1_000)?.to_string_lossy().contains("408"))
+  there.site.stop(0)
+}
+
+// ================================================================ answers
+
+private fn unread(size: Int) -> Taken! {
+  let there = stage(quic.Site(big(size), send_time: 500))
+  let c = there.client(10_000)
+  let s = c.open()
+  s.write_last(asked("GET", []))
+  let how = take_slowly(s, 0, 2_000)
+  assert(c.is_open(), "it's never idle")
+  there.site.stop(0)
+  how
+}
+
+fn test_a_large_answer_that_nobody_takes() -> ! {
+  let how = unread(3_000_000)
+  assert(how.cut, "all {how.bytes} bytes were still there")
+}
+
+// It fits into what waits to be sent: the handler's process is long gone.
+fn test_a_small_answer_that_nobody_takes() -> ! {
+  let how = unread(30_000)
+  assert(how.cut, "all {how.bytes} bytes were still there")
+}
+
+fn test_an_answer_that_is_taken_by_drops() -> ! {
+  let there = stage(quic.Site(big(100_000), send_time: 500))
+  let s = there.client(1_000)?.open()
+  s.write_last(asked("GET", []))
+  let how = take_slowly(s, 5, 3_000)
+  assert(how.cut, "it went on, with {how.bytes} bytes")
+  there.site.stop(0)
+}
+
+// Slow, but it goes on: the whole of it takes much longer than `send_time`.
+fn test_a_slow_line_gets_a_large_answer_whole() -> ! {
+  let there = stage(quic.Site(incoming: fn(r: quic.Incoming) {
+    r.start(200, []) catch _ {}
+    r.write("0123456789".repeat(200_000).to_bytes()) catch e { print("write: {e.message}") }
+  }, send_time: 300))
+  let s = there.client(50_000)?.open()
+  s.write_last(asked("GET", []))
+  let begun = time.now_ms()
+  let how = take_slowly(s, 40_000, 20_000)
+  assert(not how.cut, "cut after {how.bytes} bytes and {time.now_ms() - begun} ms")
+  assert(how.bytes > 2_000_000 and time.now_ms() - begun > 1_500, "{how.bytes} bytes")
+  there.site.stop(0)
+}
+
+// ================================================================ a client's side
+
+// A server that begins an answer, and then sends a byte now and then.
+private fn drip(p: Papers, port: Int) -> ! {
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1", port: port), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  let c = server.accept() ?? panic("nobody came")
+  let l = flow.link(c, Terms(), flow.Manners(), none)
+  let _ = l.begin()
+  let s = c.accept() ?? panic("nobody came")
+  s.write(frames.frame(frames.HEADERS, qpack.write_alone([Field(":status", "200"), Field("content-length", "10000")])))
+  for _ in 0..80 {
+    s.write(unhex("00 01 61")) catch _ { break }
+    time.sleep(50)
+  }
+  server.close(codes.NO_ERROR, "")
+}
+
+fn test_a_server_that_drips_its_answer() -> ! {
+  let p = kit.papers()
+  spawn drip(p, 21_410)
+  time.sleep(100)
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example"), body_time: 500))
+  let begun = time.now_ms()
+  match web.get("https://127.0.0.1:21410/") {
+    ok(r) -> assert(false, "{r.code}")
+    err(e) -> assert(quic.timed_out(e), "{e.message} after {time.now_ms() - begun} ms")
+  }
+  assert(time.now_ms() - begun < 2_000, "it waited {time.now_ms() - begun} ms")
+  web.close()
+}
+
+// ================================================================ what counts, and what doesn't
+
+fn test_the_pace() -> ! {
+  let p = pace.pace(60_000, 500, 7, true)
+  assert_eq(p.least, 30_000)
+  assert_eq(p.of_any_speed().least, 1)
+  assert_eq(p.of_any_speed().time, 60_000)
+  assert_eq(p.of_any_speed().code, 7)
+  assert_eq(pace.pace(100, 0, 0, false).least, 1) // any speed, but not silence
+  assert_eq(pace.pace(100, -5, 0, false).least, 1)
+  assert_eq(pace.pace(-1, 500, 0, false).time, 0)
+  let most = 0x7FFF_FFFF_FFFF_FFFF
+  assert(pace.pace(60_000, most, 0, false).least > 1_000_000_000_000)
+  assert(pace.pace(most, 500, 0, false).least > 1_000_000_000_000)
+}
+
+// The time of the handler isn't the client's: neither while it works before it reads, nor
+// before it writes.
+fn test_a_handler_that_takes_its_time() -> ! {
+  let there = stage(quic.Site(incoming: fn(r: quic.Incoming) {
+    slow_handler(r) catch e { print("handler: {e.message}") }
+  }, body_time: 200, send_time: 200))
+  let s = there.client(1_000_000)?.open()
+  s.write(asked("POST", []))
+  for _ in 0..3 {
+    s.write(unhex("00 01 61"))
+    time.sleep(150)
+  }
+  s.write(unhex("00 01 61"))
+  s.finish()
+  let all = s.read_all_within(5_000_000, 20_000)?
+  assert(all.len() > 4_500_000, "{all.len()}")
+  there.site.stop(0)
+}
+
+private fn slow_handler(r: quic.Incoming) -> ! {
+  r.any_speed()
+  let _ = r.read()?
+  // Longer than both limits.
+  time.sleep(500)
+  r.any_speed()
+  assert_eq(r.read_all(10)?.len(), 3)
+  r.start(200, [])?
+  for _ in 0..3 {
+    r.write("x".repeat(1_500_000).to_bytes())?
+    time.sleep(300)
+  }
+}
+
+// A body that brings something now and then is allowed when the handler says so, and after
+// a CONNECT. Silence never is.
+fn test_a_body_of_any_speed() -> ! {
+  let there = stage(quic.Site(incoming: fn(r: quic.Incoming) {
+    if r.method == "POST" and (r.header("x-open") ?? "") != "" {
+      r.any_speed()
+    }
+    var got = 0
+    while true {
+      let piece = r.read() catch e {
+        r.answer(http.text("{got}, then {quic.timed_out(e)}")) catch _ {}
+        return
+      }
+      match piece {
+        some(data) -> got += data.len()
+        none -> break
+      }
+    }
+    r.answer(http.text("all {got}")) catch _ {}
+  }, body_time: 300))
+  let c = there.client(100_000)
+  let connect = frames.frame(frames.HEADERS, qpack.write_alone([Field(":method", "CONNECT"), Field(":authority", "a:1")]))
+  assert(now_and_then(c, asked("POST", [Field("x-open", "1")]), 8, true)?.contains("all 8"))
+  assert(now_and_then(c, connect, 8, true)?.contains("all 8"))
+  assert(now_and_then(c, asked("POST", [Field("x-open", "1")]), 3, false)?.contains("3, then true"))
+  assert(now_and_then(c, asked("POST", []), 8, true)?.contains(", then true"))
+  there.site.stop(0)
+}
+
+// A byte every 100 milliseconds; gives the answer's text.
+private fn now_and_then(c: quic.Conn, head: Bytes, times: Int, ends: Bool) -> String! {
+  let s = c.open()
+  s.write(head)
+  for _ in 0..times {
+    s.write(unhex("00 01 61")) catch _ { break }
+    time.sleep(100)
+  }
+  if ends {
+    s.finish()
+  }
+  s.read_all_within(10_000, 2_000)?.to_string_lossy()
+}
+
+// ================================================================ streams that share a line
+
+fn test_a_stream_that_waits_for_others_isn_t_slow() -> ! {
+  let there = stage(quic.Site(big(150_000), send_time: 300))
+  var how = quic.Client(protocols: ["h3"], roots: [there.papers.root], name: "shop.example")
+  how.settings.window = 20_000
+  how.settings.max_window = 20_000
+  let c = quic.connect("127.0.0.1", there.site.port, how)
+  let first = c.open()
+  first.write_last(asked("GET", [Field("priority", "u=0")]))
+  let second = c.open()
+  second.write_last(asked("GET", [Field("priority", "u=7")]))
+
+  // All of the line is for the first one for about two seconds.
+  let one = take_slowly(first, 4_000, 20_000)
+  assert(not one.cut and one.bytes > 150_000, "{one.bytes}")
+  let two = take_slowly(second, 100_000, 5_000)
+  assert(not two.cut and two.bytes > 150_000, "{two.bytes}")
+  there.site.stop(0)
+}
+
+fn test_a_stream_that_isn_t_let_in_is_slow() -> ! {
+  let there = stage(quic.Site(big(50_000), send_time: 300))
+  let c = there.client(2_000)
+  let first = c.open()
+  first.write_last(asked("GET", []))
+  let second = c.open()
+  second.write_last(asked("GET", []))
+  let one = take_slowly(first, 1_000, 20_000)
+  assert(not one.cut and one.bytes > 50_000, "{one.bytes}")
+  assert(take_slowly(second, 0, 0).cut, "nobody read it")
+  there.site.stop(0)
+}
+
+fn test_uploads_that_share_a_line() -> ! {
+  let there = stage(quic.Site(length_of, body_time: 300))
+  let c = there.client(100_000)
+  let first = c.open()
+  first.write(asked("POST", []))
+  let second = c.open()
+  second.write(asked("POST", []))
+  for _ in 0..50 {
+    first.write(unhex("00 32") + "0123456789".repeat(5).to_bytes())
+    time.sleep(20)
+  }
+  second.write_last(unhex("00 01 61"))
+  assert(second.read_all_within(1_000, 2_000)?.to_string_lossy().contains("1 bytes"))
+
+  // Now nothing moves any more, on any of them.
+  assert(first.read_all_within(1_000, 2_000)?.to_string_lossy().contains("408"))
+  there.site.stop(0)
+}
+
+// Many short waits are one long one: a small buffer doesn't make drops enough.
+fn test_a_small_buffer_and_drops() -> ! {
+  let p = kit.papers()
+  let result: Channel[Bool] = channel(1)
+  var server = quic.Server(identities: [p.server(["shop.example"])?])
+  server.settings.send_buffer = 100
+  let there = Stage(p, quic.site_at(local(), server, quic.Site(incoming: fn(r: quic.Incoming) {
+    r.start(200, []) catch _ {}
+    var all = true
+    for _ in 0..200 {
+      r.write("0123456789".to_bytes()) catch _ { all = false }
+    }
+    result.send(all)
+  }, send_time: 500))?)
+  let s = there.client(100)?.open()
+  s.write_last(asked("GET", []))
+  let how = take_slowly(s, 15, 4_000)
+  assert(how.cut, "it went on, with {how.bytes} bytes")
+  assert_eq(result.receive() ?? true, false)
+  there.site.stop(0)
+}
+
+// What a handler writes after its client was given up doesn't make the answer look whole.
+fn test_a_stream_that_nobody_takes() -> ! {
+  let there = stage(quic.Site(fn(_r: http.Request) => http.stream("text/plain", fn(s: http.Stream) {
+    for _ in 0..30 {
+      let _ = s.write("0123456789".repeat(10_000))
+    }
+  }), send_time: 300))
+  let s = there.client(10_000)?.open()
+  s.write_last(asked("GET", []))
+  let how = take_slowly(s, 0, 1_500)
+  assert(how.cut, "all {how.bytes} bytes were still there")
+  there.site.stop(0)
+}
+
+// Headers that go with a table wait for one process: a client that never takes what the
+// server says about its table can't stop it.
+fn test_a_table_that_nobody_takes() -> ! {
+  let p = kit.papers()
+  var server = quic.Server(identities: [p.server(["shop.example"])?])
+  server.settings.send_buffer = 100
+  let count = shared.number(0)
+  let there = Stage(p, quic.site_at(local(), server, quic.Site(fn(_r: http.Request) {
+    let i = count.add(1)
+    http.text("").with_header("x-name-{i}", "some value {i}")
+  }, compress: true, send_time: 300))?)
+  let c = there.client(100)
+  let control = c.open_one_way()
+  control.write(unhex("00") + frames.write_terms(Terms(table: 4_096, blocked: 100), 0))
+  time.sleep(100)
+  for _ in 0..30 {
+    let s = c.open() catch _ { break }
+    s.write_last(asked("GET", [])) catch _ { break }
+    let _ = s.read_all_within(10_000, 100) catch _ { continue }
+  }
+  assert((c.wait_closed_within(2_000) ?? panic("it still waits")).code > 0)
+  there.site.stop(0)
+}
+
+// ================================================================ honest readers
+
+/*
+  Steady, faster than `slowest`, but slow enough that the buffer on the server's side needs
+  several times `send_time` until it has room again: what the reader has is what counts.
+*/
+fn test_a_steady_reader_gets_everything() -> ! {
+  let there = stage(quic.Site(incoming: fn(r: quic.Incoming) {
+    r.start(200, []) catch _ {}
+    r.write("0123456789".repeat(130_000).to_bytes()) catch e { print("write: {e.message}") }
+  }, send_time: 400, slowest: 100_000))
+  let s = there.client(20_000)?.open()
+  s.write_last(asked("GET", []))
+  let begun = time.now_ms()
+  // 200 KB a second: the 524 KB that make room take 2.6 seconds.
+  let how = take_slowly(s, 10_000, 30_000)
+  assert(not how.cut, "cut after {how.bytes} bytes and {time.now_ms() - begun} ms")
+  assert(how.bytes > 1_300_000 and time.now_ms() - begun > 4_000, "{how.bytes} bytes")
+  there.site.stop(0)
+}
+
+// The same with half of the speed that is asked for.
+fn test_a_steady_reader_that_is_too_slow() -> ! {
+  let there = stage(quic.Site(big(1_300_000), send_time: 400, slowest: 100_000))
+  let s = there.client(20_000)?.open()
+  s.write_last(asked("GET", []))
+  let how = take_slowly(s, 2_000, 5_000)
+  assert(how.cut and how.bytes < 200_000, "it went on, with {how.bytes} bytes")
+  there.site.stop(0)
+}
+
+// With `slowest` 0 any speed is fine, and silence still isn't.
+fn test_any_speed_but_no_silence() -> ! {
+  let there = stage(quic.Site(big(3_000), send_time: 300, slowest: 0))
+  let c = there.client(100)
+  let s = c.open()
+  s.write_last(asked("GET", []))
+  let slow = take_slowly(s, 30, 1_500)
+  assert(not slow.cut and slow.bytes > 3_000, "{slow.bytes}")
+  let t = c.open()
+  t.write_last(asked("GET", []))
+  assert(take_slowly(t, 0, 1_000).cut, "silence")
+  there.site.stop(0)
+}
+
+// Whoever has enough to read says nothing for a while: the connection isn't idle for that.
+fn test_a_reader_who_is_quiet_isn_t_gone() -> ! {
+  let p = kit.papers()
+  var server = quic.Server(identities: [p.server(["shop.example"])?])
+  server.settings.idle_timeout = 400
+  let there = Stage(p, quic.site_at(local(), server, quic.Site(big(30_000), send_time: 5_000))?)
+  var how = quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example")
+  how.settings.stream_window = 10_000
+  how.settings.max_stream_window = 10_000
+  let c = quic.connect("127.0.0.1", there.site.port, how)
+  let s = c.open()
+  s.write_last(asked("GET", []))
+  let all = take_slowly(s, 0, 1_500)
+  assert(not all.cut and all.bytes > 30_000, "{all.bytes}")
+
+  // Once nobody waits for it any more, it is idle.
+  let end = c.wait_closed_within(3_000) ?? panic("it's still open")
+  assert_eq(end.cause, connection.TimedOut)
+  there.site.stop(0)
+}
+
+// A site that closes waits for whoever still takes the last answer, as long as `stop` says.
+fn test_a_site_that_closes_and_a_steady_reader() -> ! {
+  let there = stage(quic.Site(big(300_000), send_time: 300))
+  let s = there.client(20_000)?.open()
+  s.write_last(asked("GET", []))
+  time.sleep(100)
+  let over: Channel[Bool] = channel(1)
+  spawn stop(there.site, over)
+  let how = take_slowly(s, 10_000, 20_000)
+  assert(over.receive() ?? false, "it ended in time")
+  // All of it got there; what the reader didn't take before the end went with the connection.
+  assert(how.bytes > 270_000, "{how.bytes} bytes")
+}
+
+private fn stop(site: quic.OpenSite, over: Channel[Bool]) {
+  let all = site.stop(20)
+  over.send(all)
+}

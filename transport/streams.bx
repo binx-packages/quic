@@ -9,6 +9,10 @@ import transport.outgoing.{Outgoing}
 import wire.codes.{FLOW_CONTROL_ERROR, STREAM_LIMIT_ERROR, STREAM_STATE_ERROR, broken}
 import wire.frames
 
+// A program that reads slowly takes long to make room for much. After so many microseconds
+// the other side hears of any room, or it would think that nobody reads here.
+let SLOWLY = 1_000_000
+
 // Which part of a stream's life one direction is in.
 enum Course {
   Going
@@ -46,6 +50,8 @@ type Stream {
   window: Int = 0
   let_in: Int = 0
   told_at: Int = 0
+  // Since when the other side knows how much it may send, for a program that reads slowly.
+  known_at: Int = 0
   wants_data: Bool = false
   // The code of the other side's reset, how much of it still counts, and whether the
   // program knows.
@@ -448,15 +454,19 @@ extend Connection {
   // reads as fast as the window is told, the window grows.
   private var fn was_read(self, stream: Stream, size: Int, now: Int) {
     var s = stream
-    if s.got.size < 0 and s.let_in - s.got.read < s.window * 3 / 4 {
+    let slowly = s.known_at > 0 and now - s.known_at > SLOWLY
+    s.known_at = s.known_at == 0 or slowly ? now : s.known_at
+    let much = s.let_in - s.got.read < s.window * 3 / 4
+    if s.got.size < 0 and (much or slowly) {
       let round = 4 * self.path.smoothed
-      if s.told_at > 0 and now - s.told_at < round and s.window < self.settings.max_stream_window {
+      if much and s.told_at > 0 and now - s.told_at < round and s.window < self.settings.max_stream_window {
         s.window = s.window * 2 > self.settings.max_stream_window ? self.settings.max_stream_window : s.window * 2
         if self.in_window < s.window * 3 / 2 {
           self.widen(s.window * 3 / 2)
         }
       }
       s.told_at = now
+      s.known_at = now
       s.let_in = s.got.read + s.window
       self.controls.push(frames.MaxStreamData(s.id, s.let_in))
     }
@@ -471,11 +481,15 @@ extend Connection {
   // The same for the whole connection.
   var fn credit(self, size: Int, now: Int) {
     self.in_read += size
-    if self.in_most - self.in_read < self.in_window * 3 / 4 {
-      if self.in_told_at > 0 and now - self.in_told_at < 4 * self.path.smoothed {
+    let slowly = self.in_known_at > 0 and now - self.in_known_at > SLOWLY
+    self.in_known_at = self.in_known_at == 0 or slowly ? now : self.in_known_at
+    let much = self.in_most - self.in_read < self.in_window * 3 / 4
+    if much or slowly {
+      if much and self.in_told_at > 0 and now - self.in_told_at < 4 * self.path.smoothed {
         self.widen(self.in_window * 2)
       }
       self.in_told_at = now
+      self.in_known_at = now
       self.in_most = self.in_read + self.in_window
       self.controls.push(frames.MaxData(self.in_most))
     }
@@ -603,7 +617,9 @@ extend Connection {
       return
     }
     var s = self.lift(id)
+    let before = s.out.acked_to
     s.out.acked(from, to)
+    self.out_arrived += s.out.acked_to - before
     if s.wants_room and s.out.held() < self.settings.send_buffer / 2 {
       s.wants_room = false
       self.events.push(connection.Writable(id))

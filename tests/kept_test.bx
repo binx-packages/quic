@@ -1,0 +1,163 @@
+/*
+  tests/kept_test.bx: how many bodies one connection may have in memory at once.
+*/
+
+import h3.codes
+import http
+import quic
+import tests.kit
+import time
+
+private type Both {
+  site: quic.OpenSite
+  web: quic.OpenWeb
+  at: String
+
+  // The beginning of a request with a body of `size` bytes, or of any with -1.
+  fn begin(self, path: String, size: Int) -> quic.Exchange! {
+    let headers = size < 0 ? [] : [http.Header("content-length", "{size}")]
+    self.web.open(quic.Ask("POST", "{self.at}{path}", headers))
+  }
+
+  fn finish(self) {
+    self.web.close()
+    self.site.stop(0)
+  }
+}
+
+private fn open_both(s: quic.Site) -> Both! {
+  let p = kit.papers()
+  let site = quic.site_at(quic.Place(address: "127.0.0.1"), quic.Server(identities: [p.server(["shop.example"])?]), s)
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  Both(site, web, "https://127.0.0.1:{site.port}")
+}
+
+private fn count(r: http.Request) -> http.Response {
+  if r.path == "/crash" {
+    panic("on purpose")
+  }
+  http.text("{r.body.len()} bytes")
+}
+
+private fn text_of(x: quic.Exchange) -> String! {
+  let head = x.answer()?
+  let all = x.read_all(1_000)?
+  x.close()
+  "{head.code} {all.to_string_lossy().trim()}"
+}
+
+private fn say(size: Int) -> Bytes {
+  "a".repeat(size).to_bytes()
+}
+
+// Without a setting: a hundred requests that say they bring 16 MB each would be 1.6 GB.
+fn test_a_hundred_large_bodies() -> ! {
+  let b = open_both(quic.Site(count))
+  var all: List[quic.Exchange] = []
+  for _ in 0..10 {
+    let x = b.begin("/", 16_000_000)
+    x.write_text("a")
+    all.push(x)
+  }
+  var refused = 0
+  for x in all {
+    match x.stream().look(1, 2_000) {
+      ok(_) -> {
+        let head = x.answer()
+        assert_eq(head.code, 503)
+        assert_eq(head.headers.filter(fn(h) => h.name == "retry-after")[0].value, "1")
+        refused += 1
+      }
+      err(_) -> {}
+    }
+  }
+  assert_eq(refused, 8)
+  b.finish()
+}
+
+fn test_room_for_bodies() -> ! {
+  let b = open_both(quic.Site(count, max_body: 800, max_kept: 1_000))
+  // Lengths that nobody said are counted as they come.
+  let first = b.begin("/", -1)
+  first.write(say(700))
+  time.sleep(50)
+  let second = b.begin("/", -1)
+  second.write(say(200))
+  time.sleep(50)
+  second.write(say(200))
+  assert_eq(text_of(second)?, "503 503 Service Unavailable")
+  let third = b.begin("/", 301)
+  assert_eq(text_of(third)?, "503 503 Service Unavailable")
+  let fourth = b.begin("/", 300)
+  fourth.write(say(300))
+  fourth.finish()
+  assert_eq(text_of(fourth)?, "200 300 bytes")
+
+  // Its room is free again once it's answered, also when the handler crashed.
+  first.finish()
+  assert_eq(text_of(first)?, "200 700 bytes")
+  for _ in 0..5 {
+    let x = b.begin("/crash", 800)
+    x.write(say(800))
+    x.finish()
+    match x.answer() {
+      ok(a) -> assert(false, "{a.code}")
+      err(e) -> assert_eq(quic.app_code(e) ?? 0, codes.INTERNAL_ERROR)
+    }
+    time.sleep(20)
+  }
+  let last = b.begin("/", 800)
+  last.write(say(800))
+  last.finish()
+  assert_eq(text_of(last)?, "200 800 bytes")
+  b.finish()
+}
+
+// One of the largest size always fits, whatever the limit for all says; and 0 is any number.
+fn test_one_body_always_fits() -> ! {
+  let b = open_both(quic.Site(count, max_body: 5_000, max_kept: 1_000))
+  let x = b.begin("/", 5_000)
+  x.write(say(5_000))
+  x.finish()
+  assert_eq(text_of(x)?, "200 5000 bytes")
+  b.finish()
+
+  let c = open_both(quic.Site(count, max_body: 5_000, max_kept: 0))
+  var all: List[quic.Exchange] = []
+  for _ in 0..10 {
+    let y = c.begin("/", 5_000)
+    y.write(say(5_000))
+    all.push(y)
+  }
+  time.sleep(50)
+  for y in all {
+    y.finish()
+    assert_eq(text_of(y)?, "200 5000 bytes")
+  }
+  c.finish()
+}
+
+// Who reads in pieces and wants a whole body gets a failure, and says itself what to do.
+fn test_read_all_in_pieces() -> ! {
+  let b = open_both(quic.Site(incoming: fn(r: quic.Incoming) {
+    let body = r.read_all(900) catch e {
+      r.answer(http.text(e.message).status(503)) catch _ {}
+      return
+    }
+    r.answer(http.text("{body.len()} bytes")) catch _ {}
+  }, max_kept: 1_000))
+  let first = b.begin("/", 900)
+  first.write(say(100))
+  time.sleep(50)
+  assert_eq(text_of(b.begin("/", 200)?)?, "503 this connection has too many bodies in memory already")
+  assert_eq(text_of(b.begin("/", 901)?)?, "503 a body of more than 900 bytes")
+  first.write(say(800))
+  first.finish()
+  assert_eq(first.answer()?.code, 200)
+  assert_eq(first.read_all(100)?.to_string_lossy(), "900 bytes")
+  match first.read()? {
+    some(_) -> assert(false, "there's nothing after the end")
+    none -> {}
+  }
+  b.finish()
+}

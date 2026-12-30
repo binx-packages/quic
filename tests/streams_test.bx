@@ -378,3 +378,26 @@ fn test_when_everything_arrived() -> ! {
   l.run(100)
   assert(l.client.is_settled(), "now it did")
 }
+
+// A program that reads a little at a time makes room for much only after a while. The other
+// side hears of what there is once a second, or it would think that nobody reads.
+fn test_a_slow_reader_says_so() -> ! {
+  var s = line.sides()
+  s.server.stream_window = 100_000
+  s.server.window = 100_000
+  var l = line.open_line(s)
+  let id = l.client.open(1) ?? -1
+  let _ = l.client.write(id, "x".repeat(300_000).to_bytes())?
+  l.run(100)
+  var before = l.client.out_arrived
+  assert_eq(before, 100_000)
+  for _ in 0..4 {
+    for _ in 0..13 {
+      let _ = l.server.read(id, 100, l.now)
+      l.run(100)
+    }
+    let more = l.client.out_arrived
+    assert(more > before, "{more} bytes got there, and {before} had")
+    before = more
+  }
+}

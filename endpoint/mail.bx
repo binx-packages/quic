@@ -3,6 +3,7 @@
   came, and what the program wants from it.
 */
 
+import endpoint.pace.{Pace}
 import transport.connection.{Counters, End, Stage}
 import endpoint.socket.{Socket}
 import wire.packets.{Version}
@@ -15,6 +16,8 @@ type Piece {
   early: Bool
   // Where in the stream they begin.
   at: Int = 0
+  // Bytes that had come by then, on all streams of the connection together.
+  came_on_all: Int = 0
 }
 
 // How to read: the next bytes, those that are there in any order, or without taking them.
@@ -36,6 +39,8 @@ type StreamReport {
   size: Int
   urgency: Int
   takes_turns: Bool
+  // Bytes that came on all streams of its connection together.
+  came_on_all: Int
 }
 
 // How a connection is doing.
@@ -82,7 +87,8 @@ enum Mail {
   OpenStream(kind: Int, until: Int, reply: Channel[Int!])
   // The next stream that the other side opens, `none` at the end of the connection.
   NextStream(kind: Int, until: Int, reply: Channel[Int?!])
-  Write(id: Int, data: Bytes, last: Bool, until: Int, reply: Channel[Int!])
+  // `pace`: how fast the other side has to take it, or the stream is given up.
+  Write(id: Int, data: Bytes, last: Bool, until: Int, pace: Pace, reply: Channel[Int!])
   // Only as much as there is room for: how many bytes were taken.
   TryWrite(id: Int, data: Bytes, reply: Channel[Int!])
   // How much `write` may take before it waits, from now on.
@@ -95,7 +101,7 @@ enum Mail {
   Settle(until: Int, reply: Channel[Int!])
   // The code with which the other side said that it wants no more of a stream.
   WhyStopped(id: Int, reply: Channel[Int?!])
-  FinishStream(id: Int)
+  FinishStream(id: Int, pace: Pace)
   ResetStream(id: Int, code: Int, keep: Int)
   StopStream(id: Int, code: Int)
   Prioritize(id: Int, urgency: Int, takes_turns: Bool)

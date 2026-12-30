@@ -133,6 +133,7 @@ fn receive(r: quic.Incoming) -> ! {
 | `protocol` | For a CONNECT: what is spoken from now on. Needs `connect: true` in `Site`. |
 | `send_message(data)`, `receive_message(ms)` | Datagrams that belong to the request (RFC 9297). Need `datagrams: true`. |
 | `send_capsule(capsule)`, `receive_capsule(most)` | Messages inside the body, for protocols that use them. |
+| `any_speed()` | The body may be as slow as it likes from now on: for one that stays open and brings something now and then. |
 | `give_up(code)`, `stream()`, `connection()` | Ends it, and what is below. |
 
 | Setting of `Site` | |
@@ -142,7 +143,7 @@ fn receive(r: quic.Incoming) -> ! {
 | `datagrams` | Datagrams with requests. |
 | `compress` | Remembers headers that are sent often: fewer bytes, a little more time. |
 | `more_terms`, `other_streams` | Settings and streams that an extension of HTTP/3 brings along. |
-| The [limits](#limits) | `max_head`, `max_body`, `head_time`, `body_time`, `send_time`, `table`, `blocked`. |
+| The [limits](#limits) | `max_head`, `max_body`, `max_kept`, `head_time`, `body_time`, `send_time`, `slowest`, `table`, `blocked`. |
 
 ## Asking with HTTP/3
 
@@ -180,7 +181,7 @@ print(x.read_all(1_000)?.to_string_lossy())
 | `redirects` | How often an answer may send it elsewhere. `authorization` and `cookie` stay with the server they were meant for. | 5 |
 | `max_servers` | Connections that are kept. | 100 |
 | `datagrams`, `compress`, `more_terms`, `other_streams` | As in `Site`. | |
-| The [limits](#limits) | `max_head`, `max_body`, `answer_time`, `body_time`, `send_time`, `table`, `blocked`. | |
+| The [limits](#limits) | `max_head`, `max_body`, `answer_time`, `body_time`, `send_time`, `slowest`, `table`, `blocked`. | |
 
 A request is sent a second time by itself only when the server says that it never looked at it, or when a kept connection turned out to be gone and the method changes nothing (GET, HEAD, OPTIONS).
 
@@ -288,9 +289,21 @@ A connection carries many streams. Each is in order by itself, and none waits fo
 | `read_any(most, ms)` | Bytes as soon as they arrive, also when some before them are missing: a `Piece` whose `at` says where they belong. |
 | `read_piece(most, ms)` | A `Piece`: `data`, `at`, and whether it came `early`. |
 | `stop(code)` | The rest isn't wanted. |
-| `report()` | `written`, `arrived`, `came`, `read`, `size` (-1 while unknown), `urgency`, `takes_turns`. |
+| `report()` | `written`, `arrived`, `came`, `read`, `size` (-1 while unknown), `urgency`, `takes_turns`, and `came_on_all`: what came on all streams of the connection. |
 
-**Always give a limit and a time** when you read from strangers: `read_all_within(limit, ms)`. Somebody who sends one byte a minute keeps the connection alive, and only you know how long is too long.
+### Streams and slow strangers
+
+**A stream has no limit of its own for somebody who is slow.** The package can't know whether your protocol sends a film or one word an hour, so nothing here is decided for you. (HTTP/3 has [such limits](#slow-clients).) `idle_timeout` doesn't help: a program that says "I'm still here" every few seconds is never idle. For strangers, your program has to do this itself:
+
+- **Reading:** `read_all_within(limit, ms)`, never `read_all` or `read` without a time. Its time is for the whole. The time of `read_within(ms)` is only for the next bytes, and one byte is enough for it: in a loop, also count what came, and end the stream when it's too little.
+- **Writing:** `write_within(data, ms)`, never `write`, which waits for ever once `send_buffer` is full. It fails when there's no room in time, though some of the bytes may have left.
+- **At the end:** `write_last` and `finish` don't wait. What is still to be sent stays in memory until the other side takes it or the connection ends. Call `arrived_within(ms)`, and `reset(code)` when that fails.
+- **For a large answer on a slow line,** compare `report().arrived` every now and then: as long as it grows fast enough, all is well.
+
+```
+stream.write_last(answer)
+stream.arrived_within(30_000) catch _ { stream.reset(1) }
+```
 
 ## Messages that may get lost
 
@@ -383,7 +396,7 @@ quic.Server(max_connections: 50_000, per_visitor: 1_000, settings: quic.Settings
 | `max_connections` | 10,000 | Each takes memory. Raise it with the memory that you have. |
 | `max_handshakes` | 1,000 | A handshake costs a signature. More than this at once is a flood, or a very large server. |
 | `retry_after` | 100 | From so many unfinished handshakes on, everybody first proves its address, which costs an honest client one round trip and stops made-up addresses. 0: always. |
-| `per_visitor` | 100 | Connections from one address (for IPv6 a /64, which is one customer). Raise it when many people come through one address, as from an office. 0: any number. |
+| `per_visitor` | 100 | Connections from one address (for IPv6 a /64, which is one customer). Raise it when many people come through one address, as from an office. 0: any number. Some IPv6 customers have a /48, which is 65,536 of those networks: all of them together have the places of four visitors, but at most half of `max_connections`, and never less than one visitor. |
 | `private_addresses` | `false` | Whether that also counts for addresses such as 10.x and 127.x. Turn it on when strangers can come from there. A balancer that hides addresses needs a higher `per_visitor`. |
 | `max_waiting` | 128 | Connections that wait for `accept`. |
 | `max_early`, `early_window` | 100,000 bytes, 10 s | Early data before anybody is known, and how old it may be. |
@@ -396,7 +409,7 @@ quic.Server(max_connections: 50_000, per_visitor: 1_000, settings: quic.Settings
 | `max_streams`, `max_one_way_streams` | 100 each | Work at the same time for one client. |
 | `stream_window`, `max_stream_window` | 512 KB, 6 MB | Bytes of a stream that wait to be read. It begins with the first and grows only while the program reads fast. |
 | `window`, `max_window` | 768 KB, 15 MB | The same for a connection: the most memory that a client can fill. Lower `max_window` for many clients in little memory; raise both for fast lines over long distances. |
-| `send_buffer` | 1 MB | What `write` takes for a stream before it waits. |
+| `send_buffer` | 1 MB | What `write` takes for a stream before it waits. A client that takes nothing can make a server hold this for each of its streams: with 100, about 125 MB, until `send_time` is over. Lower it, or `max_streams`, for many clients in little memory. |
 | `max_holes` | 1,000 | Pieces of a stream that arrive before the ones in front of them: many tiny ones would cost much more than their bytes. |
 | `max_handshake` | 64 KB | One message of the handshake. Only a very long chain of certificates needs more. |
 | `max_ids` | 8 | Ids that the other side has ready. |
@@ -406,8 +419,39 @@ quic.Server(max_connections: 50_000, per_visitor: 1_000, settings: quic.Settings
 |---|---|---|
 | `max_head` | 64 KB (256 KB) | Headers. More is a 431. |
 | `max_body` | 16 MB (64 MB) | A body that is kept in memory, unpacked too. More is a 413. Large uploads belong to `incoming`, which keeps nothing. |
-| `head_time`, `body_time`, `send_time` | 10 s, 60 s, 60 s | Somebody who sends or takes a byte now and then. For each next part, not for the whole. `Web` has `answer_time`, 60 s. |
+| `max_kept` | 32 MB (none) | The bodies that one connection has in memory at once, for `handler` and `read_all`, until each request is answered. Without it, 100 requests at once with 16 MB each would be 1.6 GB, from one connection. See [Memory](#memory-of-bodies). |
+| `head_time` | 10 s | All headers of a request. `Web` has `answer_time`, 60 s, for all headers of an answer. |
+| `body_time`, `send_time` | 60 s each | Waiting for the next part of a body, and for the other side to take the next part of what it's sent. |
+| `slowest` | 500 | Bytes a second that have to move during those times. See [Slow clients](#slow-clients). |
 | `table`, `blocked` | 4,096 bytes, 16 | Headers that a client makes the server remember, and requests that wait for them. |
+
+### Slow clients
+
+A client that moves one byte now and then only wants to keep its place, and the answer in the server's memory. So time alone isn't the limit: **while the server waits for a client, each stretch of `body_time` or `send_time` has to move at least `slowest` bytes a second, or the rest.** With the usual numbers that's 30 KB in each minute.
+
+- What counts is what the client really has: the bytes that it confirmed, not those that were only handed to a buffer.
+- It's looked at when a stretch is over. Then a new one begins, and nothing is carried over to it. Whoever goes silent is out after one to two of them.
+- A large answer may take hours, as long as it moves.
+- The time that your handler works, sleeps or asks a database doesn't count.
+- All requests of a connection share its line. One that has to wait for the others isn't slow, as long as the connection moves enough. An answer that the client doesn't let in counts by itself.
+- Whoever is too slow with a body gets a 408, and `read` fails. An answer that isn't taken is cut, so that it never looks complete, and `write` fails. Only that request ends, not the connection.
+
+| You have | Change |
+|---|---|
+| Clients on very slow lines | A lower `slowest`. 0 is any speed: only silence for a whole stretch ends it. |
+| A body that stays open and brings something now and then | `r.any_speed()` in its handler. After a CONNECT that's how it is anyway: there, only `body_time` counts. |
+| Clients that play what they get, and have minutes of it in store | A longer `send_time`. A client tells the server that it has room again only after it has read a good part of its window, a quarter of it or a half. Until then it looks as if it took nothing. |
+| Large answers, and little memory | `incoming` or `http.stream`, which write in pieces. |
+
+`receive_capsule`, `receive_message(0)` and what you do with `stream()` have no such limit: see [Streams and slow strangers](#streams-and-slow-strangers). `Web` has the same rule for servers, for a body that is read whole (`get`, `send`, `read_all`) and for a question that is sent. With `read()`, only silence counts, because an answer may be one that brings news now and then.
+
+### Memory of bodies
+
+A request that says its length gets its room before it has sent anything. One that doesn't is counted as it comes. Without room, the answer is a 503 with `Retry-After: 1`, and `read_all` fails. It's a clear "no" instead of a wait: bodies that wait half read would hold up the ones that everybody waits for. One body of `max_body` always fits, also when `max_kept` is less.
+
+- **Raise it** when honest clients send many large files at once to plain handlers, or let `incoming` read those in pieces.
+- **Lower it** for many clients in little memory. The most for one visitor is `per_visitor` times `max_kept`: 3.2 GB with the usual numbers, for somebody who really sends that much. While a body is put together it can take up to three times its size for a moment.
+- **Your answers don't count.** What a handler returns is in memory until the client has it. Large ones belong to `incoming` or `http.stream`.
 
 These have no setting, because the protocol fixes them or nobody honest comes near: before an address is proven, a server sends at most three times what came from there; a connection keeps at most 256 packets that it had no time for; packets with more than 64 gaps between them aren't all remembered; at most 4 ways to the other side are tried at once.
 

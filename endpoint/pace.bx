@@ -1,0 +1,60 @@
+/*
+  endpoint/pace.bx: how fast the other side has to be while this one waits for it. A limit
+  for each next part alone lets somebody who moves a byte now and then keep its place, and
+  this side's memory, for as long as it likes.
+*/
+
+/*
+  Each stretch of `time` milliseconds of waiting has to move `least` bytes, or the rest.
+  That's looked at once, when the stretch is over: who takes much at a time and is quiet in
+  between isn't slow. Then a new one begins, and what was more than enough doesn't count
+  for it: a slow line gets a large answer whole, and drops are not enough. The time that
+  nobody waits doesn't count.
+*/
+type Pace {
+  // 0: for as long as it takes.
+  time: Int = 0
+  least: Int = 1
+  // With which code a stream is given up that is too slow.
+  code: Int = 0
+  // Whether the other side also has to take what is left once nothing more is written.
+  to_end: Bool = false
+
+  // Each next part has the whole time, however small it is.
+  fn of_any_speed(self) -> Pace {
+    Pace(self.time, 1, self.code, self.to_end)
+  }
+}
+
+// `slowest` bytes a second for stretches of `ms` milliseconds; 0 is any speed, but not
+// silence.
+fn pace(ms: Int, slowest: Int, code: Int, to_end: Bool) -> Pace {
+  let time = ms < 0 ? 0 : ms
+  // A setting that is absurdly large means "very much", and not something small.
+  let per_ms = slowest / 1_000 + 1
+  let least = time > 0 and per_ms > MUCH / time ? MUCH : slowest * time / 1_000
+  Pace(time, least < 1 ? 1 : least, code, to_end)
+}
+
+let MUCH = 0xFFFF_FFFF_FFFF
+
+/*
+  One stretch, for bytes that are counted from the beginning. All streams of a connection
+  share its line: one that has to wait for the others isn't slow, so what moved on all of
+  them counts too.
+*/
+type Stretch {
+  // Where the stream was when it began, and the whole connection.
+  from: Int
+  all: Int
+  // How long somebody waited since then.
+  waited: Int = 0
+
+  fn is_enough(self, p: Pace, now_at: Int) -> Bool {
+    now_at - self.from >= p.least
+  }
+
+  fn is_enough_of_all(self, p: Pace, all: Int) -> Bool {
+    all - self.all >= p.least
+  }
+}

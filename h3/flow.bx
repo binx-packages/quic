@@ -4,8 +4,9 @@
 */
 
 import crypto
-import endpoint.conn.{Conn, Stream}
+import endpoint.conn.{Conn, Stream, finish_at, write_at}
 import endpoint.errors.{too_late}
+import endpoint.pace.{Pace}
 import h3.coder.{Coder, Note}
 import h3.codes.{foul, wrong}
 import h3.fields
@@ -33,6 +34,14 @@ type Link {
   // Where the other side was when this began.
   address: String
   mine: Terms
+  // How fast the other side has to send a body, and to take what it's sent.
+  gives: Pace
+  takes: Pace
+  // How many bytes of bodies this side keeps in memory at once, 0 for any number; how many
+  // it does, and for which streams.
+  most_kept: Int
+  kept: shared.Number
+  private shares: shared.Table[Int, Int]
   // The other side's settings, once they came.
   private theirs: Channel[Terms]
   private notes: Channel[Note]
@@ -166,6 +175,31 @@ type Link {
     self.mine.most_head < 0 ? 65_536 : self.mine.most_head
   }
 
+  // ---- bodies in memory
+
+  // Whether there's room for `count` bytes more of a body of this stream, one of at most
+  // `limit`: that alone always fits.
+  fn keep(self, stream: Int, count: Int, limit: Int) -> Bool {
+    if self.most_kept == 0 or count <= 0 {
+      return true
+    }
+    let most = limit > self.most_kept ? limit : self.most_kept
+    if self.kept.add(count) > most {
+      let _ = self.kept.add(-count)
+      return false
+    }
+    let _ = self.shares.update(stream, fn(n) => (n ?? 0) + count)
+    true
+  }
+
+  // Nobody needs the body of this stream any more.
+  fn let_go(self, stream: Int) {
+    if self.most_kept > 0 {
+      let count = self.shares.pull(stream) ?? 0
+      let _ = self.kept.add(-count)
+    }
+  }
+
   // ---- datagrams
 
   fn inbox(self, stream: Int) -> Channel[Bytes] {
@@ -204,17 +238,26 @@ type Link {
   }
 }
 
+// How this side treats the other one: how patient it is, and how much it keeps for it.
+type Manners {
+  compress: Bool = false
+  gives: Pace = Pace()
+  takes: Pace = Pace()
+  most_kept: Int = 0
+}
+
 /*
   A connection's beginning: this side's settings go out, and what the other side sends on
   its own streams is read, in processes of their own.
 */
-fn link(c: Conn, mine: Terms, compress: Bool, more: (fn(Int, Stream))?) -> Link! {
+fn link(c: Conn, mine: Terms, with: Manners, more: (fn(Int, Stream))?) -> Link! {
+  let compress = with.compress
   let notes: Channel[Note] = channel(64)
   let hopes: shared.Table[Int, Priority] = shared.table()
   hopes.limit(256, 0)
-  let l = Link(conn: c, address: c.report()?.address, mine: mine, theirs: channel(2), notes: notes, compress: compress, inboxes: shared.table(), priorities: hopes, going: shared.number(-1), came: shared.number(0), last: shared.number(-1), running: shared.number(0))
+  let l = Link(conn: c, address: c.report()?.address, mine: mine, gives: with.gives, takes: with.takes, most_kept: with.most_kept, kept: shared.number(0), shares: shared.table(), theirs: channel(2), notes: notes, compress: compress, inboxes: shared.table(), priorities: hopes, going: shared.number(-1), came: shared.number(0), last: shared.number(-1), running: shared.number(0))
   if mine.table > 0 or compress {
-    let first = Coder(conn: c, decoder: Decoder(mine.table), encoder: Encoder(0), own: compress ? 4_096 : 0, most_head: l.most_head(), most_blocked: mine.blocked)
+    let first = Coder(conn: c, decoder: Decoder(mine.table), encoder: Encoder(0), own: compress ? 4_096 : 0, most_head: l.most_head(), most_blocked: mine.blocked, send_time: with.takes.time)
     spawn coder.work(first, notes)
   }
   if mine.datagrams {
@@ -443,7 +486,7 @@ private type Reading {
       return Section([], size, true)
     }
     let data = self.inlet.take(size, l.most_head())?
-    l.read_section(self.inlet.stream.id, data, self.inlet.until)?
+    l.read_section(self.inlet.stream.id, data, self.inlet.latest())?
   }
 
   // A frame that means nothing here, or shouldn't be here.
@@ -541,6 +584,13 @@ type Flow {
     r.inlet.early
   }
 
+  // How fast the rest of the message has to come.
+  fn set_pace(self, p: Pace) {
+    var r = self.open(0)
+    r.inlet.pace = p
+    self.box.send(r)
+  }
+
   // From now on it's the body, which has `length` bytes, or any number with -1.
   fn begin_body(self, length: Int) {
     var r = self.open(0)
@@ -549,8 +599,8 @@ type Flow {
     self.box.send(r)
   }
 
-  fn read(self, most: Int, ms: Int) -> Bytes?! {
-    var r = self.open(ms)
+  fn read(self, most: Int) -> Bytes?! {
+    var r = self.open(0)
     let got = r.body(self.link, most) catch e {
       self.box.send(r)
       return self.link.blame(self.stream, e)
@@ -559,32 +609,58 @@ type Flow {
     got
   }
 
-  // The whole body, or a failure when it's longer than `limit`.
-  fn read_all(self, limit: Int, ms: Int) -> Bytes! {
-    let first = self.read(MOST, ms)?
-    let second = self.read(MOST, ms)?
-    match second {
-      none -> {
-        let all = first ?? nothing()
-        if all.len() > limit {
-          return too_much(limit)
-        }
-        return all
-      }
-      some(more) -> {
-        var all: List[Byte] = []
-        all.append(first ?? nothing())
-        all.append(more)
-        while all.len() <= limit {
-          let next = self.read(MOST, ms)?
-          match next {
-            some(data) -> all.append(data)
-            none -> return all.to_bytes()
+  /*
+    The whole body, or a failure when it's longer than `limit`, or when this connection
+    has too many bodies in memory already. One that says its length gets its room at once,
+    so that who sends it hears a "no" before it has sent anything.
+  */
+  fn read_all(self, limit: Int) -> Bytes! {
+    let said = self.length()
+    if said > limit {
+      return too_much(limit)
+    }
+    var room = said > 0 ? said : 0
+    if not self.link.keep(self.stream.id, room, limit) {
+      return no_room()
+    }
+
+    var first = nothing()
+    var all: List[Byte] = []
+    var size = 0
+    while true {
+      let next = self.read(MOST)?
+      match next {
+        some(data) -> {
+          size += data.len()
+          if size > limit {
+            return too_much(limit)
+          }
+          if size > room {
+            if not self.link.keep(self.stream.id, size - room, limit) {
+              return no_room()
+            }
+            room = size
+          }
+          // Most bodies come in one piece, which is given as it is.
+          if size == data.len() {
+            first = data
+          } else {
+            if all.len() == 0 {
+              all.append(first)
+            }
+            all.append(data)
           }
         }
-        too_much(limit)
+        none -> return all.len() == 0 ? first : all.to_bytes()
       }
     }
+  }
+
+  // What the headers said about the body's length, or -1.
+  private fn length(self) -> Int {
+    let r = self.open(0)
+    self.box.send(r)
+    r.length
   }
 
   // The headers behind the body, once it was read to its end.
@@ -620,34 +696,42 @@ type Flow {
       }
     }
     if last and together {
-      self.stream.write_last(w.done())?
+      self.put(w.done(), true)?
       return
     }
-    self.stream.write(w.done())?
+    self.put(w.done(), false)?
     if last {
-      self.stream.write_last(body)?
+      self.put(body, true)?
     }
   }
 
-  fn write(self, data: Bytes, ms: Int) -> ! {
+  private fn put(self, data: Bytes, last: Bool) -> ! {
+    write_at(self.stream, data, last, self.link.takes)?
+  }
+
+  fn finish(self) -> ! {
+    finish_at(self.stream, self.link.takes)?
+  }
+
+  fn write(self, data: Bytes) -> ! {
     if data.len() == 0 {
       return
     }
     if data.len() > TOGETHER {
-      self.stream.write_within(frames.frame_head(frames.DATA, data.len()), ms)?
-      self.stream.write_within(data, ms)?
+      self.put(frames.frame_head(frames.DATA, data.len()), false)?
+      self.put(data, false)?
       return
     }
     var w = Writer()
     w.varint(frames.DATA)
     w.block(data)
-    self.stream.write_within(w.done(), ms)?
+    self.put(w.done(), false)?
   }
 
   fn finish_with(self, trailers: List[http.Header]) -> ! {
     let all = fields.plain(trailers)?
     let section = self.link.write_section(self.stream.id, all)?
-    self.stream.write_last(frames.frame(frames.HEADERS, section))?
+    self.put(frames.frame(frames.HEADERS, section), true)?
   }
 
   // ---- datagrams that belong to this message (RFC 9297)
@@ -682,7 +766,7 @@ type Flow {
   // ---- capsules: messages inside of a body (RFC 9297, 3)
 
   fn send_capsule(self, c: Capsule) -> ! {
-    self.write(frames.frame(c.kind, c.data), 0)?
+    self.write(frames.frame(c.kind, c.data))?
   }
 
   // The next one, of at most `most` bytes; `none` at the end of the body.
@@ -726,8 +810,13 @@ type Flow {
   }
 
   fn done(self) {
+    self.link.let_go(self.stream.id)
     self.link.close_inbox(self.stream.id)
   }
+}
+
+private fn no_room() -> Error {
+  Unavailable("this connection has too many bodies in memory already", {"no_room": "yes"})
 }
 
 private fn too_much(limit: Int) -> Error {
@@ -759,7 +848,7 @@ private fn capsule_in(data: Bytes, most: Int) -> Found?! {
 // A message on a stream that just began.
 fn flow(l: Link, s: Stream) -> Flow {
   let box: Channel[Reading] = channel(1)
-  box.send(Reading(Inlet(s)))
+  box.send(Reading(Inlet(s, pace: l.gives)))
   let messages: Channel[Bytes]? = l.mine.datagrams ? l.inbox(s.id) : none
   Flow(l, s, box, messages)
 }

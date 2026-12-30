@@ -213,11 +213,17 @@ type Connection {
   out_total: Int = 0
   out_most: Int = 0
   out_told: Int = -1
+  // How much of it arrived there.
+  out_arrived: Int = 0
+  // Whether somebody waits for the other side to take more. It may have enough to read and
+  // nothing to say: then this side asks now and then whether it's still there.
+  is_waited_for: Bool = false
   in_total: Int = 0
   in_read: Int = 0
   in_most: Int
   in_window: Int
   in_told_at: Int = 0
+  in_known_at: Int = 0
 
   // ---- what else has to be sent
   controls: List[Frame] = []

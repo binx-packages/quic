@@ -10,15 +10,17 @@
 import endpoint.client.{Client}
 import endpoint.conn.{Conn, Stream}
 import endpoint.endpoint.{Endpoint, endpoint_for_one}
+import endpoint.pace.{pace}
 import endpoint.socket.{Place}
 import gzip
 import h3.codes
 import h3.fields.{Answered, Asked}
-import h3.flow.{Capsule, Flow, Link}
+import h3.flow.{Capsule, Flow, Link, Manners}
 import h3.frames.{Terms}
 import h3.qpack.{Field}
 import http
 import shared
+import time
 import url
 import wire.reading.{nothing}
 
@@ -32,11 +34,17 @@ type Web {
   max_head: Int = 262_144
   // The body of an answer that is kept in memory, also once it's unpacked.
   max_body: Int = 67_108_864
-  // Milliseconds for an answer to begin, for each next part of its body, and for the
-  // server to take the next part of a question.
+  // Milliseconds for an answer's headers to come, all of them. Then, only while this side
+  // waits: for the next part of its body, and for the server to take the next part of a
+  // question.
   answer_time: Int = 60_000
   body_time: Int = 60_000
   send_time: Int = 60_000
+  // The fewest bytes a second while this side waits, for a body that is read whole and for
+  // a question that is sent: with 500, each 60 seconds have to bring 30 KB, or the rest. 0
+  // is any speed. A body that the program reads in pieces may be one that brings something
+  // now and then, and has no such limit.
+  slowest: Int = 500
   // Bytes of headers that a server may have this client remember, and how many answers may
   // wait for them.
   table: Int = 4_096
@@ -341,7 +349,9 @@ fn speak_to(c: Conn, w: Web) -> Talk! {
     some(f) -> fn(kind: Int, one: Stream) { f(c, kind, one) }
     none -> none
   }
-  let l = flow.link(c, w.terms(), w.compress, others)?
+  let code = codes.REQUEST_CANCELLED
+  let with = Manners(w.compress, pace(w.body_time, w.slowest, code, false), pace(w.send_time, w.slowest, code, false))
+  let l = flow.link(c, w.terms(), with, others)?
   let _ = l.begin()?
   Talk(w, l)
 }
@@ -357,7 +367,7 @@ type Exchange {
   // ---- the question
 
   fn write(self, data: Bytes) -> ! {
-    self.flow.write(data, self.web.send_time)?
+    self.flow.write(data)?
   }
 
   fn write_text(self, text: String) -> ! {
@@ -365,7 +375,7 @@ type Exchange {
   }
 
   fn finish(self) -> ! {
-    self.flow.stream.finish()?
+    self.flow.finish()?
   }
 
   // Ends the question with headers that weren't known before.
@@ -378,7 +388,11 @@ type Exchange {
   // The next beginning of an answer, also those with a code from 100 to 199 that come
   // before the real one: 103 with headers `link`, 100 that the body may come.
   fn next_head(self) -> Answered! {
-    let section = self.flow.head(self.web.answer_time)?
+    self.head_within(self.web.answer_time)
+  }
+
+  private fn head_within(self, ms: Int) -> Answered! {
+    let section = self.flow.head(ms)?
     if section.too_large {
       return self.flow.link.blame(self.flow.stream, codes.wrong(codes.EXCESSIVE_LOAD, "an answer whose headers are too large: `max_head`"))
     }
@@ -386,14 +400,17 @@ type Exchange {
     if head.code >= 200 {
       let bare = self.method == "HEAD" or self.method == "CONNECT" or head.code == 204 or head.code == 304
       self.flow.begin_body(bare ? -1 : head.length)
+      self.flow.set_pace(self.flow.link.gives.of_any_speed())
     }
     head
   }
 
   // The answer's code and headers. Its body follows with `read`.
   fn answer(self) -> Answered! {
+    let until = time.now_ms() + self.web.answer_time
     for _ in 0..MOST_INFORMS {
-      let head = self.next_head()?
+      let left = until - time.now_ms()
+      let head = self.head_within(self.web.answer_time <= 0 ? 0 : left < 1 ? 1 : left)?
       if head.code >= 200 {
         return head
       }
@@ -403,7 +420,7 @@ type Exchange {
 
   // The next piece of the body, `none` at its end.
   fn read(self) -> Bytes?! {
-    let piece = self.flow.read(262_144, self.web.body_time)?
+    let piece = self.flow.read(262_144)?
     match piece {
       some(_) -> {}
       none -> self.over()
@@ -413,7 +430,8 @@ type Exchange {
 
   // All of it, or a failure when it's more than `limit` bytes.
   fn read_all(self, limit: Int) -> Bytes! {
-    let all = self.flow.read_all(limit, self.web.body_time)?
+    self.flow.set_pace(self.flow.link.gives)
+    let all = self.flow.read_all(limit)?
     self.over()
     all
   }

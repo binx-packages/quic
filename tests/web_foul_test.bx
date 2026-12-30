@@ -405,7 +405,7 @@ fn test_a_connection_that_is_over() -> ! {
   let p = kit.papers()
   let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
   let c = raw_client(p, e.port)
-  let l = flow.link(c, Terms(table: 4_096), true, none)
+  let l = flow.link(c, Terms(table: 4_096), flow.Manners(compress: true), none)
   match l.terms(50) {
     ok(_) -> assert(false)
     err(why) -> assert_eq(why.message, "waiting for the other side's settings took too long")

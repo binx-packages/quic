@@ -5,6 +5,7 @@
 
 import endpoint.errors.{ended, too_late}
 import endpoint.mail.{Fate, How, Mail, Piece, Report, StreamReport}
+import endpoint.pace.{Pace}
 import endpoint.socket.{Place, look_up}
 import time
 import transport.connection.{End}
@@ -275,14 +276,14 @@ private fn read(c: Conn, id: Int, most: Int, ms: Int, how: How) -> Piece! {
   ask(c, mail.Read(id, most, how, moment(ms), reply), reply)
 }
 
-private fn write(c: Conn, id: Int, data: Bytes, last: Bool, ms: Int) -> ! {
+private fn write(c: Conn, id: Int, data: Bytes, last: Bool, ms: Int, pace: Pace) -> ! {
   let until = moment(ms)
   var at = 0
   while true {
     let end = at + MOST > data.len() ? data.len() : at + MOST
     let reply: Channel[Int!] = channel(1)
     let piece = at == 0 and end == data.len() ? data : data.slice(at, end)
-    let _ = ask(c, mail.Write(id, piece, last and end == data.len(), until, reply), reply)?
+    let _ = ask(c, mail.Write(id, piece, last and end == data.len(), until, pace, reply), reply)?
     at = end
     if at >= data.len() {
       return
@@ -323,11 +324,11 @@ type Stream {
   // Hands bytes over. Waits while too many wait to leave (the setting `send_buffer`), and
   // fails when the other side doesn't want them any more.
   fn write(self, data: Bytes) -> ! {
-    write(self.conn, self.id, data, false, 0)?
+    write(self.conn, self.id, data, false, 0, Pace())?
   }
 
   fn write_text(self, text: String) -> ! {
-    write(self.conn, self.id, text.to_bytes(), false, 0)?
+    write(self.conn, self.id, text.to_bytes(), false, 0, Pace())?
   }
 
   // Hands over only what there is room for now, and says how many bytes that were: 0 when
@@ -338,17 +339,17 @@ type Stream {
   }
 
   fn write_within(self, data: Bytes, ms: Int) -> ! {
-    write(self.conn, self.id, data, false, ms)?
+    write(self.conn, self.id, data, false, ms, Pace())?
   }
 
   // The last bytes: the same as `write` and `finish`, in fewer packets.
   fn write_last(self, data: Bytes) -> ! {
-    write(self.conn, self.id, data, true, 0)?
+    write(self.conn, self.id, data, true, 0, Pace())?
   }
 
   // Nothing more will be written: the other side's reads end after what there is.
   fn finish(self) -> ! {
-    tell(self.conn, mail.FinishStream(self.id))?
+    tell(self.conn, mail.FinishStream(self.id, Pace()))?
   }
 
   // Waits until everything that was written, and its end, arrived.
@@ -451,6 +452,15 @@ type Stream {
   fn stop(self, code: Int) -> ! {
     tell(self.conn, mail.StopStream(self.id, code))?
   }
+}
+
+// Writes to somebody who has to take it at some speed; with `last`, nothing follows.
+fn write_at(s: Stream, data: Bytes, last: Bool, pace: Pace) -> ! {
+  write(s.conn, s.id, data, last, 0, pace)?
+}
+
+fn finish_at(s: Stream, pace: Pace) -> ! {
+  tell(s.conn, mail.FinishStream(s.id, pace))?
 }
 
 private fn read_until(s: Stream, limit: Int, until: Int) -> Bytes! {
