@@ -172,6 +172,12 @@ fn visitor(address: Bytes, count_private: Bool) -> String {
   private_ and not count_private ? "" : host.hex()
 }
 
+// A provider gives some customers 256 or 65,536 of the networks that count as one visitor.
+// This is what those have in common, the first six bytes; "" for an IPv4 address.
+fn site_of(visitor: String) -> String {
+  visitor.len() == 16 ? visitor.slice(0, 12) : ""
+}
+
 let LOOPBACK = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{1}"
 
 // Where a name, or an address, leads.

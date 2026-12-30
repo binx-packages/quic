@@ -10,7 +10,7 @@ import endpoint.keeper.{Keeper}
 import endpoint.mail.{Fate, Mail}
 import endpoint.memory.{Memory}
 import endpoint.server.{Decision, Server, Visitor}
-import endpoint.socket.{Came, Place, Socket, address_text, visitor}
+import endpoint.socket.{Came, Place, Socket, address_text, site_of, visitor}
 import endpoint.tokens
 import os
 import process
@@ -150,9 +150,11 @@ type Hub {
     if who == "" or s.per_visitor == 0 {
       return true
     }
-    let count = self.visitors.update(who, fn(n) => (n ?? 0) + 1) ?? 1
     self.places.put(number, who)
-    if count > s.per_visitor {
+    let alone = self.one_more(who) <= s.per_visitor
+    let site = site_of(who)
+    let together = site == "" or self.one_more(site) <= most_of_site(s)
+    if not alone or not together {
       self.let_out(number)
       self.numbers.refused.add(1)
       return false
@@ -164,14 +166,26 @@ type Hub {
   fn let_out(self, number: Int) {
     match self.places.pull(number) {
       some(who) -> {
-        let _ = self.visitors.update(who, fn(n) {
-          let left = (n ?? 1) - 1
-          let rest: Int? = left > 0 ? left : none
-          rest
-        })
+        self.one_less(who)
+        let site = site_of(who)
+        if site != "" {
+          self.one_less(site)
+        }
       }
       none -> {}
     }
+  }
+
+  private fn one_more(self, who: String) -> Int {
+    self.visitors.update(who, fn(n) => (n ?? 0) + 1) ?? 1
+  }
+
+  private fn one_less(self, who: String) {
+    let _ = self.visitors.update(who, fn(n) {
+      let left = (n ?? 1) - 1
+      let rest: Int? = left > 0 ? left : none
+      rest
+    })
   }
 
   fn shaken(self, number: Int) {
@@ -706,4 +720,11 @@ private fn is_sealed(version: Version, d: Bytes, h: Head) -> Bool {
 private fn keep(k: Keeper) {
   var mine = k
   mine.run()
+}
+
+// How many connections the networks of one IPv6 customer may have together.
+private fn most_of_site(s: Server) -> Int {
+  let half = s.max_connections / 2
+  let four = s.per_visitor > half / 4 ? half : s.per_visitor * 4
+  four < s.per_visitor ? s.per_visitor : four
 }

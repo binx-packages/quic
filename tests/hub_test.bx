@@ -504,3 +504,51 @@ fn test_a_memory() {
   assert_eq(m.take_token("a"), "2".to_bytes())
   assert_eq(m.take_token("a"), nothing())
 }
+
+// Addresses of one network that a provider gave to one customer: `[2001:db8:7:N::1]`.
+private fn come(e: quic.Endpoint, first: Int, count: Int, net: String) -> Int! {
+  var inside = 0
+  for i in 0..count {
+    let text = net == "" ? "[2001:db8:7:{i + 1}::1]:5" : "[2001:db8:{net}:{i + 1}::1]:5"
+    if e.hub.let_in(first + i, socket.pair_of(text)?) {
+      inside += 1
+    }
+  }
+  inside
+}
+
+// Some customers have 65,536 networks, each of which counts as one visitor.
+fn test_a_customer_with_many_networks() -> ! {
+  let p = kit.papers()
+  var s = cafe(p)
+  s.per_visitor = 3
+  let e = quic.listen_at(quic.Place(address: "127.0.0.1"), s)
+  assert_eq(come(e, 100, 50, ""), 12) // four visitors' places
+  assert_eq(e.totals().refused, 38)
+  assert_eq(come(e, 200, 5, "8"), 5) // a neighbour has places of its own
+
+  // One that leaves makes room for one.
+  e.hub.let_out(100)
+  assert_eq(come(e, 300, 5, ""), 1)
+  for i in 0..500 {
+    e.hub.let_out(i)
+  }
+  assert_eq(come(e, 600, 50, ""), 12) // nothing is left of those who went
+  e.close(0, "")
+
+  // Never more than half of all, and never less than one visitor has.
+  s.max_connections = 10
+  let small = quic.listen_at(quic.Place(address: "127.0.0.1"), s)
+  assert_eq(come(small, 100, 50, ""), 5)
+  small.close(0, "")
+  s.max_connections = 4
+  let tiny = quic.listen_at(quic.Place(address: "127.0.0.1"), s)
+  assert_eq(come(tiny, 100, 50, ""), 3)
+  tiny.close(0, "")
+
+  // Any number for each is any number for all of them.
+  s.per_visitor = 0
+  let open = quic.listen_at(quic.Place(address: "127.0.0.1"), s)
+  assert_eq(come(open, 100, 50, ""), 50)
+  open.close(0, "")
+}

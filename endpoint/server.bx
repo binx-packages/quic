@@ -57,7 +57,8 @@ type Server {
   max_handshakes: Int = 1_000
   retry_after: Int = 100
   // Connections at once from one address (an IPv6 customer's /64 counts as one), and
-  // whether that also counts for private networks. 0 is any number.
+  // whether that also counts for private networks. 0 is any number. All the /64 of one /48
+  // together have the places of four visitors, and at most half of all.
   per_visitor: Int = 100
   private_addresses: Bool = false
   // Connections that may wait for `accept`.
