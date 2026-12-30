@@ -459,7 +459,31 @@ These have no setting, because the protocol fixes them or nobody honest comes ne
 
 ## Speed
 
-[bench/run.sh](bench/run.sh) does the same work with this package, with quinn and h3, and with quic-go and its http3.
+The same work with this package, with quinn 0.11 and h3, and with quic-go 0.67 and its http3: each its own client and server, on one Mac (M1), one after the other, five turns. The best and the middle of each:
+
+| | binx | binx tuned | Rust (quinn, h3) | Go (quic-go) |
+|---|---|---|---|---|
+| one stream to the server, MB/s | 57 / 56 | 62 / 61 | 9 / 9 | 9 / 9 |
+| one stream from the server, MB/s | 11 / 11 | 12 / 11 | 10 / 9 | 10 / 9 |
+| 64 streams at once, MB/s | 57 / 55 | 59 / 59 | 10 / 9 | 9 / 9 |
+| new connections a second | 1,684 / 1,545 | 1,683 / 1,600 | 838 / 834 | 1,229 / 1,213 |
+| small HTTP/3 requests a second, 64 at once | 13,356 / 13,058 | 13,309 / 12,993 | 13,039 / 12,809 | 13,641 / 12,706 |
+| memory of a quiet connection at the server, KB | 46 / 62 | 61 / 62 | 48 / 49 | 69 / 71 |
+
+**Read these with care.** On that day macOS took about 110 µs to send one packet from a socket that may send anywhere, and 6 µs from one that is tied to one other side. Any program shows that there, and all three were slowed down by it. A client of this package ties its socket to the server: without that, it sent 9 MB a second like the others. A server can't, so the other direction is close. On a healthy Mac, or on Linux, all numbers are higher and the distances are others. They weren't measured there yet.
+
+The seconds of CPU that the same work took, client and server together, depend less on that (measured once each):
+
+| | binx | Rust | Go |
+|---|---|---|---|
+| 64 MB to the server | 1.1 | 4.5 | 7.3 |
+| 64 MB from the server | 3.6 | 4.7 | 7.5 |
+| 20,000 small requests | 2.1 | 2.5 | 2.7 |
+| 500 connections | 0.8 | 1.1 | 1.1 |
+
+Where this package isn't ahead: a quiet connection takes more memory than quinn's, because each has a process and a queue of its own; and of those 2.1 seconds for small requests 1.0 are its own work, against 0.65 of quinn's and h3's, so that they may well be faster where sending is cheap.
+
+"Tuned" is the same program built with `--profile rust`, `fast: true` and wide windows from the start. It makes little difference: use the package as it comes. Your own numbers: [bench/run.sh](bench/run.sh).
 
 ## Tests
 
