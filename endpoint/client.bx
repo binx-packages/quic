@@ -13,7 +13,7 @@ import x509
 type Client {
   // The names of what is spoken, the best one first: both sides have to have one in
   // common (ALPN).
-  protocols: List[String]
+  protocols: List[String] = []
   // The name that the server's certificate has to have; "" is the host's.
   name: String = ""
   // The authorities that it may come from; none here: those that this computer trusts.

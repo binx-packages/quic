@@ -1,0 +1,533 @@
+/*
+  h3/web.bx: a client for HTTP/3. It keeps its connections, so that the next request to the
+  same server doesn't wait for a handshake, and any number go at once over one of them.
+
+    let web = quic.web(quic.Web())
+    let page = web.get("https://shop.example/menu")
+    print(page.body)
+*/
+
+import endpoint.client.{Client}
+import endpoint.conn.{Conn, Stream}
+import endpoint.endpoint.{Endpoint, endpoint}
+import endpoint.socket.{Place}
+import gzip
+import h3.codes
+import h3.fields.{Answered, Asked}
+import h3.flow.{Capsule, Flow, Link}
+import h3.frames.{Terms}
+import http
+import shared
+import url
+import wire.reading.{nothing}
+
+// How a client asks, and what it puts up with.
+type Web {
+  // The authorities, versions, windows and so on of its connections.
+  client: Client = Client(protocols: ["h3"])
+
+  // ---- limits, for what a server sends
+  // All headers of an answer together, each counted with 32 bytes more.
+  max_head: Int = 262_144
+  // The body of an answer that is kept in memory, also once it's unpacked.
+  max_body: Int = 67_108_864
+  // Milliseconds for an answer to begin, for each next part of its body, and for the
+  // server to take the next part of a question.
+  answer_time: Int = 60_000
+  body_time: Int = 60_000
+  send_time: Int = 60_000
+  // Bytes of headers that a server may have this client remember, and how many answers may
+  // wait for them.
+  table: Int = 4_096
+  blocked: Int = 16
+  // How often an answer may send it somewhere else; and connections that are kept, one for
+  // each server.
+  redirects: Int = 5
+  max_servers: Int = 100
+
+  // ---- what else is spoken
+  // Asks for answers packed with gzip, and unpacks them.
+  gzip: Bool = true
+  // Datagrams that belong to a request (RFC 9297).
+  datagrams: Bool = false
+  // Remembers headers that are sent often: fewer bytes, a little more time.
+  compress: Bool = false
+  more_terms: Map[Int, Int] = {}
+  // Who gets a server's streams of kinds that HTTP/3 doesn't know.
+  other_streams: (fn(Conn, Int, Stream))? = none
+
+  // The settings that its servers get.
+  fn terms(self) -> Terms {
+    Terms(table: self.table, blocked: self.blocked, most_head: self.max_head, datagrams: self.datagrams, others: self.more_terms)
+  }
+}
+
+// One question.
+type Ask {
+  method: String
+  url: String
+  headers: List[http.Header] = []
+  body: Bytes = "".to_bytes()
+  // For CONNECT: what is spoken on the stream from then on ("websocket", "connect-udp").
+  protocol: String = ""
+  // The host that is asked for, when it isn't the URL's: for a CONNECT through a proxy.
+  authority: String = ""
+}
+
+// A client that is open.
+type OpenWeb {
+  private web: Web
+  private endpoint: Endpoint
+  // For each server a box with its connection, that only one at a time has.
+  private kept: shared.Table[String, Channel[Kept]]
+
+  // ================================================================ whole answers
+
+  fn get(self, url: String) -> http.Response! {
+    self.send(Ask("GET", url))?
+  }
+
+  fn head(self, url: String) -> http.Response! {
+    self.send(Ask("HEAD", url))?
+  }
+
+  fn delete(self, url: String) -> http.Response! {
+    self.send(Ask("DELETE", url))?
+  }
+
+  // These send `data` as JSON.
+  fn post(self, url: String, data: Json) -> http.Response! {
+    self.send(json_ask("POST", url, data))?
+  }
+
+  fn put(self, url: String, data: Json) -> http.Response! {
+    self.send(json_ask("PUT", url, data))?
+  }
+
+  fn patch(self, url: String, data: Json) -> http.Response! {
+    self.send(json_ask("PATCH", url, data))?
+  }
+
+  /*
+    Any question, with its whole answer. Goes on where the server says that the answer is,
+    unpacks it, and asks once more when a kept connection ended just then and asking twice
+    does no harm. An answer with a code like 404 is an answer too: `.or_fail()` makes a
+    failure of it.
+  */
+  fn send(self, a: Ask) -> http.Response! {
+    var ask = a
+    let unpacks = self.web.gzip and a.method != "HEAD" and not has(a.headers, "accept-encoding") and not has(a.headers, "range")
+    if unpacks {
+      ask.headers.push(http.Header("accept-encoding", "gzip"))
+    }
+    var hops = 0
+    while true {
+      let r = self.once(ask, unpacks)?
+      let where_to = match r.header_of("location") {
+        some(to) -> to
+        none -> return r
+      }
+      if r.code < 300 or r.code > 399 or r.code == 304 or hops >= self.web.redirects {
+        return r
+      }
+      let next = http.resolve(ask.url, where_to)
+      if r.code == 303 or (r.code < 303 and ask.method != "GET" and ask.method != "HEAD") {
+        ask.method = "GET"
+        ask.body = nothing()
+        ask.headers = without(ask.headers, ["content-type", "content-length"])
+      }
+      // What proves who asks stays with the server that it was meant for.
+      if http.origin_of(next) != http.origin_of(ask.url) {
+        ask.headers = without(ask.headers, ["authorization", "cookie"])
+      }
+      ask.url = next
+      hops += 1
+    }
+  }
+
+  private fn once(self, a: Ask, unpacks: Bool) -> http.Response! {
+    let e = match self.try_once(a, unpacks, false) {
+      ok(r) -> return r
+      err(e) -> e
+    }
+    // It never looked at this one, or the connection had ended meanwhile.
+    let unseen = codes.is_rejected(e) or (codes.is_lost(e) and fields.is_safe(a.method))
+    if not unseen {
+      return e
+    }
+    self.try_once(a, unpacks, true)?
+  }
+
+  private fn try_once(self, a: Ask, unpacks: Bool, fresh: Bool) -> http.Response! {
+    let x = self.ask(a, fresh, a.body.len() <= flow.TOGETHER)?
+    if a.body.len() > flow.TOGETHER {
+      // The server may answer before it has read all of it.
+      spawn send_body(x, a.body)
+    }
+    let head = x.answer() catch e {
+      x.give_up(codes.REQUEST_CANCELLED)
+      return e
+    }
+    let body = x.read_all(self.web.max_body) catch e {
+      x.give_up(codes.REQUEST_CANCELLED)
+      return e
+    }
+    x.close()
+    whole(head, body, unpacks ? self.web.max_body : -1)?
+  }
+
+  // ================================================================ in pieces
+
+  /*
+    Sends the beginning of a question, and gives what is needed to write its body and read
+    its answer in pieces:
+
+      let x = web.open(quic.Ask("POST", "https://shop.example/photos"))
+      x.write(photo)
+      x.finish()
+      let head = x.answer()
+      let first = x.read()
+      x.close()
+  */
+  fn open(self, a: Ask) -> Exchange! {
+    self.ask(a, false, false)?
+  }
+
+  private fn ask(self, a: Ask, fresh: Bool, whole: Bool) -> Exchange! {
+    let u = url.parse(a.url)?
+    if u.scheme != "https" or u.host == "" {
+      return Invalid("HTTP/3 needs an address that begins with https://")
+    }
+    var tries = 0
+    while true {
+      let l = self.link(u, fresh)?
+      let x = begin(l, self.web, a, u, whole) catch e {
+        tries += 1
+        // It ended since it was used last.
+        if tries < 3 and not l.conn.is_open() {
+          continue
+        }
+        return e
+      }
+      return x
+    }
+  }
+
+  // The connection to a server: the one that is kept, or a new one.
+  private fn link(self, u: url.Url, fresh: Bool) -> Link! {
+    let key = "{u.host}:{u.port}"
+    let _ = self.kept.update(key, fn(old) -> Channel[Kept]? {
+      match old {
+        some(box) -> box
+        none -> new_box()
+      }
+    })
+    let box = self.kept.get(key) ?? new_box()
+    let k = box.receive() ?? Kept()
+    match k.link {
+      some(l) -> if not fresh and l.going.get() < 0 and l.conn.is_open() {
+        box.send(k)
+        return l
+      }
+      none -> {}
+    }
+    let l = self.dial(u.host, u.port) catch e {
+      box.send(Kept())
+      return e
+    }
+    box.send(Kept(l))
+    l
+  }
+
+  private fn dial(self, host: String, port: Int) -> Link! {
+    let conn = self.endpoint.connect(host, port, client_of(self.web))?
+    speak_to(conn, self.web)?.link
+  }
+
+  // ================================================================ the rest
+
+  // Closes the connections that no request uses right now.
+  fn close_idle(self) {
+    for key in self.kept.keys() {
+      match self.kept.get(key) {
+        some(box) -> match box.receive_within(0) {
+          Message(k) -> {
+            let busy = match k.link {
+              some(l) -> l.running.get() > 0
+              none -> false
+            }
+            box.send(busy ? k : Kept())
+            match k.link {
+              some(l) -> if l.running.get() == 0 {
+                l.conn.close(codes.NO_ERROR, "")
+              }
+              none -> {}
+            }
+          }
+          _ -> {}
+        }
+        none -> {}
+      }
+    }
+  }
+
+  // Closes everything. Requests that are still going on fail.
+  fn close(self) {
+    self.endpoint.close(codes.NO_ERROR, "")
+    let _ = self.endpoint.wait_closed(1_000)
+  }
+}
+
+private type Kept {
+  link: Link? = none
+}
+
+private fn new_box() -> Channel[Kept] {
+  let box: Channel[Kept] = channel(1)
+  box.send(Kept())
+  box
+}
+
+// A client that goes out from any free port.
+fn web(w: Web) -> OpenWeb! {
+  web_at(Place(port: 0), w)
+}
+
+// The same from one address or port.
+fn web_at(place: Place, w: Web) -> OpenWeb! {
+  let kept: shared.Table[String, Channel[Kept]] = shared.table()
+  kept.limit(w.max_servers, 100)
+  OpenWeb(w, endpoint(place)?, kept)
+}
+
+private fn client_of(w: Web) -> Client {
+  var c = w.client
+  c.protocols = c.protocols.len() == 0 ? ["h3"] : c.protocols
+  c.settings.datagrams = c.settings.datagrams or w.datagrams
+  c
+}
+
+// ================================================================ a connection of your own
+
+// HTTP/3 on a connection that you made.
+type Talk {
+  private web: Web
+  link: Link
+
+  fn open(self, a: Ask) -> Exchange! {
+    begin(self.link, self.web, a, url.parse(a.url)?, false)?
+  }
+
+  // Whether the server speaks CONNECT for other protocols, and takes datagrams: waits until
+  // it said so, at most `ms` milliseconds.
+  fn terms(self, ms: Int) -> Terms! {
+    self.link.terms(ms)?
+  }
+}
+
+fn speak_to(c: Conn, w: Web) -> Talk! {
+  let others: (fn(Int, Stream))? = match w.other_streams {
+    some(f) -> fn(kind: Int, one: Stream) { f(c, kind, one) }
+    none -> none
+  }
+  let l = flow.link(c, w.terms(), w.compress, others)?
+  let _ = l.begin()?
+  Talk(w, l)
+}
+
+// ================================================================ one question and its answer
+
+type Exchange {
+  private flow: Flow
+  private web: Web
+  private method: String
+  private running: shared.Number
+
+  // ---- the question
+
+  fn write(self, data: Bytes) -> ! {
+    self.flow.write(data, self.web.send_time)?
+  }
+
+  fn write_text(self, text: String) -> ! {
+    self.write(text.to_bytes())?
+  }
+
+  fn finish(self) -> ! {
+    self.flow.stream.finish()?
+  }
+
+  // Ends the question with headers that weren't known before.
+  fn finish_with(self, trailers: List[http.Header]) -> ! {
+    self.flow.finish_with(trailers)?
+  }
+
+  // ---- the answer
+
+  // The next beginning of an answer, also those with a code from 100 to 199 that come
+  // before the real one: 103 with headers `link`, 100 that the body may come.
+  fn next_head(self) -> Answered! {
+    let section = self.flow.head(self.web.answer_time)?
+    if section.too_large {
+      return self.flow.link.blame(self.flow.stream, codes.wrong(codes.EXCESSIVE_LOAD, "an answer whose headers are too large: `max_head`"))
+    }
+    let head = fields.read_answer(section.fields) catch e { return self.flow.link.blame(self.flow.stream, e) }
+    if head.code >= 200 {
+      let bare = self.method == "HEAD" or self.method == "CONNECT" or head.code == 204 or head.code == 304
+      self.flow.begin_body(bare ? -1 : head.length)
+    }
+    head
+  }
+
+  // The answer's code and headers. Its body follows with `read`.
+  fn answer(self) -> Answered! {
+    for _ in 0..MOST_INFORMS {
+      let head = self.next_head()?
+      if head.code >= 200 {
+        return head
+      }
+    }
+    self.flow.link.blame(self.flow.stream, codes.wrong(codes.EXCESSIVE_LOAD, "more than {MOST_INFORMS} answers before the answer"))
+  }
+
+  // The next piece of the body, `none` at its end.
+  fn read(self) -> Bytes?! {
+    self.flow.read(262_144, self.web.body_time)?
+  }
+
+  // All of it, or a failure when it's more than `limit` bytes.
+  fn read_all(self, limit: Int) -> Bytes! {
+    self.flow.read_all(limit, self.web.body_time)?
+  }
+
+  // The headers after the body, once it was read to its end.
+  fn trailers(self) -> List[http.Header]! {
+    self.flow.trailers()?
+  }
+
+  // ---- other things
+
+  // Datagrams that belong to this request, when both sides allow them: they may get lost.
+  fn send_message(self, data: Bytes) -> ! {
+    self.flow.send_message(data)?
+  }
+
+  // `none` when nothing came in `ms` milliseconds, or when it's over.
+  fn receive_message(self, ms: Int) -> Bytes?! {
+    self.flow.receive_message(ms)?
+  }
+
+  // Messages inside of the body, for protocols that use them (RFC 9297).
+  fn send_capsule(self, c: Capsule) -> ! {
+    self.flow.send_capsule(c)?
+  }
+
+  // The next one of at most `most` bytes; `none` at the end of the body.
+  fn receive_capsule(self, most: Int) -> Capsule?! {
+    self.flow.receive_capsule(most, 0)?
+  }
+
+  // The stream itself, for a protocol of your own after a CONNECT.
+  fn stream(self) -> Stream {
+    self.flow.stream
+  }
+
+  fn connection(self) -> Conn {
+    self.flow.link.conn
+  }
+
+  // Done with it. What wasn't read isn't wanted.
+  fn close(self) {
+    self.flow.stream.stop(codes.REQUEST_CANCELLED) catch _ {}
+    self.flow.done()
+    if self.running.swap(1, 0) {
+      let _ = self.flow.link.running.add(-1)
+    }
+  }
+
+  // Gives it up, in both directions.
+  fn give_up(self, code: Int) {
+    self.flow.stream.reset(code) catch _ {}
+    self.close()
+  }
+}
+
+// Answers with codes from 100 to 199 that one request may get.
+let MOST_INFORMS = 32
+
+private fn begin(l: Link, w: Web, a: Ask, u: url.Url, whole: Bool) -> Exchange! {
+  let is_connect = a.method == "CONNECT"
+  var asked = Asked(a.method, authority: a.authority == "" ? u.origin().slice(8, u.origin().len()) : a.authority, protocol: a.protocol, headers: a.headers)
+  if not is_connect or a.protocol != "" {
+    asked.path = u.query_string == "" ? u.path : "{u.path}?{u.query_string}"
+  }
+  if a.protocol != "" and not l.terms(w.answer_time)?.connect {
+    return Invalid("the server doesn't speak other protocols after a CONNECT")
+  }
+  if whole and (a.body.len() > 0 or needs_length(a.method)) and not has(a.headers, "content-length") {
+    asked.headers.push(http.Header("content-length", "{a.body.len()}"))
+  }
+  let all = fields.write_request(asked)?
+
+  // Early data could be recorded and sent again.
+  if not fields.is_safe(a.method) {
+    l.conn.ready()?
+  }
+  let s = l.conn.open_within(w.answer_time)?
+  let f = flow.flow(l, s)
+  let _ = l.running.add(1)
+  let x = Exchange(f, w, a.method, shared.number(1))
+  f.write_head(all, whole ? a.body : nothing(), whole) catch e {
+    x.close()
+    return e
+  }
+  x
+}
+
+private fn send_body(x: Exchange, body: Bytes) {
+  // Who doesn't want it all says so in the answer.
+  x.write(body) catch _ { return }
+  x.finish() catch _ {}
+}
+
+private fn needs_length(method: String) -> Bool {
+  match method {
+    "POST", "PUT", "PATCH" -> true
+    _ -> false
+  }
+}
+
+// ================================================================ headers
+
+private fn json_ask(method: String, url: String, data: Json) -> Ask {
+  Ask(method, url, [http.Header("content-type", "application/json")], data.to_bytes())
+}
+
+private fn has(headers: List[http.Header], name: String) -> Bool {
+  for h in headers {
+    if h.name.lower() == name {
+      return true
+    }
+  }
+  false
+}
+
+private fn without(headers: List[http.Header], names: List[String]) -> List[http.Header] {
+  headers.filter(fn(h) => not names.contains(h.name.lower()))
+}
+
+// An answer as BinX's own client gives it, unpacked when `most` isn't -1.
+private fn whole(head: Answered, packed: Bytes, most: Int) -> http.Response! {
+  var body = packed
+  var headers = head.headers
+  let coding = http.Response(200, "", "", headers).header_of("content-encoding") ?? ""
+  if most >= 0 and coding.lower() == "gzip" and packed.len() > 0 {
+    body = gzip.decompress_up_to(packed, most)?
+    headers = without(headers, ["content-encoding", "content-length"])
+  }
+  var r = http.bytes(body, "")
+  r.code = head.code
+  r.content_type = http.Response(200, "", "", headers).header_of("content-type") ?? ""
+  r.headers = headers
+  r
+}

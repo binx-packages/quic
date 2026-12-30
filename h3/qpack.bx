@@ -10,7 +10,7 @@
 
 import h3.codes.{DECODER_STREAM_ERROR, DECOMPRESSION_FAILED, ENCODER_STREAM_ERROR, foul}
 import h3.huffman
-import h3.tables.{NAMES, VALUES, place_of, place_with}
+import h3.tables.{NAMES, place_of, place_with, VALUES}
 
 // A header, as HTTP/3 has them: its name in small letters.
 type Field {

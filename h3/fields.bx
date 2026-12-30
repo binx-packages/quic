@@ -1,0 +1,353 @@
+/*
+  h3/fields.bx: from HTTP/3's headers to a request or an answer, and back. What a stranger
+  sent is looked at closely (RFC 9114, 4.2 and 4.3): a header that means one thing here and
+  another behind the next server is how requests are smuggled.
+*/
+
+import h3.codes.{MESSAGE_ERROR, wrong}
+import h3.qpack.{Field}
+import http
+
+// The beginning of a request.
+type Asked {
+  method: String
+  scheme: String = "https"
+  // The host that is asked, with its port when it isn't the usual one.
+  authority: String = ""
+  // With what follows the `?`.
+  path: String = ""
+  // For CONNECT: what is spoken on the stream from now on ("websocket"), or "".
+  protocol: String = ""
+  headers: List[http.Header] = []
+  // What `content-length` says, or -1.
+  length: Int = -1
+}
+
+// The beginning of an answer.
+type Answered {
+  code: Int
+  headers: List[http.Header]
+  length: Int
+}
+
+private fn bad(why: String) -> Error {
+  wrong(MESSAGE_ERROR, why)
+}
+
+// ================================================================ single headers
+
+// Characters of a name (RFC 9110, 5.6.2), without capitals.
+fn is_name(name: Bytes) -> Bool {
+  if name.len() == 0 {
+    return false
+  }
+  for i in 0..name.len() {
+    let c = name.byte(i)
+    let plain = (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 45
+    if not plain {
+      match c {
+        33, 35, 36, 37, 38, 39, 42, 43, 46, 94, 95, 96, 124, 126 -> {}
+        _ -> return false
+      }
+    }
+  }
+  true
+}
+
+// Nothing that ends a line, and no spaces around.
+fn is_value(value: Bytes) -> Bool {
+  let n = value.len()
+  if n == 0 {
+    return true
+  }
+  if is_space(value.byte(0)) or is_space(value.byte(n - 1)) {
+    return false
+  }
+  for i in 0..n {
+    let c = value.byte(i)
+    if (c < 32 and c != 9) or c == 127 {
+      return false
+    }
+  }
+  true
+}
+
+private fn is_space(c: Int) -> Bool {
+  c == 32 or c == 9
+}
+
+// Headers about one connection of HTTP/1, which HTTP/3 doesn't have.
+fn is_of_connection(name: String) -> Bool {
+  match name {
+    "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" -> true
+    _ -> false
+  }
+}
+
+// The headers behind those that begin with `:`, and what `content-length` says.
+private type Rest {
+  headers: List[http.Header] = []
+  length: Int = -1
+  host: String = ""
+  cookies: List[String] = []
+
+  var fn add(self, f: Field) -> ! {
+    if not is_name(f.name.to_bytes()) {
+      return bad("a header with a name that can't be")
+    }
+    if not is_value(f.value.to_bytes()) {
+      return bad("a header {f.name} with a value that can't be")
+    }
+    if is_of_connection(f.name) or (f.name == "te" and f.value.lower() != "trailers") {
+      return bad("a header that HTTP/3 doesn't have: {f.name}")
+    }
+    match f.name {
+      "content-length" -> {
+        let n = length_of(f.value)?
+        if self.length >= 0 and self.length != n {
+          return bad("two lengths")
+        }
+        self.length = n
+      }
+      "host" -> {
+        if self.host != "" and self.host != f.value {
+          return bad("two hosts")
+        }
+        self.host = f.value
+        return
+      }
+      // They may come in crumbs, so that each can be remembered alone (4.2.1).
+      "cookie" -> {
+        self.cookies.push(f.value)
+        return
+      }
+      _ -> {}
+    }
+    self.headers.push(http.Header(f.name, f.value))
+  }
+
+  var fn all(self) -> List[http.Header] {
+    if self.cookies.len() > 0 {
+      self.headers.push(http.Header("cookie", self.cookies.join("; ")))
+    }
+    self.headers
+  }
+}
+
+private fn length_of(text: String) -> Int! {
+  for i in 0..text.len() {
+    if text.byte(i) < 48 or text.byte(i) > 57 {
+      return bad("a length that isn't a number")
+    }
+  }
+  if text.len() > 18 {
+    return bad("a length that can't be")
+  }
+  match text.to_int() {
+    some(n) -> n
+    none -> return bad("a length that isn't a number")
+  }
+}
+
+// ================================================================ a request
+
+// Whether asking twice does no harm (RFC 9110, 9.2.1).
+fn is_safe(method: String) -> Bool {
+  match method {
+    "GET", "HEAD", "OPTIONS" -> true
+    _ -> false
+  }
+}
+
+fn read_request(fields: List[Field]) -> Asked! {
+  var a = Asked("", "")
+  var rest = Rest()
+  var seen: List[String] = []
+  for f in fields {
+    if not f.name.starts_with(":") {
+      rest.add(f)?
+      continue
+    }
+    if rest.headers.len() > 0 or rest.host != "" or rest.cookies.len() > 0 or seen.contains(f.name) or not is_value(f.value.to_bytes()) {
+      return bad("a request whose {f.name} is in the wrong place, there twice, or can't be")
+    }
+    seen.push(f.name)
+    match f.name {
+      ":method" -> a.method = f.value
+      ":scheme" -> a.scheme = f.value
+      ":authority" -> a.authority = f.value
+      ":path" -> a.path = f.value
+      ":protocol" -> a.protocol = f.value
+      _ -> return bad("a request with {f.name}")
+    }
+  }
+  if not is_name(a.method.lower().to_bytes()) {
+    return bad("a request without a method")
+  }
+  if a.authority != "" and rest.host != "" and a.authority != rest.host {
+    return bad("two hosts")
+  }
+  a.authority = a.authority == "" ? rest.host : a.authority
+  if not is_host(a.authority) {
+    return bad("a request for a host that can't be")
+  }
+
+  let connects = a.method == "CONNECT"
+  if seen.contains(":protocol") and (not connects or not is_name(a.protocol.lower().to_bytes())) {
+    return bad("a request with :protocol that isn't a CONNECT")
+  }
+  if connects and a.protocol == "" {
+    if a.scheme != "" or a.path != "" or a.authority == "" {
+      return bad("a CONNECT says a host, and nothing else")
+    }
+  } else {
+    let is_path = a.path.starts_with("/") or (a.path == "*" and a.method == "OPTIONS")
+    if a.scheme == "" or not is_path or has_space(a.path) {
+      return bad("a request without a scheme or a path")
+    }
+  }
+  a.length = rest.length
+  let headers = rest.all()
+  a.headers = headers
+  a
+}
+
+private fn has_space(text: String) -> Bool {
+  text.contains(" ") or text.contains("\t")
+}
+
+// Letters, digits, and what addresses and ports need: nothing that would be read as a user
+// or a path. A request may also say none.
+private fn is_host(host: String) -> Bool {
+  for i in 0..host.len() {
+    let c = host.byte(i)
+    let plain = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57)
+    if not plain {
+      match c {
+        // - . : [ ] _ ~ %
+        45, 46, 58, 91, 93, 95, 126, 37 -> {}
+        _ -> return false
+      }
+    }
+  }
+  true
+}
+
+/*
+  The request as BinX's own server gives it to its handlers, so that the same routes work
+  for both.
+*/
+fn to_http(a: Asked, body: Bytes, peer: String) -> http.Request {
+  let ask = a.path.find("?") ?? a.path.len()
+  let query = ask < a.path.len() ? a.path.slice(ask + 1, a.path.len()) : ""
+  var lines = ["{a.method} {a.path} HTTP/3", "host: {a.authority}"]
+  for h in a.headers {
+    lines.push("{h.name}: {h.value}")
+  }
+  lines.push("\r\n")
+  http.Request(
+    method: a.method,
+    path: a.path.slice(0, ask),
+    query_string: query,
+    version: "HTTP/3",
+    head: lines.join("\r\n"),
+    body: body.len() == 0 ? "" : http.bytes(body, "").body,
+    secure: true,
+    peer: peer,
+  )
+}
+
+fn write_request(a: Asked) -> List[Field]! {
+  if a.method == "" or not is_name(a.method.lower().to_bytes()) {
+    return Invalid("\"{a.method}\" isn't a method")
+  }
+  if not is_host(a.authority) or a.authority == "" {
+    return Invalid("\"{a.authority}\" isn't a host")
+  }
+  var out = [Field(":method", a.method)]
+  if a.method != "CONNECT" or a.protocol != "" {
+    if not a.path.starts_with("/") and a.path != "*" {
+      return Invalid("a path begins with /, and this is \"{a.path}\"")
+    }
+    if has_space(a.path) or not is_value(a.path.to_bytes()) {
+      return Invalid("a path can't have spaces or line breaks: use `url.encode`")
+    }
+    out.push(Field(":scheme", a.scheme))
+    out.push(Field(":authority", a.authority))
+    out.push(Field(":path", a.path))
+  } else {
+    out.push(Field(":authority", a.authority))
+  }
+  if a.protocol != "" {
+    out.push(Field(":protocol", a.protocol))
+  }
+  out.append(plain(a.headers)?)
+  out
+}
+
+// ================================================================ an answer
+
+fn read_answer(fields: List[Field]) -> Answered! {
+  var code = 0
+  var rest = Rest()
+  for f in fields {
+    if f.name == ":status" and code == 0 and rest.headers.len() == 0 {
+      if f.value.len() != 3 {
+        return bad("an answer with the code {f.value}")
+      }
+      code = f.value.to_int() ?? 0
+      if code < 100 or code > 599 or code == 101 {
+        return bad("an answer with the code {f.value}")
+      }
+    } else if f.name.starts_with(":") {
+      return bad("an answer with {f.name}")
+    } else {
+      rest.add(f)?
+    }
+  }
+  if code == 0 {
+    return bad("an answer without a code")
+  }
+  let headers = rest.all()
+  Answered(code, headers, rest.length)
+}
+
+fn write_answer(code: Int, headers: List[http.Header]) -> List[Field]! {
+  if code < 100 or code > 599 or code == 101 {
+    return Invalid("HTTP/3 has no code {code}")
+  }
+  var out = [Field(":status", "{code}")]
+  out.append(plain(headers)?)
+  out
+}
+
+// ================================================================ headers of a program, and trailers
+
+// Headers as HTTP/3 writes them. A line break is an error: it can only have come from
+// somebody else's text.
+fn plain(headers: List[http.Header]) -> List[Field]! {
+  var out: List[Field] = []
+  for h in headers {
+    let name = h.name.lower()
+    let value = h.value.trim()
+    if not is_name(name.to_bytes()) or not is_value(value.to_bytes()) {
+      return Invalid("the header \"{h.name}\" has a name or a value that headers can't have")
+    }
+    if not is_of_connection(name) {
+      out.push(Field(name, value))
+    }
+  }
+  out
+}
+
+// What comes after a body.
+fn read_trailers(fields: List[Field]) -> List[http.Header]! {
+  var out: List[http.Header] = []
+  for f in fields {
+    if not is_name(f.name.to_bytes()) or not is_value(f.value.to_bytes()) {
+      return bad("a header after the body that can't be: {f.name}")
+    }
+    out.push(http.Header(f.name, f.value))
+  }
+  out
+}

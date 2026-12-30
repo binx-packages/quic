@@ -1,0 +1,745 @@
+/*
+  h3/flow.bx: one message after the other on a stream: headers, a body in pieces, and
+  headers after it. The same for both sides.
+*/
+
+import crypto
+import endpoint.conn.{Conn, Stream}
+import endpoint.errors.{too_late}
+import h3.coder.{Coder, Note}
+import h3.codes.{foul, wrong}
+import h3.fields
+import h3.frames.{Terms}
+import h3.inlet.{Inlet, MOST}
+import h3.qpack.{Decoder, Encoder, Field, Section}
+import http
+import shared
+import time
+import wire.reading.{nothing, Reader}
+import wire.writing.{Writer}
+
+// The largest body that goes out together with its frame's head.
+let TOGETHER = 65_536
+
+// The largest frame about the whole connection.
+let MOST_CONTROL = 16_384
+
+// Datagrams of one request that wait to be read: more are dropped, as on the way.
+let MOST_MESSAGES = 64
+
+// What the two sides of a connection know of each other, for all its streams.
+type Link {
+  conn: Conn
+  // Where the other side was when this began.
+  address: String
+  mine: Terms
+  // The other side's settings, once they came.
+  private theirs: Channel[Terms]
+  private notes: Channel[Note]
+  // Whether this side writes headers with a table.
+  compress: Bool
+  private inboxes: shared.Table[Int, Channel[Bytes]]
+  // The first request that the other side won't answer any more, or -1; and how many
+  // requests came to this side.
+  going: shared.Number
+  came: shared.Number
+  // The first request that this side won't answer any more, or -1.
+  last: shared.Number
+  // A client's requests that go on right now.
+  running: shared.Number
+  // How urgent requests are that haven't come yet.
+  priorities: shared.Table[Int, Priority]
+
+  // Opens this side's own stream, which begins with its settings.
+  fn begin(self) -> Stream! {
+    let s = self.conn.open_one_way()?
+    s.prioritize(0, false)?
+    let grease = crypto.random_bytes(1).byte(0)
+    s.write(frames.number_of(frames.CONTROL) + frames.write_terms(self.mine, grease))?
+    s
+  }
+
+  // The other side's settings: they come at once, but maybe after the first requests.
+  fn terms(self, ms: Int) -> Terms! {
+    let until = time.now_ms() + ms
+    while true {
+      match self.theirs.receive_within(100) {
+        Message(t) -> {
+          self.theirs.send(t)
+          return t
+        }
+        _ -> {}
+      }
+      if time.now_ms() >= until or not self.conn.is_open() {
+        return too_late("waiting for the other side's settings")
+      }
+    }
+  }
+
+  fn heard_terms(self, t: Terms) {
+    self.theirs.send(t)
+    if self.mine.table > 0 or self.compress {
+      self.note(coder.Allowed(t))
+    }
+  }
+
+  // Tells the process of the tables something. It never waits long for its own work.
+  fn note(self, n: Note) {
+    while not self.notes.send_within(n, 1_000) {
+      if not self.conn.is_open() {
+        return
+      }
+    }
+  }
+
+  // A mistake of the other side's, or of this one: ends the connection, or only the
+  // request, and is given back.
+  fn blame(self, s: Stream, e: Error) -> Error {
+    match codes.h3_code(e) {
+      some(code) -> if codes.is_only_here(e) {
+        s.reset(code) catch _ {}
+        s.stop(code) catch _ {}
+      } else {
+        self.conn.close(code, e.message)
+      }
+      none -> {}
+    }
+    e
+  }
+
+  // ---- headers
+
+  // `until`: the moment in milliseconds that it may take, 0 for ever. Headers that wait for
+  // a table that never comes would wait for ever otherwise.
+  fn read_section(self, stream: Int, data: Bytes, until: Int) -> Section! {
+    match qpack.read_alone(data, self.most_head())? {
+      some(s) -> return s
+      none -> {}
+    }
+    if self.mine.table == 0 {
+      return foul(codes.DECOMPRESSION_FAILED, "headers that need a table, and there is none")
+    }
+    let reply: Channel[Section!] = channel(1)
+    self.note(coder.Open(stream, data, reply))
+    self.wait(reply, until) catch e {
+      self.note(coder.Drop(stream))
+      return e
+    }
+  }
+
+  fn write_section(self, stream: Int, all: List[Field]) -> Bytes! {
+    if not self.compress {
+      return qpack.write_alone(all)
+    }
+    let reply: Channel[Bytes!] = channel(1)
+    self.note(coder.Close(stream, all, reply))
+    self.wait(reply, 0)?
+  }
+
+  private fn wait[T](self, reply: Channel[T!], until: Int) -> T! {
+    while true {
+      let left = until == 0 ? 1_000 : until - time.now_ms()
+      if left <= 0 {
+        return too_late("headers that wait for others")
+      }
+      match reply.receive_within(left < 1_000 ? left : 1_000) {
+        Message(answer) -> return answer
+        _ -> if not self.conn.is_open() {
+          return Unavailable("the connection ended")
+        }
+      }
+    }
+  }
+
+  fn most_head(self) -> Int {
+    self.mine.most_head < 0 ? 65_536 : self.mine.most_head
+  }
+
+  // ---- datagrams
+
+  fn inbox(self, stream: Int) -> Channel[Bytes] {
+    let box: Channel[Bytes] = channel(MOST_MESSAGES)
+    self.inboxes.put(stream / 4, box)
+    box
+  }
+
+  fn close_inbox(self, stream: Int) {
+    if self.mine.datagrams {
+      self.inboxes.forget(stream / 4)
+    }
+  }
+
+  // Gives the datagrams of a connection to the requests that they belong to (RFC 9297).
+  fn share_messages(self) {
+    while true {
+      match self.conn.receive_message() {
+        some(data) -> {
+          var r = Reader(data)
+          let request = r.varint() catch _ {
+            self.conn.close(codes.DATAGRAM_ERROR, "a datagram for no request")
+            return
+          }
+          match self.inboxes.get(request) {
+            some(box) -> {
+              let rest = r.rest()
+              let _ = box.send_within(rest, 0)
+            }
+            none -> {}
+          }
+        }
+        none -> return
+      }
+    }
+  }
+}
+
+/*
+  A connection's beginning: this side's settings go out, and what the other side sends on
+  its own streams is read, in processes of their own.
+*/
+fn link(c: Conn, mine: Terms, compress: Bool, more: (fn(Int, Stream))?) -> Link! {
+  let notes: Channel[Note] = channel(64)
+  let hopes: shared.Table[Int, Priority] = shared.table()
+  hopes.limit(256, 0)
+  let l = Link(conn: c, address: c.report()?.address, mine: mine, theirs: channel(2), notes: notes, compress: compress, inboxes: shared.table(), priorities: hopes, going: shared.number(-1), came: shared.number(0), last: shared.number(-1), running: shared.number(0))
+  if mine.table > 0 or compress {
+    let first = Coder(conn: c, decoder: Decoder(mine.table), encoder: Encoder(0), own: compress ? 4_096 : 0, most_head: l.most_head(), most_blocked: mine.blocked)
+    spawn coder.work(first, notes)
+  }
+  if mine.datagrams {
+    spawn l.share_messages()
+  }
+  spawn hear_streams(l, more)
+  l
+}
+
+// ================================================================ streams with one direction
+
+private fn hear_streams(l: Link, more: (fn(Int, Stream))?) {
+  // The control stream and those of the tables come once each.
+  let taken: shared.Table[Int, Bool] = shared.table()
+  while true {
+    match l.conn.accept_one_way() {
+      some(s) -> spawn hear(l, s, taken, more)
+      none -> return
+    }
+  }
+}
+
+private fn hear(l: Link, s: Stream, taken: shared.Table[Int, Bool], more: (fn(Int, Stream))?) {
+  hear_one(l, s, taken, more) catch e {
+    let _ = l.blame(s, e)
+  }
+}
+
+private fn hear_one(l: Link, s: Stream, taken: shared.Table[Int, Bool], more: (fn(Int, Stream))?) -> ! {
+  var i = Inlet(s)
+  let kind = i.varint()? ?? -1
+  match kind {
+    0, 2, 3 -> {
+      let first = taken.add(kind, true)
+      if not first {
+        return foul(codes.STREAM_CREATION_ERROR, "a second stream of the kind {kind}")
+      }
+      stays(l, kind, i) catch e {
+        // Cut by the other side: that ends everything too.
+        match codes.h3_code(e) {
+          some(_) -> return e
+          none -> {}
+        }
+      }
+      // These stay for as long as the connection does.
+      return foul(codes.CLOSED_CRITICAL_STREAM, "a stream that has to stay was closed")
+    }
+    1 -> return foul(l.conn.is_server ? codes.STREAM_CREATION_ERROR : codes.ID_ERROR, "an answer that nobody asked for")
+    -1 -> {}
+    _ -> match more {
+      some(f) -> f(kind, s)
+      none -> s.stop(codes.STREAM_CREATION_ERROR)?
+    }
+  }
+}
+
+private fn stays(l: Link, kind: Int, i: Inlet) -> ! {
+  if kind == frames.CONTROL {
+    control(l, i)?
+  } else {
+    table(l, kind, i)?
+  }
+}
+
+private fn table(l: Link, kind: Int, from: Inlet) -> ! {
+  var i = from
+  while true {
+    let some_more = i.some_of(MOST)?
+    match some_more {
+      some(data) -> if kind == frames.ENCODER {
+        if l.mine.table == 0 {
+          return foul(codes.ENCODER_STREAM_ERROR, "a table that wasn't allowed")
+        }
+        l.note(coder.Table(data))
+      } else {
+        if not l.compress {
+          return foul(codes.DECODER_STREAM_ERROR, "an answer about a table that isn't used")
+        }
+        l.note(coder.Heard(data))
+      }
+      none -> return
+    }
+  }
+}
+
+// What the other side says about the whole connection.
+private fn control(l: Link, from: Inlet) -> ! {
+  var i = from
+  var is_first = true
+  var most_push = -1
+  while true {
+    let next = i.varint()?
+    let kind = match next {
+      some(k) -> k
+      none -> return
+    }
+    if is_first and kind != frames.SETTINGS {
+      return foul(codes.MISSING_SETTINGS, "the settings have to come first")
+    }
+    if not is_first and kind == frames.SETTINGS {
+      return foul(codes.FRAME_UNEXPECTED, "settings that come twice")
+    }
+    is_first = false
+    let size = i.size()?
+    if frames.is_unknown(kind) {
+      i.skip(size)?
+      continue
+    }
+    let body = i.take(size, MOST_CONTROL)?
+    match kind {
+      4 -> l.heard_terms(frames.read_terms(body)?)
+      7 -> going_away(l, frames.read_number(body)?)?
+      13 -> {
+        let n = frames.read_number(body)?
+        if not l.conn.is_server or n < most_push {
+          return foul(l.conn.is_server ? codes.ID_ERROR : codes.FRAME_UNEXPECTED, "a number of pushes that can't be")
+        }
+        most_push = n
+      }
+      3, 0xF0701 -> return foul(codes.ID_ERROR, "something about an answer that was never pushed")
+      0xF0700 -> new_priority(l, body)?
+      _ -> return foul(codes.FRAME_UNEXPECTED, "a frame {kind} on the control stream")
+    }
+  }
+}
+
+// The other side takes no request from this number on, and the number only gets smaller.
+private fn going_away(l: Link, n: Int) -> ! {
+  let before = l.going.get()
+  if (not l.conn.is_server and n % 4 != 0) or (before >= 0 and n > before) {
+    return foul(codes.ID_ERROR, "a goodbye with a number that can't be: {n}")
+  }
+  l.going.set(n)
+}
+
+private fn new_priority(l: Link, body: Bytes) -> ! {
+  if not l.conn.is_server {
+    return foul(codes.FRAME_UNEXPECTED, "a server that says what is urgent")
+  }
+  var r = Reader(body)
+  let id = r.varint() catch _ { return foul(codes.FRAME_ERROR, "a priority that is cut short") }
+  if id % 4 != 0 {
+    return foul(codes.ID_ERROR, "a priority for no request")
+  }
+  let text = r.rest()
+  let p = priority(text.to_string_lossy())
+  if id / 4 < l.came.get() {
+    l.conn.stream(id).prioritize(p.urgency, p.in_turns)?
+  } else {
+    l.priorities.put(id, p)
+  }
+}
+
+// ================================================================ priorities (RFC 9218)
+
+// How urgent an answer is: 0, at once, to 7, whenever there's nothing else. `in_turns`: it
+// can be used in parts, so those that are as urgent take turns.
+type Priority {
+  urgency: Int = 3
+  in_turns: Bool = false
+
+  fn text(self) -> String {
+    "u={self.urgency}{self.in_turns ? ", i" : ""}"
+  }
+}
+
+fn priority(text: String) -> Priority {
+  var p = Priority()
+  for part in text.split(",") {
+    let one = part.trim()
+    if one.starts_with("u=") {
+      let u = one.slice(2, one.len()).to_int() ?? 3
+      p.urgency = u < 0 or u > 7 ? 3 : u
+    } else if one == "i" or one == "i=?1" {
+      p.in_turns = true
+    }
+  }
+  p
+}
+
+// ================================================================ a message
+
+private enum Stage {
+  Head
+  Body
+  After
+  Over
+}
+
+// How far a message was read.
+private type Reading {
+  inlet: Inlet
+  stage: Stage = Head
+  // What is left of this piece of the body.
+  left: Int = 0
+  got: Int = 0
+  // What `content-length` said, or -1.
+  length: Int = -1
+  trailers: List[http.Header] = []
+  capsules: Bytes = "".to_bytes()
+
+  // The headers that a message begins with.
+  var fn head(self, l: Link) -> Section! {
+    while true {
+      let next = self.inlet.varint()?
+      let kind = match next {
+        some(k) -> k
+        none -> return wrong(codes.REQUEST_INCOMPLETE, "a message that ends before it began")
+      }
+      let size = self.inlet.size()?
+      if kind == frames.HEADERS {
+        return self.section(l, size)?
+      }
+      self.pass(l, kind, size)?
+    }
+  }
+
+  private var fn section(self, l: Link, size: Int) -> Section! {
+    // Larger already than what it says could be: it isn't even read.
+    if size > l.most_head() {
+      return Section([], size, true)
+    }
+    let data = self.inlet.take(size, l.most_head())?
+    l.read_section(self.inlet.stream.id, data, self.inlet.until)?
+  }
+
+  // A frame that means nothing here, or shouldn't be here.
+  private var fn pass(self, l: Link, kind: Int, size: Int) -> ! {
+    if not frames.is_unknown(kind) {
+      if kind == frames.PUSH_PROMISE and not l.conn.is_server {
+        return foul(codes.ID_ERROR, "a server that pushes what nobody asked for")
+      }
+      return foul(codes.FRAME_UNEXPECTED, "a frame {kind} in a message")
+    }
+    self.inlet.skip(size)?
+  }
+
+  // The next piece of the body, `none` at its end.
+  var fn body(self, l: Link, most: Int) -> Bytes?! {
+    while true {
+      if self.stage == Over {
+        return none
+      }
+      if self.left > 0 {
+        let piece = self.inlet.some_of(self.left < most ? self.left : most)?
+        match piece {
+          some(data) -> {
+            self.left -= data.len()
+            self.got += data.len()
+            if self.length >= 0 and self.got > self.length {
+              return wrong(codes.MESSAGE_ERROR, "a body that is longer than it said")
+            }
+            return data
+          }
+          none -> return foul(codes.FRAME_ERROR, "a body that is cut short")
+        }
+      }
+
+      let next = self.inlet.varint()?
+      let kind = match next {
+        some(k) -> k
+        none -> {
+          self.stage = Over
+          if self.length >= 0 and self.got != self.length {
+            return wrong(codes.MESSAGE_ERROR, "a body of {self.got} bytes that said {self.length}")
+          }
+          return none
+        }
+      }
+      let size = self.inlet.size()?
+      if self.stage == Body and kind == frames.DATA {
+        self.left = size
+      } else if self.stage == Body and kind == frames.HEADERS {
+        let s = self.section(l, size)?
+        if s.too_large {
+          return wrong(codes.EXCESSIVE_LOAD, "headers after the body that are too large")
+        }
+        self.trailers = fields.read_trailers(s.fields)?
+        self.stage = After
+      } else {
+        self.pass(l, kind, size)?
+      }
+    }
+  }
+}
+
+/*
+  A message in both directions on one stream. Copies are the same message: what was read is
+  kept in a box that only one at a time has.
+*/
+type Flow {
+  link: Link
+  stream: Stream
+  private box: Channel[Reading]
+  private messages: Channel[Bytes]?
+
+  // What was read so far, which nobody else has until it's put back.
+  private fn open(self, ms: Int) -> Reading {
+    let r = self.box.receive() ?? panic("a box that nobody closes")
+    var mine = r
+    mine.inlet.until = ms <= 0 ? 0 : time.now_ms() + ms
+    mine
+  }
+
+  // The headers that the message begins with, and whether they came as early data.
+  fn head(self, ms: Int) -> Section! {
+    var r = self.open(ms)
+    let got = r.head(self.link) catch e {
+      self.box.send(r)
+      return self.link.blame(self.stream, e)
+    }
+    self.box.send(r)
+    got
+  }
+
+  fn is_early(self) -> Bool {
+    let r = self.open(0)
+    self.box.send(r)
+    r.inlet.early
+  }
+
+  // From now on it's the body, which has `length` bytes, or any number with -1.
+  fn begin_body(self, length: Int) {
+    var r = self.open(0)
+    r.stage = Body
+    r.length = length
+    self.box.send(r)
+  }
+
+  fn read(self, most: Int, ms: Int) -> Bytes?! {
+    var r = self.open(ms)
+    let got = r.body(self.link, most) catch e {
+      self.box.send(r)
+      return self.link.blame(self.stream, e)
+    }
+    self.box.send(r)
+    got
+  }
+
+  // The whole body, or a failure when it's longer than `limit`.
+  fn read_all(self, limit: Int, ms: Int) -> Bytes! {
+    let first = self.read(MOST, ms)?
+    let second = self.read(MOST, ms)?
+    match second {
+      none -> {
+        let all = first ?? nothing()
+        if all.len() > limit {
+          return too_much(limit)
+        }
+        return all
+      }
+      some(more) -> {
+        var all: List[Byte] = []
+        all.append(first ?? nothing())
+        all.append(more)
+        while all.len() <= limit {
+          let next = self.read(MOST, ms)?
+          match next {
+            some(data) -> all.append(data)
+            none -> return all.to_bytes()
+          }
+        }
+        too_much(limit)
+      }
+    }
+  }
+
+  // The headers behind the body, once it was read to its end.
+  fn trailers(self) -> List[http.Header]! {
+    let r = self.open(0)
+    self.box.send(r)
+    if r.stage != Over {
+      return Conflict("what comes after a body is known once it was read to its end")
+    }
+    r.trailers
+  }
+
+  // ---- writing
+
+  // Headers, and what follows them at once.
+  fn write_head(self, all: List[Field], body: Bytes, last: Bool) -> ! {
+    let section = self.link.write_section(self.stream.id, all)?
+    var w = Writer()
+    w.varint(frames.HEADERS)
+    w.block(section)
+    let together = body.len() <= TOGETHER
+    if body.len() > 0 {
+      w.varint(frames.DATA)
+      w.varint(body.len())
+      if together {
+        w.raw(body)
+      }
+    }
+    if last and together {
+      self.stream.write_last(w.done())?
+      return
+    }
+    self.stream.write(w.done())?
+    if last {
+      self.stream.write_last(body)?
+    } else if not together {
+      self.stream.write(body)?
+    }
+  }
+
+  fn write(self, data: Bytes, ms: Int) -> ! {
+    if data.len() == 0 {
+      return
+    }
+    if data.len() > TOGETHER {
+      self.stream.write_within(frames.frame_head(frames.DATA, data.len()), ms)?
+      self.stream.write_within(data, ms)?
+      return
+    }
+    var w = Writer()
+    w.varint(frames.DATA)
+    w.block(data)
+    self.stream.write_within(w.done(), ms)?
+  }
+
+  fn finish_with(self, trailers: List[http.Header]) -> ! {
+    let all = fields.plain(trailers)?
+    let section = self.link.write_section(self.stream.id, all)?
+    self.stream.write_last(frames.frame(frames.HEADERS, section))?
+  }
+
+  // ---- datagrams that belong to this message (RFC 9297)
+
+  fn send_message(self, data: Bytes) -> ! {
+    if not self.link.mine.datagrams or not self.link.terms(5_000)?.datagrams {
+      return Invalid("datagrams: both sides have to allow them")
+    }
+    self.link.conn.send_message(frames.number_of(self.stream.id / 4) + data)?
+  }
+
+  // `none` when nothing came in `ms` milliseconds (0: however long it takes), or when it's
+  // over.
+  fn receive_message(self, ms: Int) -> Bytes?! {
+    let box = match self.messages {
+      some(b) -> b
+      none -> return Invalid("datagrams: this side doesn't allow them")
+    }
+    let until = ms <= 0 ? 0 : time.now_ms() + ms
+    while until == 0 or time.now_ms() < until {
+      let left = until == 0 ? 1_000 : until - time.now_ms()
+      match box.receive_within(left < 1 ? 1 : left > 1_000 ? 1_000 : left) {
+        Message(data) -> return data
+        _ -> if not self.link.conn.is_open() {
+          return none
+        }
+      }
+    }
+    none
+  }
+
+  // ---- capsules: messages inside of a body (RFC 9297, 3)
+
+  fn send_capsule(self, c: Capsule) -> ! {
+    self.write(frames.frame(c.kind, c.data), 0)?
+  }
+
+  // The next one, of at most `most` bytes; `none` at the end of the body.
+  fn receive_capsule(self, most: Int, ms: Int) -> Capsule?! {
+    var r = self.open(ms)
+    while true {
+      let found = capsule_in(r.capsules, most) catch e {
+        self.box.send(r)
+        return self.link.blame(self.stream, e)
+      }
+      match found {
+        some(f) -> {
+          r.capsules = f.rest
+          self.box.send(r)
+          return f.capsule
+        }
+        none -> {}
+      }
+      let more = r.body(self.link, MOST) catch e {
+        self.box.send(r)
+        return self.link.blame(self.stream, e)
+      }
+      match more {
+        some(data) -> r.capsules = r.capsules + data
+        none -> {
+          self.box.send(r)
+          if r.capsules.len() > 0 {
+            return self.link.blame(self.stream, wrong(codes.MESSAGE_ERROR, "a capsule that is cut short"))
+          }
+          return none
+        }
+      }
+    }
+  }
+
+  // Nobody needs this any more, in both directions.
+  fn give_up(self, code: Int) {
+    self.stream.reset(code) catch _ {}
+    self.stream.stop(code) catch _ {}
+    self.done()
+  }
+
+  fn done(self) {
+    self.link.close_inbox(self.stream.id)
+  }
+}
+
+private fn too_much(limit: Int) -> Error {
+  Invalid("a body of more than {limit} bytes", {"too_large": "yes"})
+}
+
+type Capsule {
+  kind: Int
+  data: Bytes
+}
+
+private type Found {
+  capsule: Capsule
+  rest: Bytes
+}
+
+private fn capsule_in(data: Bytes, most: Int) -> Found?! {
+  var r = Reader(data)
+  let kind = r.varint() catch _ { return none }
+  let size = r.varint() catch _ { return none }
+  if size > most {
+    return wrong(codes.EXCESSIVE_LOAD, "a capsule of {size} bytes, where {most} are the most")
+  }
+  let body = r.take(size) catch _ { return none }
+  let rest = r.rest()
+  Found(Capsule(kind, body), rest)
+}
+
+// A message on a stream that just began.
+fn flow(l: Link, s: Stream) -> Flow {
+  let box: Channel[Reading] = channel(1)
+  box.send(Reading(Inlet(s)))
+  let messages: Channel[Bytes]? = l.mine.datagrams ? l.inbox(s.id) : none
+  Flow(l, s, box, messages)
+}

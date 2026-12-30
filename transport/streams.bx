@@ -89,6 +89,19 @@ extend Connection {
     self.streams.has(id)
   }
 
+  // Whether everything that this side wrote arrived.
+  fn is_settled(self) -> Bool {
+    for s in self.streams.values() {
+      if s.sending == Going and s.out.held() > 0 {
+        return false
+      }
+      if s.sending == Going and s.ending and not s.end_arrived {
+        return false
+      }
+    }
+    true
+  }
+
   // ================================================================ opening
 
   // Opens a stream, `0` with two directions or `1` with one. `none` while the other side

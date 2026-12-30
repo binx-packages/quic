@@ -36,10 +36,10 @@ enum Decision {
 type Server {
   // The names of what is spoken, the best one first: both sides have to have one in
   // common (ALPN).
-  protocols: List[String]
+  protocols: List[String] = []
   // Certificates with their keys: `quic.identity_files("cert.pem", "key.pem")`. The one
   // for the name that the client asks for is shown.
-  identities: List[Identity]
+  identities: List[Identity] = []
 
   // ---- the clients
   // Whether they have to show a certificate, and which authorities it may come from.
@@ -78,6 +78,9 @@ type Server {
   early: Bool = false
   early_window: Int = 10_000
   max_early: Int = 100_000
+  // What a client that comes back counts on, besides the limits: settings of your protocol,
+  // its version. Its early data isn't taken once this is something else.
+  early_note: Bytes = "".to_bytes()
   // 32 bytes that seal tickets and tokens. Empty: made here, and new ones every day.
   // Several servers behind one address need the same.
   #[Sensitive]

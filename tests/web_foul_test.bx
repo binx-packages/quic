@@ -1,0 +1,312 @@
+/*
+  tests/web_foul_test.bx: HTTP/3 with another side that writes its bytes by hand: wrong
+  ones have to end the connection or the request with the right number, and never more.
+*/
+
+import h3.codes
+import h3.frames.{Terms}
+import h3.qpack.{Encoder, Field}
+import http
+import quic
+import tests.kit.{Papers}
+import wire.hex.{unhex}
+
+private fn local() -> quic.Place {
+  quic.Place(address: "127.0.0.1")
+}
+
+private fn hello(req: http.Request) -> http.Response {
+  http.text("hello {req.header("x-name") ?? ""}, {req.body.len()} bytes")
+}
+
+private fn raw_client(p: Papers, port: Int) -> quic.Conn! {
+  quic.connect("127.0.0.1", port, quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example"))?
+}
+
+// The control stream's beginning, with settings and nothing else.
+private fn settings() -> Bytes {
+  unhex("00") + frames.write_terms(Terms(), 0)
+}
+
+private fn asked(more: List[Field]) -> Bytes {
+  var all = [Field(":method", "GET"), Field(":scheme", "https"), Field(":authority", "shop.example"), Field(":path", "/")]
+  all.append(more)
+  frames.frame(frames.HEADERS, qpack.write_alone(all))
+}
+
+private fn end_of(c: quic.Conn) -> Int {
+  let how = c.wait_closed_within(5_000) ?? panic("it's still open")
+  how.code
+}
+
+// ================================================================ what ends a connection
+
+fn test_streams_that_end_everything() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(hello))
+  let ok = settings()
+  // What goes out on one-way streams, and the code that comes back.
+  let all = [
+    Case("no settings", [unhex("00 0701 00")], codes.MISSING_SETTINGS),
+    Case("settings twice", [ok + unhex("0400")], codes.FRAME_UNEXPECTED),
+    Case("a body on the control stream", [ok + unhex("0000")], codes.FRAME_UNEXPECTED),
+    Case("a frame of HTTP/2", [ok + unhex("0600")], codes.FRAME_UNEXPECTED),
+    Case("wrong settings", [unhex("00 04 02 0802")], codes.SETTINGS_ERROR),
+    Case("settings cut short", [unhex("00 04 01 08")], codes.FRAME_ERROR),
+    Case("a goodbye cut short", [ok + unhex("07 01 40")], codes.FRAME_ERROR),
+    Case("a goodbye that grows", [ok + unhex("07 01 04 07 01 08")], codes.ID_ERROR),
+    Case("pushes that shrink", [ok + unhex("0d 01 04 0d 01 02")], codes.ID_ERROR),
+    Case("a push that isn't", [ok + unhex("03 01 04")], codes.ID_ERROR),
+    Case("a priority for no request", [ok + unhex("800f0700 01 01")], codes.ID_ERROR),
+    Case("a priority cut short", [ok + unhex("800f0700 01 40")], codes.FRAME_ERROR),
+    Case("a huge frame", [ok + unhex("07 80100000")], codes.EXCESSIVE_LOAD),
+    Case("two control streams", [ok, ok], codes.STREAM_CREATION_ERROR),
+    Case("two streams for the table", [unhex("02"), unhex("02")], codes.STREAM_CREATION_ERROR),
+    Case("a client's push", [unhex("01 00")], codes.STREAM_CREATION_ERROR),
+    Case("an instruction that makes no sense", [ok, unhex("02 3fffff7f")], codes.ENCODER_STREAM_ERROR),
+    Case("an answer about nothing", [ok, unhex("03 81")], codes.DECODER_STREAM_ERROR),
+  ]
+  for one in all {
+    let c = raw_client(p, site.port)
+    for data in one.send {
+      let s = c.open_one_way()
+      s.write(data) catch _ {}
+    }
+    assert_eq("{one.name}: {end_of(c)}", "{one.name}: {one.code}")
+  }
+
+  // The control stream has to stay.
+  let c = raw_client(p, site.port)
+  let s = c.open_one_way()
+  s.write_last(ok)
+  assert_eq(end_of(c), codes.CLOSED_CRITICAL_STREAM)
+  let d = raw_client(p, site.port)
+  let t = d.open_one_way()
+  t.write(ok)
+  t.arrived_within(50) catch _ {}
+  t.reset(5)
+  assert_eq(end_of(d), codes.CLOSED_CRITICAL_STREAM)
+  assert(site.stop(2))
+}
+
+private type Case {
+  name: String
+  send: List[Bytes]
+  code: Int
+}
+
+fn test_requests_that_make_no_sense() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(hello, max_head: 1_000))
+  // These end the connection.
+  let ends = [
+    Case("a body first", [unhex("00 01 61")], codes.FRAME_UNEXPECTED),
+    Case("settings on a request", [unhex("04 00")], codes.FRAME_UNEXPECTED),
+    Case("a promise", [unhex("05 01 00")], codes.FRAME_UNEXPECTED),
+    Case("headers that make no sense", [unhex("01 03 0000ff")], codes.DECOMPRESSION_FAILED),
+    Case("a frame cut short", [unhex("01 05 0000")], codes.FRAME_ERROR),
+    Case("a length cut short", [unhex("01")], codes.FRAME_ERROR),
+    Case("a number cut short", [unhex("40")], codes.FRAME_ERROR),
+    Case("a body cut short", [asked([]) + unhex("00 05 61")], codes.FRAME_ERROR),
+    Case("something unknown cut short", [unhex("21 05 61")], codes.FRAME_ERROR),
+    Case("a body after the last headers", [asked([]) + unhex("01 02 0000 00 01 61")], codes.FRAME_UNEXPECTED),
+  ]
+  for one in ends {
+    let c = raw_client(p, site.port)
+    let s = c.open()
+    s.write_last(one.send[0])
+    assert_eq("{one.name}: {end_of(c)}", "{one.name}: {one.code}")
+  }
+
+  // These only the request.
+  let c = raw_client(p, site.port)
+  let only = [
+    Case("nothing", ["".to_bytes()], codes.REQUEST_INCOMPLETE),
+    Case("no path", [frames.frame(1, qpack.write_alone([Field(":method", "GET")]))], codes.MESSAGE_ERROR),
+    Case("a body that is too long", [asked([Field("content-length", "1")]) + unhex("00 02 6161")], codes.MESSAGE_ERROR),
+    Case("a body that is too short", [asked([Field("content-length", "3")]) + unhex("00 02 6161")], codes.MESSAGE_ERROR),
+    Case("a last header that can't be", [asked([]) + frames.frame(1, qpack.write_alone([Field(":path", "/")]))], codes.MESSAGE_ERROR),
+    Case("last headers that are too large", [asked([]) + frames.frame(1, qpack.write_alone([Field("x", "|".repeat(980))]))], codes.EXCESSIVE_LOAD),
+    Case("a protocol that isn't spoken", [frames.frame(1, qpack.write_alone([Field(":method", "CONNECT"), Field(":protocol", "x"), Field(":scheme", "https"), Field(":authority", "a"), Field(":path", "/")]))], codes.MESSAGE_ERROR),
+  ]
+  for one in only {
+    let s = c.open()
+    s.write_last(one.send[0])
+    match s.read_all_within(10_000, 3_000) {
+      ok(data) -> assert(false, "{one.name}: {data.hex()}")
+      err(e) -> assert_eq("{one.name}: {quic.app_code(e) ?? 0}", "{one.name}: {one.code}")
+    }
+  }
+
+  // Unknown frames are passed over, wherever they are; a CONNECT isn't for routes.
+  let s = c.open()
+  s.write_last(unhex("21 02 6161") + asked([]) + unhex("4040 01 62 00 02 6162 21 00 00 01 63"))
+  assert_eq(answer_of(s)?, "200 hello , 3 bytes")
+  let t = c.open()
+  t.write_last(frames.frame(1, qpack.write_alone([Field(":method", "CONNECT"), Field(":authority", "a:1")])))
+  assert(answer_of(t)?.starts_with("501"))
+  let u = c.open()
+  u.write(asked([Field("expect", "100-continue")]))
+  assert_eq(u.read_exact(6)?.hex().slice(0, 2), "01")
+  c.close(codes.NO_ERROR, "")
+  let _ = site.stop(2)
+}
+
+private fn answer_of(s: quic.Stream) -> String! {
+  var data = s.read_all_within(100_000, 3_000)
+  var out = ""
+  while data.len() > 0 {
+    let size = data.byte(1)
+    let from = size < 64 ? 2 : 3
+    let count = size < 64 ? size : (size & 63) * 256 + data.byte(2)
+    let body = data.slice(from, from + count)
+    if data.byte(0) == 1 {
+      let section = qpack.read_alone(body, 10_000)? ?? panic("a table")
+      out = section.fields[0].value + " "
+    } else {
+      out = out + body.to_string_lossy()
+    }
+    data = data.slice(from + count, data.len())
+  }
+  out
+}
+
+// ================================================================ tables
+
+fn test_a_client_with_a_table() -> ! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(hello, blocked: 2, head_time: 500))
+  let c = raw_client(p, site.port)
+  let control = c.open_one_way()
+  control.write(settings())
+  var e = Encoder(4_096)
+  e.most_blocked = 16
+  e.allow(4_096, 4_096)
+  let all = [Field(":method", "GET"), Field(":scheme", "https"), Field(":authority", "shop.example"), Field(":path", "/"), Field("x-name", "Zoé of Laval")]
+  let first = e.section(0, all)
+  let told = e.take()
+
+  // The headers come before what they need.
+  let s = c.open()
+  s.write_last(frames.frame(1, first))
+  match s.read_within(200) {
+    ok(_) -> assert(false, "it can't know")
+    err(_) -> {}
+  }
+  let table = c.open_one_way()
+  table.write(unhex("02") + told)
+  assert_eq(answer_of(s)?, "200 hello Zoé of Laval, 0 bytes")
+
+  // What they need never comes.
+  let gone = c.open()
+  gone.write_last(frames.frame(1, unhex("08 00 80")))
+  match gone.read_within(3_000) {
+    ok(_) -> assert(false, "it can't know")
+    err(e) -> assert_eq(quic.app_code(e), codes.INTERNAL_ERROR)
+  }
+  c.close(codes.NO_ERROR, "")
+
+  // More that wait than are allowed.
+  let d = raw_client(p, site.port)
+  for _ in 0..3 {
+    let one = d.open()
+    one.write_last(frames.frame(1, first))
+  }
+  assert_eq(end_of(d), codes.DECOMPRESSION_FAILED)
+  let _ = site.stop(2)
+
+  // A site without any table.
+  let bare = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), quic.Site(hello, table: 0, blocked: 0))
+  let f = raw_client(p, bare.port)
+  let one = f.open()
+  one.write_last(frames.frame(1, first))
+  assert_eq(end_of(f), codes.DECOMPRESSION_FAILED)
+  let g = raw_client(p, bare.port)
+  let two = g.open_one_way()
+  two.write(unhex("02 3fe11f"))
+  assert_eq(end_of(g), codes.ENCODER_STREAM_ERROR)
+  let _ = bare.stop(2)
+}
+
+// ================================================================ servers
+
+private type Said {
+  name: String
+  // What the server says on a stream of its own, and in its answer.
+  control: Bytes
+  answer: Bytes
+  // What the client is told.
+  code: Int
+}
+
+private fn status(code: Int, more: List[Field]) -> Bytes {
+  var all = [Field(":status", "{code}")]
+  all.append(more)
+  frames.frame(1, qpack.write_alone(all))
+}
+
+private fn raw_server(e: quic.Endpoint, all: List[Said], ends: Channel[Int]) {
+  for one in all {
+    let c = e.accept() ?? panic("closed")
+    say(c, one) catch _ {}
+    ends.send((c.wait_closed_within(5_000) ?? panic("{one.name}: still open")).code)
+  }
+}
+
+private fn say(c: quic.Conn, one: Said) -> ! {
+  let control = c.open_one_way()
+  control.write(one.control)
+  match c.accept() {
+    some(s) -> {
+      let _ = s.read_all_within(100_000, 3_000)
+      s.write_last(one.answer)?
+    }
+    none -> {}
+  }
+}
+
+fn test_servers_that_make_no_sense() -> ! {
+  let p = kit.papers()
+  let e = quic.listen_at(local(), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  let ok = settings()
+  let fine = status(200, [])
+  let all = [
+    Said("a push", ok + unhex("0d 01 01"), fine, codes.FRAME_UNEXPECTED),
+    Said("a priority", ok + unhex("800f0700 01 00"), fine, codes.FRAME_UNEXPECTED),
+    Said("a goodbye for no request", ok + unhex("07 01 01"), fine, codes.ID_ERROR),
+    Said("a promise", ok, unhex("05 01 00"), codes.ID_ERROR),
+    Said("a stream with a push", unhex("01 00"), fine, codes.ID_ERROR),
+  ]
+  let ends: Channel[Int] = channel()
+  spawn raw_server(e, all, ends)
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  for one in all {
+    let _ = web.post("https://127.0.0.1:{e.port}/", 1) catch _ { http.text("") }
+    assert_eq("{one.name}: {ends.receive() ?? 0}", "{one.name}: {one.code}")
+  }
+
+  // Answers that are wrong by themselves.
+  let few = [
+    Said("no code", ok, frames.frame(1, qpack.write_alone([Field("x", "1")])), 0),
+    Said("too many before it", ok, repeated(status(103, []), 40), 0),
+  ]
+  for one in few {
+    spawn raw_server(e, [one], ends)
+    match web.post("https://127.0.0.1:{e.port}/", 1) {
+      ok(r) -> assert(false, "{one.name}: {r.code}")
+      err(why) -> assert(why.message.contains("a code") or why.message.contains("before the answer"), why.message)
+    }
+    web.close_idle()
+    assert_eq(ends.receive(), codes.NO_ERROR)
+  }
+  web.close()
+  e.close(0, "")
+}
+
+private fn repeated(data: Bytes, times: Int) -> Bytes {
+  var out: List[Byte] = []
+  for _ in 0..times {
+    out.append(data)
+  }
+  out.to_bytes()
+}

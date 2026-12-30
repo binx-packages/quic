@@ -1,0 +1,605 @@
+/*
+  h3/site.bx: a server for HTTP/3. It gives requests to the same handlers and routes as
+  BinX's own web server, or, for those who want a body in pieces, to `incoming`.
+*/
+
+import endpoint.conn.{Conn, Stream}
+import endpoint.endpoint.{Endpoint}
+import endpoint.hub.{Totals}
+import endpoint.mail.{Fate}
+import endpoint.server.{Server}
+import endpoint.socket.{Place}
+import h3.codes
+import h3.fields.{Asked}
+import h3.flow.{Capsule, Flow, Link, Priority}
+import h3.frames.{Terms}
+import http
+import process.{Exited}
+import shared
+import tls.identity.{identity_files}
+import transport.connection.{End}
+import wire.reading.{nothing}
+
+// What a server for HTTP/3 does with requests, and what it puts up with. One of `handler`
+// and `incoming` is needed.
+type Site {
+  // `app.answer` of `http.routes()`, or any function of this kind.
+  handler: (fn(http.Request) -> http.Response)? = none
+  // Gets every request as soon as its headers are there, to read and write it in pieces.
+  incoming: (fn(Incoming))? = none
+
+  // ---- limits, for what strangers send
+  // All headers of a request together, each counted with 32 bytes more. A larger one gets
+  // a 431.
+  max_head: Int = 65_536
+  // The body of a request to `handler`, which is kept in memory: a larger one gets a 413.
+  max_body: Int = 16_777_216
+  // Milliseconds for the headers to come, for each next part of a body, and for the client
+  // to take the next part of an answer.
+  head_time: Int = 10_000
+  body_time: Int = 60_000
+  send_time: Int = 60_000
+  // Bytes of headers that a client may have this server remember, and how many requests
+  // may wait for them.
+  table: Int = 4_096
+  blocked: Int = 16
+
+  // ---- what else is spoken
+  // CONNECT for other protocols on a stream (RFC 9220): `incoming` sees `protocol`.
+  connect: Bool = false
+  // Datagrams that belong to a request (RFC 9297). Turns them on for the connection too.
+  datagrams: Bool = false
+  // Remembers headers that are sent often. Saves bytes on slow lines, and costs some time.
+  compress: Bool = false
+  // More settings to say, by their numbers, and who gets streams of kinds that HTTP/3
+  // doesn't know. Without it they're refused.
+  more_terms: Map[Int, Int] = {}
+  other_streams: (fn(Conn, Int, Stream))? = none
+
+  fn terms(self) -> Terms {
+    Terms(table: self.table, blocked: self.blocked, most_head: self.max_head, connect: self.connect, datagrams: self.datagrams, others: self.more_terms)
+  }
+}
+
+// A site that is open.
+type OpenSite {
+  private endpoint: Endpoint
+  private leaving: Fate
+  port: Int
+
+  // How many connections there are, and what was counted.
+  fn totals(self) -> Totals {
+    self.endpoint.totals()
+  }
+
+  // Tells clients of another server, over TCP, that they find the same thing here: the
+  // value of its `Alt-Svc` header, for `seconds`.
+  fn alt_svc(self, seconds: Int) -> String {
+    "h3=\":{self.port}\"; ma={seconds}"
+  }
+
+  /*
+    The same handler, whose answers also say that HTTP/3 is spoken here. Browsers come over
+    TCP first, and look for it from then on:
+
+      let site = quic.site(443, server, quic.Site(app.answer))
+      http.serve_tls(443, "cert.pem", "key.pem", site.announced(app.answer))
+  */
+  fn announced(self, handler: fn(http.Request) -> http.Response) -> fn(http.Request) -> http.Response {
+    let text = self.alt_svc(86_400)
+    fn(req: http.Request) => handler(req).with_header("Alt-Svc", text)
+  }
+
+  // Takes nobody new, says goodbye, lets the requests that are being answered finish for up
+  // to `seconds`, and closes. Gives whether they all did.
+  @ignorable
+  fn stop(self, seconds: Int) -> Bool {
+    self.leaving.set(End("closed here"))
+    self.endpoint.stop()
+    if self.endpoint.wait_closed(seconds * 1_000 + 1) {
+      return true
+    }
+    self.endpoint.close(codes.NO_ERROR, "")
+    let _ = self.endpoint.wait_closed(5_000)
+    false
+  }
+
+  // Waits until somebody stopped it.
+  fn wait(self) {
+    let _ = self.leaving.wait()
+  }
+}
+
+/*
+  A site on all of this computer's addresses:
+
+    let app = http.routes().get('/', home)
+    let site = quic.site(443, quic.Server(
+      identities: [quic.identity_files("cert.pem", "key.pem")],
+    ), quic.Site(app.answer))
+    site.wait()
+*/
+fn site(port: Int, server: Server, s: Site) -> OpenSite! {
+  site_at(Place(port: port), server, s)
+}
+
+// The same at one address, or with other settings for the port.
+fn site_at(place: Place, server: Server, s: Site) -> OpenSite! {
+  match s.handler {
+    none -> match s.incoming {
+      none -> return Invalid("a site needs a `handler` or `incoming`")
+      some(_) -> {}
+    }
+    some(_) -> {}
+  }
+  var all = server
+  if all.protocols.len() == 0 {
+    all.protocols = ["h3"]
+  }
+  all.settings.datagrams = all.settings.datagrams or s.datagrams
+  // A client that comes back counts on these.
+  all.early_note = frames.write_terms(s.terms(), 0)
+  let e = endpoint.listen_at(place, all)?
+  let leaving = mail.fate()
+  let most = all.settings.max_streams
+  spawn e.each(fn(c) => attend_until(c, s, most, leaving))
+  OpenSite(e, leaving, e.port)
+}
+
+/*
+  A whole web server: HTTPS over TCP and HTTP/3 on the same port, with the same routes. It
+  runs until the program is asked to end (Ctrl-C, SIGTERM), and lets the requests that are
+  being answered finish for up to ten seconds.
+
+    quic.serve(443, "cert.pem", "key.pem", app.answer)
+*/
+fn serve(port: Int, cert_file: String, key_file: String, handler: fn(http.Request) -> http.Response) -> ! {
+  serve_with(port, cert_file, key_file, Server(), Site(handler), http.Graceful(10))?
+}
+
+// The same, with settings of your own for the part over UDP.
+fn serve_with(port: Int, cert_file: String, key_file: String, server: Server, s: Site, shutdown: http.Shutdown) -> ! {
+  let handler = match s.handler {
+    some(f) -> f
+    none -> return Invalid("HTTPS and HTTP/3 together need a `handler`")
+  }
+  var udp = server
+  udp.identities.push(identity_files(cert_file, key_file)?)
+  let open = site(port, udp, s)?
+  let seconds = match shutdown {
+    Graceful(n) -> n
+    Immediate -> 0
+  }
+  http.serve_tls_with(port, cert_file, key_file, open.announced(handler), shutdown) catch e {
+    open.stop(0)
+    return e
+  }
+  open.stop(seconds)
+}
+
+// Answers the requests of one connection, that some other endpoint accepted, until it's
+// over.
+fn attend(c: Conn, s: Site) {
+  attend_until(c, s, 100, mail.fate())
+}
+
+private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
+  let others: (fn(Int, Stream))? = match s.other_streams {
+    some(f) -> fn(kind: Int, one: Stream) { f(c, kind, one) }
+    none -> none
+  }
+  let l = flow.link(c, s.terms(), s.compress, others) catch _ { return }
+  let control = l.begin() catch _ { return }
+
+  // Only so many requests are worked on at once: a client that gives its requests up as
+  // fast as it makes them can't have more of them running than one that waits.
+  let places: Channel[Bool] = channel(most)
+  for _ in 0..most {
+    places.send(true)
+  }
+  let exits: Channel[Exited[Int]] = channel(most)
+  spawn mind(l, control, leaving, places, exits, s.send_time)
+  while true {
+    let _ = places.receive()
+    match c.accept() {
+      some(one) -> {
+        l.came.set(one.id / 4 + 1)
+        let p = spawn answer(l, one, s)
+        p.watch_as(one.id, exits)
+      }
+      none -> return
+    }
+  }
+}
+
+// Gives places back, and says goodbye when the site closes.
+private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], exits: Channel[Exited[Int]], send_time: Int) {
+  let over = l.conn.end_channel()
+  let leave = leaving.channel()
+  var ended = 0
+  while true {
+    select {
+      e = exits.receive() -> {
+        ended += 1
+        give_back(l, e, places)
+      }
+      how = over.receive() -> {
+        over.send(how ?? End("closed here"))
+        return
+      }
+      how = leave.receive() -> {
+        leave.send(how ?? End("closed here"))
+        break
+      }
+    }
+  }
+
+  // Requests that come from now on are for somebody else (RFC 9114, 5.2).
+  l.last.set(l.came.get() * 4)
+  control.write(frames.frame(frames.GOAWAY, frames.number_of(l.came.get() * 4))) catch _ {}
+  while ended < l.came.get() {
+    select {
+      e = exits.receive() -> {
+        ended += 1
+        give_back(l, e, places)
+      }
+      how = over.receive() -> {
+        over.send(how ?? End("closed here"))
+        return
+      }
+    }
+  }
+
+  // The last answers get there first.
+  l.conn.settle(send_time) catch _ {}
+  l.conn.close(codes.NO_ERROR, "")
+}
+
+private fn give_back(l: Link, e: Exited[Int]?, places: Channel[Bool]) {
+  let _ = places.send_within(true, 0)
+  match e {
+    some(one) -> match one.how {
+      Crashed(_) -> {
+        l.conn.stream(one.who).reset(codes.INTERNAL_ERROR) catch _ {}
+        l.conn.stream(one.who).stop(codes.INTERNAL_ERROR) catch _ {}
+      }
+      _ -> {}
+    }
+    none -> {}
+  }
+}
+
+// ================================================================ one request
+
+/*
+  A request as it comes, for handlers that read and write in pieces: large files, answers
+  that go on for hours, other protocols.
+
+    fn copy(r: quic.Incoming) -> ! {
+      r.start(200, [http.Header("content-type", "text/plain")])?
+      while true {
+        match r.read()? {
+          some(data) -> r.write(data)?
+          none -> return
+        }
+      }
+    }
+*/
+type Incoming {
+  method: String
+  scheme: String
+  // The host that is asked, and the path with what follows its `?`.
+  authority: String
+  path: String
+  // For CONNECT: what is spoken from now on ("websocket"), or "".
+  protocol: String
+  headers: List[http.Header]
+  // Whether it came as early data: somebody may have recorded it and sent it again.
+  early: Bool
+  private asked: Asked
+  private flow: Flow
+  private site: Site
+  // 0: nothing was answered, 1: the headers, 2: all of it.
+  private answered: shared.Number
+
+  // The value of a header (any case), or none.
+  fn header(self, name: String) -> String? {
+    http.Response(200, "", "", self.headers).header_of(name)
+  }
+
+  // The same request as the handlers of `http` get it, without its body.
+  fn request(self) -> http.Request {
+    fields.to_http(self.asked, nothing(), self.peer())
+  }
+
+  // The client's address, without its port.
+  fn peer(self) -> String {
+    peer_of(self.flow)
+  }
+
+  // ---- its body
+
+  // The next piece, `none` at the end.
+  fn read(self) -> Bytes?! {
+    self.flow.read(262_144, self.site.body_time)?
+  }
+
+  // All of it, or a failure when it's more than `limit` bytes.
+  fn read_all(self, limit: Int) -> Bytes! {
+    self.flow.read_all(limit, self.site.body_time)?
+  }
+
+  // The headers after the body, once it was read to its end.
+  fn trailers(self) -> List[http.Header]! {
+    self.flow.trailers()?
+  }
+
+  // ---- the answer
+
+  // Something before the answer: 103 with headers `link`, so that a browser fetches what
+  // the page will need; or 100, that the body may come.
+  fn inform(self, code: Int, headers: List[http.Header]) -> ! {
+    if code < 100 or code > 199 or self.answered.get() > 0 {
+      return Invalid("codes from 100 to 199 go before the answer, and this is {code}")
+    }
+    self.flow.write_head(fields.write_answer(code, headers)?, nothing(), false)?
+  }
+
+  // The answer's code and headers. The body follows with `write`.
+  fn start(self, code: Int, headers: List[http.Header]) -> ! {
+    if code < 200 {
+      return Invalid("an answer has a code from 200, and this is {code}")
+    }
+    let all = fields.write_answer(code, headers)?
+    if not self.answered.swap(0, 1) {
+      return Conflict("the answer began already")
+    }
+    self.flow.write_head(all, nothing(), false)?
+  }
+
+  fn write(self, data: Bytes) -> ! {
+    self.flow.write(data, self.site.send_time)?
+  }
+
+  fn write_text(self, text: String) -> ! {
+    self.write(text.to_bytes())?
+  }
+
+  fn finish(self) -> ! {
+    self.answered.set(2)
+    self.flow.stream.finish()?
+  }
+
+  // Ends the answer with headers that weren't known before: a checksum, how it went.
+  fn finish_with(self, trailers: List[http.Header]) -> ! {
+    self.answered.set(2)
+    self.flow.finish_with(trailers)?
+  }
+
+  // A whole answer at once, or one that `http.stream` writes.
+  fn answer(self, r: http.Response) -> ! {
+    if not self.answered.swap(0, 2) {
+      return Conflict("the answer began already")
+    }
+    respond(self.flow, self.site, self.method, r)?
+  }
+
+  // ---- other things
+
+  // Datagrams that belong to this request, when both sides allow them: they may get lost.
+  fn send_message(self, data: Bytes) -> ! {
+    self.flow.send_message(data)?
+  }
+
+  // `none` when nothing came in `ms` milliseconds, or when it's over.
+  fn receive_message(self, ms: Int) -> Bytes?! {
+    self.flow.receive_message(ms)?
+  }
+
+  // Messages inside of the body, for protocols that use them (RFC 9297).
+  fn send_capsule(self, c: Capsule) -> ! {
+    self.flow.send_capsule(c)?
+  }
+
+  // The next one of at most `most` bytes; `none` at the end of the body.
+  fn receive_capsule(self, most: Int) -> Capsule?! {
+    self.flow.receive_capsule(most, 0)?
+  }
+
+  // Which answers go first (RFC 9218), instead of what the client asked for.
+  fn prioritize(self, p: Priority) -> ! {
+    self.flow.stream.prioritize(p.urgency, p.in_turns)?
+  }
+
+  // Gives it up, in both directions.
+  fn give_up(self, code: Int) {
+    self.answered.set(2)
+    self.flow.give_up(code)
+  }
+
+  // The stream itself, for a protocol of your own after a CONNECT.
+  fn stream(self) -> Stream {
+    self.flow.stream
+  }
+
+  fn connection(self) -> Conn {
+    self.flow.link.conn
+  }
+}
+
+private fn peer_of(f: Flow) -> String {
+  let at = f.link.address
+  let end = at.find_last(":") ?? at.len()
+  at.slice(0, end).replace("[", "").replace("]", "")
+}
+
+private fn answer(l: Link, s: Stream, site: Site) {
+  if l.last.get() >= 0 and s.id >= l.last.get() {
+    s.reset(codes.REQUEST_REJECTED) catch _ {}
+    s.stop(codes.REQUEST_REJECTED) catch _ {}
+    return
+  }
+  let f = flow.flow(l, s)
+  answer_one(f, site) catch _ {
+    // Whoever was wrong was told already.
+    f.give_up(codes.INTERNAL_ERROR)
+  }
+  f.done()
+}
+
+private fn answer_one(f: Flow, site: Site) -> ! {
+  let section = f.head(site.head_time)?
+  if section.too_large {
+    return refuse(f, site, 431)
+  }
+  let asked = fields.read_request(section.fields) catch e { return f.link.blame(f.stream, e) }
+  if asked.protocol != "" and not site.connect {
+    return f.link.blame(f.stream, codes.wrong(codes.MESSAGE_ERROR, "a protocol that isn't spoken here"))
+  }
+
+  // What came early could be a recording: what changes something waits until the client
+  // has shown that it's really there (RFC 8470).
+  let early = f.is_early()
+  if early and not fields.is_safe(asked.method) {
+    f.link.conn.ready()?
+  }
+  urgent(f, asked)
+  f.begin_body(asked.method == "CONNECT" ? -1 : asked.length)
+
+  match site.incoming {
+    some(run) -> {
+      let answered = shared.number(0)
+      let r = Incoming(
+        method: asked.method,
+        scheme: asked.scheme,
+        authority: asked.authority,
+        path: asked.path,
+        protocol: asked.protocol,
+        headers: asked.headers,
+        early: early and fields.is_safe(asked.method),
+        asked: asked,
+        flow: f,
+        site: site,
+        answered: answered,
+      )
+      run(r)
+      match answered.get() {
+        0 -> refuse(f, site, 500)?
+        1 -> f.stream.finish()?
+        _ -> {}
+      }
+      // What wasn't read isn't wanted.
+      f.stream.stop(codes.NO_ERROR)?
+    }
+    none -> match site.handler {
+      some(handler) -> handle(f, asked, site, handler)?
+      none -> {}
+    }
+  }
+}
+
+private fn handle(f: Flow, asked: Asked, site: Site, handler: fn(http.Request) -> http.Response) -> ! {
+  if asked.method == "CONNECT" {
+    return refuse(f, site, 501)
+  }
+  if asked.length > site.max_body {
+    return refuse(f, site, 413)
+  }
+  for h in asked.headers {
+    if h.name == "expect" and h.value.lower() == "100-continue" {
+      f.write_head(fields.write_answer(100, [])?, nothing(), false)?
+    }
+  }
+  let body = f.read_all(site.max_body, site.body_time) catch e {
+    if e.fields.has("too_large") {
+      return refuse(f, site, 413)
+    }
+    if e.fields.has("timeout") {
+      return refuse(f, site, 408)
+    }
+    return e
+  }
+  let peer = peer_of(f)
+  respond(f, site, asked.method, handler(fields.to_http(asked, body, peer)))?
+}
+
+// An answer that says only what was wrong. The rest of the request isn't wanted.
+private fn refuse(f: Flow, site: Site, code: Int) -> ! {
+  respond(f, site, "", http.text("{code} {http.reason(code)}\n").status(code))?
+  f.stream.stop(codes.NO_ERROR)?
+}
+
+// How urgent the answer is: said for this request before it came, or by its header.
+private fn urgent(f: Flow, asked: Asked) {
+  match f.link.priorities.pull(f.stream.id) {
+    some(p) -> {
+      f.stream.prioritize(p.urgency, p.in_turns) catch _ {}
+      return
+    }
+    none -> {}
+  }
+  for h in asked.headers {
+    if h.name == "priority" {
+      let p = flow.priority(h.value)
+      f.stream.prioritize(p.urgency, p.in_turns) catch _ {}
+    }
+  }
+}
+
+private fn respond(f: Flow, site: Site, method: String, r: http.Response) -> ! {
+  var headers: List[http.Header] = []
+  if r.content_type != "" {
+    headers.push(http.Header("content-type", clean(r.content_type)))
+  }
+  var says_length = false
+  for h in r.headers {
+    says_length = says_length or h.name.lower() == "content-length"
+    headers.push(http.Header(h.name, clean(h.value)))
+  }
+
+  match r.stream {
+    Streamed(run) -> {
+      f.write_head(fields.write_answer(r.code, headers)?, nothing(), method == "HEAD")?
+      if method != "HEAD" {
+        run(http.Stream(
+          conn: f.stream.id,
+          put: fn(_id: Int, text: String) -> Bool { put(f, text, site.send_time) },
+          gone: fn(_id: Int) -> Bool { is_gone(f) },
+          chunked: false,
+        ))
+        f.stream.finish()?
+      }
+      return
+    }
+    // A connection of HTTP/1 that becomes something else: HTTP/3 has CONNECT for that.
+    HandedOver(_) -> return refuse(f, site, 501)
+    NotStreamed -> {}
+  }
+
+  let body = r.body.to_bytes()
+  if not says_length and r.code != 204 and r.code != 304 {
+    headers.push(http.Header("content-length", "{body.len()}"))
+  }
+  let sends = method != "HEAD" and r.code != 204 and r.code != 304
+  f.write_head(fields.write_answer(r.code, headers)?, sends ? body : nothing(), true)?
+}
+
+// A handler's header on one line, as BinX's own server does it.
+private fn clean(text: String) -> String {
+  text.replace("\r", " ").replace("\n", " ").replace("\0", " ")
+}
+
+private fn put(f: Flow, text: String, ms: Int) -> Bool {
+  match f.write(text.to_bytes(), ms) {
+    ok -> true
+    err(_) -> false
+  }
+}
+
+private fn is_gone(f: Flow) -> Bool {
+  let code = f.stream.stopped() catch _ { return true }
+  match code {
+    some(_) -> true
+    none -> false
+  }
+}

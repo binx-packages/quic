@@ -1,0 +1,306 @@
+/*
+  tests/web_test.bx: HTTP/3 from this package's client to its server, on 127.0.0.1: the
+  same routes that BinX's own web server has, and everything that goes in pieces.
+*/
+
+import gzip
+import http
+import quic
+import tests.kit.{Papers}
+
+private type Both {
+  site: quic.OpenSite
+  web: quic.OpenWeb
+  at: String
+
+  fn finish(self) {
+    self.web.close()
+    assert(self.site.stop(5), "it didn't end in time")
+  }
+}
+
+private fn local() -> quic.Place {
+  quic.Place(address: "127.0.0.1")
+}
+
+private fn client(p: Papers, w: quic.Web) -> quic.Web {
+  var all = w
+  all.client.roots = [p.root]
+  all.client.name = "shop.example"
+  all
+}
+
+private fn open_both(s: quic.Site, w: quic.Web) -> Both! {
+  let p = kit.papers()
+  let site = quic.site_at(local(), quic.Server(identities: [p.server(["shop.example"])?]), s)
+  let web = quic.web(client(p, w))
+  Both(site, web, "https://127.0.0.1:{site.port}")
+}
+
+// ================================================================ routes
+
+private type Order {
+  item: String
+  cents: Int
+}
+
+private fn show(req: http.Request) -> http.Response {
+  http.text("order {req.param("id").int() ?? 0} for {req.query("city").text() ?? "?"}, {req.header("x-one") ?? "none"}, {req.ip()}")
+}
+
+private fn store(req: http.Request) -> http.Response! {
+  let o: Order = req.validated()
+  http.json(o).with_header("X-Kept", "yes").status(201)
+}
+
+private fn hello(req: http.Request) -> http.Response {
+  http.text("hello {req.cookie("name").text() ?? "nobody"}").with_cookie("seen", "1")
+}
+
+private fn count_up(_req: http.Request) -> http.Response {
+  http.stream("text/plain", fn(s: http.Stream) {
+    for i in 0..5 {
+      let _ = s.write("{i} ")
+    }
+  })
+}
+
+private fn routes() -> http.Routes {
+  http.routes()
+    .get('/orders/{id}', show)
+    .post('/orders', store)
+    .get('/hello', hello)
+    .get('/count', count_up)
+    .get('/away', fn(_r: http.Request) => http.redirect("/orders/5?city=Laval"))
+    .get('/round', fn(_r: http.Request) => http.redirect("/round"))
+    .post('/moved', fn(_r: http.Request) => http.redirect("/orders/6"))
+    .get('/crash', fn(_r: http.Request) -> http.Response { panic("on purpose") })
+    .get('/empty', fn(_r: http.Request) => http.text("").status(204))
+    .get('/bytes', fn(_r: http.Request) => http.bytes(Bytes.from_list([0, 200, 0, 7]) ?? "".to_bytes(), "image/png"))
+    .get('/packed', packed)
+    .get('/upgrade', fn(_r: http.Request) => http.upgrade("chat", fn(_u: http.Upgraded) {}))
+}
+
+private fn packed(req: http.Request) -> http.Response {
+  if (req.header("accept-encoding") ?? "") != "gzip" {
+    return http.text("plain")
+  }
+  http.bytes(gzip.compress("many words, ".repeat(1_000).to_bytes()), "text/plain").with_header("Content-Encoding", "gzip")
+}
+
+fn test_routes_work_unchanged() -> ! {
+  let b = open_both(quic.Site(routes().answer), quic.Web())
+  let got = b.web.get("{b.at}/orders/12?city=Qu%C3%A9bec")
+  assert_eq(got.code, 200)
+  assert_eq(got.body, "order 12 for Québec, none, 127.0.0.1")
+  assert_eq(got.content_type, "text/plain; charset=utf-8")
+
+  let made = b.web.post("{b.at}/orders", Order("latte", 525))
+  assert_eq(made.code, 201)
+  assert_eq(made.body, '{"item":"latte","cents":525}')
+  assert_eq(made.header_of("x-kept"), "yes")
+  assert_eq(b.web.post("{b.at}/orders", 5)?.code, 422)
+  assert_eq(b.web.put("{b.at}/orders", 5)?.code, 405)
+  assert_eq(b.web.patch("{b.at}/orders", 5)?.code, 405)
+  assert_eq(b.web.delete("{b.at}/nothing")?.code, 404)
+
+  let named = b.web.send(quic.Ask("GET", "{b.at}/hello", [http.Header("Cookie", "name=Zoé")]))
+  assert_eq(named.body, "hello Zoé")
+  assert((named.header_of("set-cookie") ?? "").starts_with("seen=1"), "a cookie")
+  assert_eq(b.web.get("{b.at}/count")?.body, "0 1 2 3 4 ")
+
+  // Only the head, with the length that the body would have.
+  let head = b.web.head("{b.at}/orders/12")
+  assert_eq(head.body, "")
+  assert((head.header_of("content-length") ?? "0") != "0", "a length")
+  assert_eq(b.web.head("{b.at}/count")?.body, "")
+  assert_eq(b.web.get("{b.at}/empty")?.code, 204)
+  assert_eq(b.web.get("{b.at}/bytes")?.body.to_bytes().hex(), "00c80007")
+  assert_eq(b.web.get("{b.at}/upgrade")?.code, 501)
+
+  // A handler that stops is that request's end, and nobody else's.
+  match b.web.get("{b.at}/crash") {
+    ok(r) -> assert_eq(r.code, 500)
+    err(e) -> assert_eq(quic.app_code(e), 0x102)
+  }
+  assert_eq(b.web.get("{b.at}/orders/1")?.code, 200)
+  assert_eq(b.site.totals().accepted, 1)
+  b.finish()
+}
+
+fn test_other_places_and_packed_answers() -> ! {
+  let b = open_both(quic.Site(routes().answer), quic.Web())
+  assert(b.web.get("{b.at}/away")?.body.starts_with("order 5 for Laval"), "it follows")
+  assert(b.web.post("{b.at}/moved", 1)?.body.starts_with("order 6"), "and asks with GET")
+  assert_eq(b.web.get("{b.at}/round")?.code, 303)
+  assert_eq(b.web.get("{b.at}/packed")?.body, "many words, ".repeat(1_000))
+  let raw = b.web.send(quic.Ask("GET", "{b.at}/packed", [http.Header("Accept-Encoding", "br")]))
+  assert_eq(raw.body, "plain")
+  let as_is = b.web.send(quic.Ask("GET", "{b.at}/packed", [http.Header("Accept-Encoding", "gzip")]))
+  assert_eq(as_is.header_of("content-encoding"), "gzip")
+  b.finish()
+}
+
+fn test_many_at_once() -> ! {
+  let b = open_both(quic.Site(routes().answer), quic.Web(compress: true))
+  let done: Channel[String!] = channel()
+  for i in 0..300 {
+    spawn fetch(b.web, "{b.at}/orders/{i}?city=Laval", done)
+  }
+  for _ in 0..300 {
+    let got = (done.receive() ?? panic("closed"))?
+    assert(got.starts_with("order "), got)
+  }
+  assert_eq(b.site.totals().accepted, 1)
+  b.finish()
+}
+
+private fn fetch(web: quic.OpenWeb, url: String, done: Channel[String!]) {
+  let r = web.send(quic.Ask("GET", url, [http.Header("x-one", "the same each time")]))
+  let text: String! = match r {
+    ok(one) -> one.body
+    err(e) -> err_text(e)
+  }
+  done.send(text)
+}
+
+private fn err_text(e: Error) -> String {
+  "failed: {e.message}"
+}
+
+// ================================================================ limits
+
+fn test_what_is_too_large_or_too_slow() -> ! {
+  let b = open_both(quic.Site(routes().answer, max_head: 2_000, max_body: 100_000, head_time: 300, body_time: 300), quic.Web())
+  let big = "A".repeat(100_001).to_bytes()
+  assert_eq(b.web.send(quic.Ask("POST", "{b.at}/orders", [], big))?.code, 413)
+
+  // Without a length it's found out on the way.
+  let x = b.web.open(quic.Ask("POST", "{b.at}/orders"))
+  x.write(big)
+  assert_eq(x.answer()?.code, 413)
+  x.close()
+
+  let head = b.web.send(quic.Ask("GET", "{b.at}/hello", [http.Header("x-long", "z".repeat(3_000))]))
+  assert_eq(head.code, 431)
+
+  // Nothing more comes.
+  let slow = b.web.open(quic.Ask("POST", "{b.at}/orders"))
+  slow.write_text("half")
+  assert_eq(slow.answer()?.code, 408)
+  slow.close()
+  b.finish()
+
+  // A client has limits too.
+  let c = open_both(quic.Site(fn(_r: http.Request) => http.text("z".repeat(5_000)).with_header("X-Long", "z".repeat(3_000))), quic.Web(max_body: 1_000))
+  let why = c.web.get("{c.at}/") catch e { return check_body(c, e) }
+  assert(false, "{why.code}")
+}
+
+private fn check_body(c: Both, e: Error) -> ! {
+  assert_eq(e.message, "a body of more than 1000 bytes")
+  c.finish()
+  let d = open_both(quic.Site(fn(_r: http.Request) => http.text("z").with_header("X-Long", "z".repeat(3_000))), quic.Web(max_head: 1_000))
+  match d.web.get("{d.at}/") {
+    ok(r) -> assert(false, "{r.code}")
+    err(why) -> assert(why.message.contains("max_head") or why.message.contains("headers"), why.message)
+  }
+  d.finish()
+}
+
+// ================================================================ in pieces
+
+private fn pieces(r: quic.Incoming) {
+  serve_pieces(r) catch e { print("{r.path}: {e.message}") }
+}
+
+private fn serve_pieces(r: quic.Incoming) -> ! {
+  match r.path {
+    "/copy" -> {
+      r.inform(103, [http.Header("Link", "</style.css>; rel=preload")])
+      r.start(200, [http.Header("Content-Type", "text/plain")])
+      while true {
+        match r.read()? {
+          some(data) -> r.write(data)
+          none -> break
+        }
+      }
+      let after = r.trailers()
+      r.finish_with([http.Header("X-Sum", after[0].value)])
+    }
+    "/who" -> r.answer(http.text("{r.method} {r.scheme} {r.header("X-A") ?? ""} {r.peer()} {r.early} {r.request().url().path}"))
+    "/silent" -> {}
+    "/open" -> r.start(200, [])
+    "/twice" -> {
+      r.answer(http.text("one"))
+      match r.answer(http.text("two")) {
+        ok -> assert(false)
+        err(e) -> assert_eq(e.message, "the answer began already")
+      }
+      match r.start(200, []) {
+        ok -> assert(false)
+        err(e) -> assert_eq(e.message, "the answer began already")
+      }
+      match r.inform(103, []) {
+        ok -> assert(false)
+        err(e) -> assert(e.message.contains("go before the answer"))
+      }
+    }
+    "/wrong" -> {
+      match r.start(103, []) {
+        ok -> assert(false)
+        err(e) -> assert(e.message.contains("from 200"))
+      }
+      match r.start(200, [http.Header("x", "a\nb")]) {
+        ok -> assert(false)
+        err(e) -> assert(e.message.contains("can't have"))
+      }
+      r.answer(http.text("fine"))
+    }
+    "/later" -> {
+      r.prioritize(quic.Priority(7, true))
+      r.write_text("never")?
+    }
+    _ -> r.give_up(5)
+  }
+}
+
+fn test_bodies_in_pieces() -> ! {
+  let b = open_both(quic.Site(incoming: pieces), quic.Web())
+  let x = b.web.open(quic.Ask("PUT", "{b.at}/copy"))
+  let early = x.next_head()
+  assert_eq(early.code, 103)
+  assert_eq(early.headers, [http.Header("link", "</style.css>; rel=preload")])
+  let large = "0123456789".repeat(20_000).to_bytes()
+  let kept: Channel[Bytes!] = channel(1)
+  spawn read_body(x, kept)
+  x.write_text("first, ")
+  x.write(large)
+  x.finish_with([http.Header("x-sum", "42")])
+  let got = (kept.receive() ?? panic("closed"))?
+  assert_eq(got.len(), 200_007)
+  assert_eq(x.trailers()?, [http.Header("x-sum", "42")])
+  x.close()
+  x.close()
+
+  assert_eq(b.web.send(quic.Ask("GET", "{b.at}/who", [http.Header("x-a", "é")]))?.body, "GET https é 127.0.0.1 false /who")
+  assert_eq(b.web.get("{b.at}/silent")?.code, 500)
+  assert_eq(b.web.get("{b.at}/open")?.code, 200)
+  assert_eq(b.web.get("{b.at}/twice")?.body, "one")
+  assert_eq(b.web.get("{b.at}/wrong")?.body, "fine")
+  match b.web.get("{b.at}/gone") {
+    ok(r) -> assert(false, "{r.code}")
+    err(e) -> assert_eq(quic.app_code(e), 5)
+  }
+  b.finish()
+}
+
+private fn read_body(x: quic.Exchange, kept: Channel[Bytes!]) {
+  let got = read_it(x)
+  kept.send(got)
+}
+
+private fn read_it(x: quic.Exchange) -> Bytes! {
+  assert_eq(x.answer()?.code, 200)
+  x.read_all(1_000_000)?
+}

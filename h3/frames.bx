@@ -1,0 +1,144 @@
+/*
+  h3/frames.bx: what HTTP/3 puts on streams (RFC 9114, 6 and 7): streams that begin with a
+  number for their kind, and frames with a kind and a length.
+*/
+
+import h3.codes.{foul, FRAME_ERROR, SETTINGS_ERROR}
+import wire.reading.{Reader}
+import wire.writing.{Writer}
+
+// ---- kinds of streams with one direction
+let CONTROL = 0
+let PUSH = 1
+let ENCODER = 2
+let DECODER = 3
+
+// ---- kinds of frames
+let DATA = 0
+let HEADERS = 1
+let CANCEL_PUSH = 3
+let SETTINGS = 4
+let PUSH_PROMISE = 5
+let GOAWAY = 7
+let MAX_PUSH_ID = 13
+let PRIORITY_REQUEST = 0xF0700
+let PRIORITY_PUSH = 0xF0701
+
+// ---- settings
+let TABLE_SIZE = 1
+let MOST_HEAD = 6
+let MOST_BLOCKED = 7
+let CONNECT_PROTOCOL = 8
+let DATAGRAMS = 0x33
+
+// What one side takes.
+type Terms {
+  // How large the table of headers may be, and how many messages may wait for it.
+  table: Int = 0
+  blocked: Int = 0
+  // How much a message's headers may count for; -1 when it wasn't said.
+  most_head: Int = -1
+  // CONNECT for other protocols (RFC 9220).
+  connect: Bool = false
+  datagrams: Bool = false
+  // Everything else that was said.
+  others: Map[Int, Int] = {}
+}
+
+// Whether a kind of frame means nothing here, and may be anything (7.2.8, 9). The kinds
+// that HTTP/2 had aren't allowed.
+fn is_unknown(kind: Int) -> Bool {
+  match kind {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 13, 0xF0700, 0xF0701 -> false
+    _ -> true
+  }
+}
+
+fn frame(kind: Int, body: Bytes) -> Bytes {
+  var w = Writer()
+  w.varint(kind)
+  w.block(body)
+  w.done()
+}
+
+// The beginning of a frame of `size` bytes.
+fn frame_head(kind: Int, size: Int) -> Bytes {
+  var w = Writer()
+  w.varint(kind)
+  w.varint(size)
+  w.done()
+}
+
+// `grease` is a setting that nobody knows, so that the other side doesn't forget to
+// ignore those (7.2.4.1).
+fn write_terms(t: Terms, grease: Int) -> Bytes {
+  var w = Writer()
+  for id, value in ({TABLE_SIZE: t.table, MOST_BLOCKED: t.blocked, CONNECT_PROTOCOL: t.connect ? 1 : 0, DATAGRAMS: t.datagrams ? 1 : 0}) {
+    if value > 0 {
+      w.varint(id)
+      w.varint(value)
+    }
+  }
+  if t.most_head >= 0 {
+    w.varint(MOST_HEAD)
+    w.varint(t.most_head)
+  }
+  for id, value in t.others {
+    w.varint(id)
+    w.varint(value)
+  }
+  w.varint(0x1F * grease + 0x21)
+  w.varint(grease)
+  frame(SETTINGS, w.done())
+}
+
+fn read_terms(body: Bytes) -> Terms! {
+  var r = Reader(body)
+  var t = Terms()
+  var seen: List[Int] = []
+  while not r.is_done() {
+    let id = r.varint() catch _ { return cut() }
+    let value = r.varint() catch _ { return cut() }
+    if seen.contains(id) {
+      return foul(SETTINGS_ERROR, "a setting that is said twice: {id}")
+    }
+    seen.push(id)
+    match id {
+      1 -> t.table = value
+      6 -> t.most_head = value
+      7 -> t.blocked = value
+      8 -> t.connect = yes_or_no(value)?
+      0x33 -> t.datagrams = yes_or_no(value)?
+      0, 2, 3, 4, 5 -> return foul(SETTINGS_ERROR, "a setting of HTTP/2: {id}")
+      _ -> t.others[id] = value
+    }
+  }
+  t
+}
+
+private fn cut() -> Error {
+  foul(FRAME_ERROR, "settings that are cut short")
+}
+
+private fn yes_or_no(value: Int) -> Bool! {
+  if value > 1 {
+    return foul(SETTINGS_ERROR, "a setting that is 0 or 1, and not {value}")
+  }
+  value == 1
+}
+
+// A frame that holds one number: GOAWAY, CANCEL_PUSH, MAX_PUSH_ID.
+fn read_number(body: Bytes) -> Int! {
+  var r = Reader(body)
+  let n = r.varint() catch _ { return foul(FRAME_ERROR, "a number that is cut short") }
+  if not r.is_done() {
+    return foul(FRAME_ERROR, "a frame that goes on after its number")
+  }
+  n
+}
+
+fn number_of(n: Int) -> Bytes {
+  var w = Writer()
+  w.varint(n)
+  w.done()
+}

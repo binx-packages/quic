@@ -59,6 +59,10 @@ enum Mail {
   Read(id: Int, most: Int, until: Int, reply: Channel[Piece!])
   // Whether everything that was written arrived.
   Arrival(id: Int, until: Int, reply: Channel[Int!])
+  // Whether everything of every stream did.
+  Settle(until: Int, reply: Channel[Int!])
+  // The code with which the other side said that it wants no more of a stream.
+  WhyStopped(id: Int, reply: Channel[Int?!])
   FinishStream(id: Int)
   ResetStream(id: Int, code: Int, keep: Int)
   StopStream(id: Int, code: Int)

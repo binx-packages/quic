@@ -20,6 +20,11 @@ type Conn {
 
   // ================================================================ streams
 
+  // An open stream by its number.
+  fn stream(self, id: Int) -> Stream {
+    Stream(self, id)
+  }
+
   // Opens a stream with two directions. Waits while the other side takes no more of them.
   // It's told about it with the first bytes that are written.
   fn open(self) -> Stream! {
@@ -188,6 +193,13 @@ type Conn {
     tell(self, mail.Close(code, why, false)) catch _ {}
   }
 
+  // Waits until everything that was written on every stream arrived, at most `ms`
+  // milliseconds: `close` doesn't wait for it.
+  fn settle(self, ms: Int) -> ! {
+    let reply: Channel[Int!] = channel(1)
+    let _ = ask(self, mail.Settle(moment(ms), reply), reply)?
+  }
+
   // Waits for the end, and says how it came.
   fn wait_closed(self) -> End {
     self.fate.wait()
@@ -195,6 +207,18 @@ type Conn {
 
   fn wait_closed_within(self, ms: Int) -> End? {
     self.fate.wait_within(ms)
+  }
+
+  // The end as a channel, for a `select`. Whoever takes it puts it back.
+  fn end_channel(self) -> Channel[End] {
+    self.fate.channel()
+  }
+
+  fn is_open(self) -> Bool {
+    match self.ended() {
+      some(_) -> false
+      none -> true
+    }
   }
 
   // How it ended, `none` while it's open.
@@ -322,6 +346,13 @@ type Stream {
   fn arrived_within(self, ms: Int) -> ! {
     let reply: Channel[Int!] = channel(1)
     let _ = ask(self.conn, mail.Arrival(self.id, moment(ms), reply), reply)?
+  }
+
+  // The code with which the other side said that it wants no more of this, `none` while it
+  // does.
+  fn stopped(self) -> Int?! {
+    let reply: Channel[Int?!] = channel(1)
+    ask(self.conn, mail.WhyStopped(self.id, reply), reply)?
   }
 
   // Gives it up: what didn't leave yet never does. `code` says why to the other side.

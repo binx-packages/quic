@@ -62,6 +62,7 @@ type Keeper {
   private nexts: List[List[Waiting[Int?]]] = [[], []]
   private messages: List[Waiting[Bytes?]] = []
   private readies: List[Waiting[Int]] = []
+  private settles: List[Waiting[Int]] = []
   private ways: Map[Int, Waiting[Int]] = {}
   // Streams of the other side that nobody took yet.
   private came: List[List[Int]] = [[], []]
@@ -168,6 +169,14 @@ type Keeper {
         self.give_streams(kind)
       }
       Arrival(id, until, reply) -> self.arrival(id, Waiting(reply, until))
+      Settle(until, reply) -> {
+        self.settles.push(Waiting(reply, until))
+        self.be_patient(until)
+      }
+      WhyStopped(id, reply) -> {
+        let code = self.stopped[id]
+        reply.send(code)
+      }
       FinishStream(id) -> self.core.finish_stream(id)
       ResetStream(id, code, keep) -> {
         self.core.reset(id, code, keep)
@@ -478,6 +487,12 @@ type Keeper {
       self.send_outbox()
     }
     self.try_ways(time.now_ns() / 1_000)
+    if self.settles.len() > 0 and self.core.is_settled() {
+      for w in self.settles {
+        w.reply.send(0)
+      }
+      self.settles = []
+    }
   }
 
   private var fn tell(self, e: Event) {
@@ -635,6 +650,9 @@ type Keeper {
     for w in self.readies {
       w.reply.send(e)
     }
+    for w in self.settles {
+      w.reply.send(e)
+    }
     for w in self.ways.values() {
       w.reply.send(e)
     }
@@ -700,6 +718,8 @@ type Keeper {
     self.messages = messages
     let readies = self.still(self.readies, now, "the handshake")
     self.readies = readies
+    let settles = self.still(self.settles, now, "the arrival of everything")
+    self.settles = settles
   }
 
   // Those who go on waiting.

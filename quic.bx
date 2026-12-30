@@ -12,7 +12,7 @@
 
   This file is the door. What it opens is in a folder for each topic: endpoint/ ports,
   clients, servers and connections as a program holds them, transport/ one connection
-  without any network, congestion/ how fast to send, tls/ the handshake, protection/ the
+  without any network, h3/ HTTP/3, congestion/ how fast to send, tls/ the handshake, protection/ the
   keys of packets, curves/ and wire/ the formats.
 */
 
@@ -26,6 +26,12 @@ export endpoint.mail.{Piece, Report}
 export endpoint.memory.{Memory, memory}
 export endpoint.server.{Decision, Server, Visitor}
 export endpoint.socket.{Place}
+export h3.codes.{h3_code}
+export h3.fields.{Answered}
+export h3.flow.{Capsule, Priority}
+export h3.frames.{Terms}
+export h3.site.{Incoming, OpenSite, Site, attend, serve, serve_with, site, site_at}
+export h3.web.{Ask, Exchange, OpenWeb, Talk, Web, speak_to, web, web_at}
 export protection.keys.{Suite}
 export tls.exchange.{Group}
 export tls.handshake.{Clients}

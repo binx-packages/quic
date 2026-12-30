@@ -1,0 +1,120 @@
+/*
+  h3/inlet.bx: reads frames from a stream, in whatever pieces they come. Nothing is kept
+  that is larger than the reader asks for.
+*/
+
+import endpoint.conn.{Stream}
+import endpoint.errors.{too_late}
+import h3.codes.{EXCESSIVE_LOAD, foul, FRAME_ERROR}
+import time
+import wire.reading.{Reader}
+
+// How much of a stream is taken at once.
+let MOST = 262_144
+
+type Inlet {
+  stream: Stream
+  // The moment, in milliseconds, by which what is read has to be there; 0 for never.
+  until: Int = 0
+  // Whether what was read came as early data.
+  early: Bool = false
+  private held: Bytes = "".to_bytes()
+  private at: Int = 0
+
+  private fn left(self) -> Int {
+    self.held.len() - self.at
+  }
+
+  // One piece more; false at the end of the stream.
+  private var fn fill(self) -> Bool! {
+    let ms = self.until == 0 ? 0 : self.until - time.now_ms()
+    if self.until > 0 and ms <= 0 {
+      return too_late("reading from stream {self.stream.id}")
+    }
+    let piece = self.stream.read_piece(MOST, ms)?
+    self.early = self.early or piece.early
+    match piece.data {
+      some(data) -> {
+        self.held = self.left() == 0 ? data : self.held.slice(self.at, self.held.len()) + data
+        self.at = 0
+        true
+      }
+      none -> false
+    }
+  }
+
+  // A number, or `none` when the stream ends before it.
+  var fn varint(self) -> Int?! {
+    while true {
+      if self.left() > 0 {
+        let size = 1 << (self.held.byte(self.at) >> 6)
+        if self.left() >= size {
+          var r = Reader(self.held, self.at)
+          let n = r.varint()?
+          self.at += size
+          return n
+        }
+      }
+      let more = self.fill()?
+      if not more {
+        if self.left() > 0 {
+          return cut()
+        }
+        return none
+      }
+    }
+  }
+
+  // The length of a frame, which has to be there.
+  var fn size(self) -> Int! {
+    let n = self.varint()?
+    match n {
+      some(size) -> size
+      none -> return cut()
+    }
+  }
+
+  // A whole body of `count` bytes, which may be `most` at most.
+  var fn take(self, count: Int, most: Int) -> Bytes! {
+    if count > most {
+      return foul(EXCESSIVE_LOAD, "a frame of {count} bytes, where {most} are the most")
+    }
+    while self.left() < count {
+      let more = self.fill()?
+      if not more {
+        return cut()
+      }
+    }
+    self.at += count
+    self.held.slice(self.at - count, self.at)
+  }
+
+  // What is there, at most `most` bytes; `none` at the end.
+  var fn some_of(self, most: Int) -> Bytes?! {
+    if self.left() == 0 {
+      let more = self.fill()?
+      if not more {
+        return none
+      }
+    }
+    let count = self.left() < most ? self.left() : most
+    self.at += count
+    self.held.slice(self.at - count, self.at)
+  }
+
+  // Goes past a body that means nothing here.
+  var fn skip(self, count: Int) -> ! {
+    var rest = count
+    while rest > 0 {
+      let piece = self.some_of(rest)?
+      match piece {
+        some(data) -> rest -= data.len()
+        none -> return cut()
+      }
+    }
+  }
+}
+
+private fn cut() -> Error {
+  foul(FRAME_ERROR, "a frame that is cut short")
+}

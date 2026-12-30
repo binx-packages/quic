@@ -1,0 +1,129 @@
+/*
+  h3/coder.bx: the process that keeps the tables of headers of one connection, when there
+  are any (QPACK's dynamic table): all requests share them, and each has a process of its
+  own. Most headers need no table, and never come here.
+*/
+
+import endpoint.conn.{Conn, Stream}
+import h3.codes.{foul}
+import h3.frames.{Terms}
+import h3.qpack.{Decoder, Encoder, Field, Section}
+
+enum Note {
+  // Headers that came on a stream.
+  Open(stream: Int, data: Bytes, reply: Channel[Section!])
+  // The other side filled its table, or says what it read.
+  Table(data: Bytes)
+  Heard(data: Bytes)
+  // Nobody reads this stream's headers any more.
+  Drop(stream: Int)
+  // Headers to write.
+  Close(stream: Int, fields: List[Field], reply: Channel[Bytes!])
+  // The other side's settings.
+  Allowed(terms: Terms)
+}
+
+private type Pending {
+  stream: Int
+  data: Bytes
+  reply: Channel[Section!]
+}
+
+type Coder {
+  conn: Conn
+  decoder: Decoder
+  encoder: Encoder
+  // The most that this side's own table may take, 0 to use none.
+  own: Int
+  most_head: Int
+  most_blocked: Int
+  waiting: List[Pending] = []
+  // The streams that go with the tables, opened when there is something to say.
+  to_table: Stream? = none
+  to_answers: Stream? = none
+
+  var fn take(self, n: Note) -> ! {
+    match n {
+      Open(stream, data, reply) -> self.read(Pending(stream, data, reply))?
+      Table(data) -> {
+        self.decoder.instructions(data)?
+        let all = self.waiting
+        self.waiting = []
+        for one in all {
+          self.read(one)?
+        }
+      }
+      Heard(data) -> self.encoder.answers(data)?
+      Drop(stream) -> {
+        self.waiting = self.waiting.filter(fn(one) => one.stream != stream)
+        self.decoder.cancel(stream)
+      }
+      Close(stream, fields, reply) -> {
+        let data = self.encoder.section(stream, fields)
+        // The table goes first, or the other side waits for it.
+        self.tell_table()?
+        reply.send(data)
+      }
+      Allowed(terms) -> {
+        self.encoder.most_blocked = terms.blocked
+        self.encoder.allow(terms.table, self.own)
+        self.tell_table()?
+      }
+    }
+    let said = self.decoder.take()
+    if said.len() > 0 {
+      let s = opened(self.conn, self.to_answers, frames.DECODER)?
+      self.to_answers = s
+      s.write(said)?
+    }
+  }
+
+  private var fn tell_table(self) -> ! {
+    let said = self.encoder.take()
+    if said.len() > 0 {
+      let s = opened(self.conn, self.to_table, frames.ENCODER)?
+      self.to_table = s
+      s.write(said)?
+    }
+  }
+
+  private var fn read(self, p: Pending) -> ! {
+    let got = self.decoder.section(p.stream, p.data, self.most_head)?
+    match got {
+      some(s) -> p.reply.send(s)
+      none -> {
+        if self.waiting.len() >= self.most_blocked {
+          return foul(codes.DECOMPRESSION_FAILED, "more messages that wait for the table than were allowed")
+        }
+        self.waiting.push(p)
+      }
+    }
+  }
+}
+
+private fn opened(c: Conn, s: Stream?, kind: Int) -> Stream! {
+  match s {
+    some(one) -> one
+    none -> {
+      let one = c.open_one_way()?
+      one.write(frames.number_of(kind))?
+      one
+    }
+  }
+}
+
+// Works until the connection is over; a mistake of the other side's ends it.
+fn work(first: Coder, notes: Channel[Note]) {
+  var c = first
+  while true {
+    match notes.receive_within(1_000) {
+      Message(n) -> c.take(n) catch e {
+        c.conn.close(codes.h3_code(e) ?? codes.INTERNAL_ERROR, e.message)
+        return
+      }
+      _ -> if not c.conn.is_open() {
+        return
+      }
+    }
+  }
+}

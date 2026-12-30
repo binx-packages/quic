@@ -6,7 +6,6 @@
 
 let DATAGRAM_ERROR = 0x33
 let NO_ERROR = 0x100
-let GENERAL_PROTOCOL_ERROR = 0x101
 let INTERNAL_ERROR = 0x102
 let STREAM_CREATION_ERROR = 0x103
 let CLOSED_CRITICAL_STREAM = 0x104
@@ -20,7 +19,6 @@ let REQUEST_REJECTED = 0x10B
 let REQUEST_CANCELLED = 0x10C
 let REQUEST_INCOMPLETE = 0x10D
 let MESSAGE_ERROR = 0x10E
-let CONNECT_ERROR = 0x10F
 let DECOMPRESSION_FAILED = 0x200
 let ENCODER_STREAM_ERROR = 0x201
 let DECODER_STREAM_ERROR = 0x202
@@ -42,4 +40,15 @@ fn is_only_here(e: Error) -> Bool {
 // The number that a failure carries, or none: then it's something of the connection's.
 fn h3_code(e: Error) -> Int? {
   (e.fields["h3"] ?? "").to_int()
+}
+
+// Whether the server says that it didn't look at a request: it may be sent again.
+fn is_rejected(e: Error) -> Bool {
+  (e.fields["app"] ?? "") == "{REQUEST_REJECTED}"
+}
+
+// Whether the connection ended without anybody being wrong: nobody used it for a while, or
+// the server went away.
+fn is_lost(e: Error) -> Bool {
+  e.fields.has("quic") or (e.fields["app"] ?? "") == "{NO_ERROR}"
 }

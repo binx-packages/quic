@@ -238,6 +238,7 @@ private fn service(s: Server) -> Service! {
       sealer: sealer,
       once: tickets.once(s.early_window, MOST_USED),
       tickets: s.tickets,
+      note: s.early_note,
       limits: [t.window, t.stream_window, t.max_streams, t.max_one_way_streams],
       key_log: s.key_log,
     ),

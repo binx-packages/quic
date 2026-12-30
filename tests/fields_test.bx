@@ -1,0 +1,139 @@
+/*
+  tests/fields_test.bx: which headers make a request or an answer, and which are refused
+  (RFC 9114, 4.2 and 4.3), and settings.
+*/
+
+import h3.codes
+import h3.fields
+import h3.flow.{Priority}
+import h3.frames.{Terms}
+import h3.qpack.{Field}
+import http
+import wire.hex.{unhex}
+
+// "name: value" lines, as headers.
+private fn lines(all: List[String]) -> List[Field] {
+  all.map(fn(one) => Field(one.slice(0, one.find(": ") ?? 0), one.slice((one.find(": ") ?? 0) + 2, one.len())))
+}
+
+let GOOD = [":method: GET", ":scheme: https", ":authority: cafe.example", ":path: /menu"]
+
+private fn refused[T](got: T!, text: String, about: String) {
+  match got {
+    ok(_) -> assert(false, "{about} was taken")
+    err(e) -> assert(e.message.contains(text), "{about}: {e.message}")
+  }
+}
+
+fn test_a_request() -> ! {
+  let a = fields.read_request(lines([":method: POST", ":path: /a?b=c?d", ":scheme: https", "host: cafe.example:8443", "content-length: 12", "cookie: a=1", "x-empty: ", "te: trailers", "cookie: b=2", "content-length: 12"]))
+  assert_eq(a.authority, "cafe.example:8443")
+  assert_eq(a.length, 12)
+  let r = fields.to_http(a, "é, 12 bytes".to_bytes(), "203.0.113.9")
+  assert_eq(r.header("host"), "cafe.example:8443")
+  assert_eq(r.cookie("a").int(), 1)
+  assert_eq(r.cookie("b").int(), 2)
+  assert_eq(r.query("b").text(), "c?d")
+  assert_eq(r.path, "/a")
+  assert_eq(r.version, "HTTP/3")
+  assert_eq(r.body, "é, 12 bytes")
+  assert(r.secure)
+
+  let c = fields.read_request(lines([":method: CONNECT", ":authority: 192.0.2.7:443"]))
+  assert_eq(c.authority, "192.0.2.7:443")
+  let w = fields.read_request(lines([":method: CONNECT", ":protocol: websocket", ":scheme: https", ":authority: [2001:db8::1]", ":path: /chat"]))
+  assert_eq(w.protocol, "websocket")
+  assert_eq(fields.read_request(lines([":method: OPTIONS", ":scheme: https", ":authority: a", ":path: *"]))?.path, "*")
+}
+
+fn test_requests_that_are_refused() {
+  let more = {
+    "A: b": "a name", ": b": "a name", "x y: b": "a name", "x: a\nb": "a value", "x: a\r": "a value", "x:  a": "a value", "x: a ": "a value", "x: \0": "a value",
+    "connection: close": "doesn't have", "transfer-encoding: chunked": "doesn't have", "upgrade: x": "doesn't have", "te: gzip": "doesn't have", "keep-alive: 5": "doesn't have",
+    "content-length: -1": "isn't a number", "content-length: +1": "isn't a number", "content-length: 1x": "isn't a number", "content-length: ": "isn't a number", "content-length: 9999999999999999999": "can't be",
+    "host: other.example": "two hosts", ":path: /two": "wrong place", ":status: 200": "with :status", ":protocol: x": "isn't a CONNECT",
+  }
+  for line, why in more {
+    var all = GOOD
+    all.push(line)
+    refused(fields.read_request(lines(all)), why, line)
+  }
+  let whole = [
+    [":method: GET", ":scheme: https", ":authority: a"], [":method: GET", ":authority: a", ":path: /"], [":scheme: https", ":authority: a", ":path: /"], [":method: GET", ":scheme: https", ":authority: a", ":path: menu"],
+    [":method: GET", ":scheme: https", ":authority: a", ":path: *"], [":method: GET", ":scheme: https", ":authority: a", ":path: /a b"], [":method: G T", ":scheme: https", ":authority: a", ":path: /"],
+    [":method: GET", ":scheme: https", ":authority: a/b", ":path: /"], [":method: GET", ":scheme: https", ":authority: me@a", ":path: /"], [":method: GET", "x: 1", ":scheme: https", ":authority: a", ":path: /"],
+    [":method: CONNECT", ":scheme: https", ":authority: a", ":path: /"], [":method: CONNECT"], [":method: GET", ":scheme: https", ":path: /", "host: a", "host: b"], [":method: GET", ":scheme: https", ":authority: a", ":path: /", "content-length: 1", "content-length: 2"], [],
+  ]
+  for one in whole {
+    refused(fields.read_request(lines(one)), "", one.join(", "))
+  }
+}
+
+fn test_answers() -> ! {
+  let a = fields.read_answer(lines([":status: 200", "content-length: 5", "set-cookie: a=1", "set-cookie: b=2"]))
+  assert_eq(a.code, 200)
+  assert_eq(a.length, 5)
+  assert_eq(a.headers.len(), 3)
+  for one in [[], ["x: 1"], [":status: 20"], [":status: 101"], [":status: 999"], [":status: abc"], [":status: 200", ":status: 200"], ["x: 1", ":status: 200"], [":status: 200", ":path: /"], [":status: 200", "Up: 1"]] {
+    refused(fields.read_answer(lines(one)), "", one.join(", "))
+  }
+  refused(fields.read_trailers(lines([":path: /"])), "after the body", "a trailer")
+  refused(fields.read_trailers(lines(["x: \n"])), "after the body", "a trailer")
+}
+
+fn test_what_a_program_asks_for() -> ! {
+  let good = fields.Asked("GET", authority: "a", path: "/", headers: [http.Header("Connection", "close"), http.Header("X-One", " 1 ")])
+  assert_eq(fields.write_request(good)?.len(), 5)
+  let bad = {
+    "a method": fields.Asked("G T", authority: "a", path: "/"),
+    "a host": fields.Asked("GET", path: "/"),
+    "begins with /": fields.Asked("GET", authority: "a", path: "x"),
+    "spaces": fields.Asked("GET", authority: "a", path: "/a b"),
+    "line breaks": fields.Asked("GET", authority: "a", path: "/a\nb"),
+    "can't have": fields.Asked("GET", authority: "a", path: "/", headers: [http.Header("x", "a\r\nb: c")]),
+  }
+  for why, one in bad {
+    refused(fields.write_request(one), why, why)
+  }
+  let c = fields.write_request(fields.Asked("CONNECT", authority: "a:1"))
+  assert_eq(c, [Field(":method", "CONNECT"), Field(":authority", "a:1")])
+  let w = fields.write_request(fields.Asked("CONNECT", authority: "a", path: "/", protocol: "websocket"))
+  assert_eq(w.len(), 5)
+  refused(fields.write_answer(101, []), "no code 101", "101")
+}
+
+// ================================================================ settings and small frames
+
+fn test_settings() -> ! {
+  let t = Terms(table: 4_096, blocked: 16, most_head: 65_536, connect: true, datagrams: true, others: {0x2B: 7})
+  let written = frames.write_terms(t, 3)
+  assert_eq(written.byte(0), 4)
+  let back = frames.read_terms(written.slice(2, written.len()))
+  assert_eq(back.table, 4_096)
+  assert_eq(back.blocked, 16)
+  assert_eq(back.most_head, 65_536)
+  assert(back.connect and back.datagrams)
+  assert_eq(back.others[0x2B], 7)
+  assert_eq(frames.read_terms("".to_bytes())?.most_head, -1)
+  for text, why in ({"01": "cut short", "0141": "cut short", "01000100": "twice", "0205": "HTTP/2", "0802": "0 or 1", "3302": "0 or 1"}) {
+    refused(frames.read_terms(unhex(text)), why, text)
+  }
+  refused(frames.read_number(unhex("41")), "cut short", "a number")
+  refused(frames.read_number(unhex("0101")), "goes on", "a number")
+  assert(frames.is_unknown(0x21) and not frames.is_unknown(9))
+}
+
+fn test_priorities() {
+  assert_eq(flow.priority("u=1, i"), Priority(1, true))
+  assert_eq(flow.priority("i=?1,u=9"), Priority(3, true))
+  assert_eq(flow.priority("u=x;a, z"), Priority())
+  assert_eq(Priority(5, true).text(), "u=5, i")
+  assert_eq(Priority().text(), "u=3")
+}
+
+fn test_which_failures_may_be_asked_again() {
+  assert(codes.is_rejected(Unavailable("", {"app": "267"})))
+  assert(codes.is_lost(Unavailable("", {"quic": "0"})))
+  assert(codes.is_lost(Unavailable("", {"app": "256"})))
+  assert(not codes.is_lost(Unavailable("", {"app": "267"})))
+}
