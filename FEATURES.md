@@ -97,7 +97,7 @@ The features of quic-go 0.67 with its `http3`, and of quinn 0.11 with h3 0.0.9, 
 | Goodbye that lets requests finish | ✓ | ✓ | ✓ | `stop(seconds)` |
 | Limits for headers, times | ✓ | ✓ (headers) | ✓ | `max_head`, `head_time` ... |
 | Clients that are too slow | – | – | ✓ | `slowest`, `any_speed` |
-| Bodies in memory for one connection | – | – | ✓ | `max_kept` |
+| Bodies in memory: for one connection, one visitor, the whole server | – | – | ✓ | `max_kept`, `max_kept_in_all` |
 | Early requests, only harmless ones | ✓ | – | ✓ | `early` |
 | Connections that are kept and shared | ✓ | – | ✓ | `quic.web` |
 | Only over a connection that is open | ✓ | – | ✓ | `Ask.only_open` |

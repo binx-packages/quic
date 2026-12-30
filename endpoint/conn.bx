@@ -6,6 +6,7 @@
 import endpoint.errors.{ended, too_late}
 import endpoint.mail.{Fate, How, Mail, Piece, Report, StreamReport}
 import endpoint.pace.{Pace}
+import endpoint.room.{Room}
 import endpoint.socket.{Place, look_up}
 import time
 import transport.connection.{End}
@@ -18,6 +19,9 @@ type Conn {
   private inbox: Channel[Mail]
   private fate: Fate
   is_server: Bool
+  // The memory that all connections of the port share, and who this one counts as in it.
+  room: Room
+  who: String
 
   // ================================================================ streams
 
@@ -234,8 +238,8 @@ type Conn {
   }
 }
 
-fn conn_of(inbox: Channel[Mail], fate: Fate, is_server: Bool) -> Conn {
-  Conn(inbox, fate, is_server)
+fn conn_of(inbox: Channel[Mail], fate: Fate, is_server: Bool, room: Room, who: String) -> Conn {
+  Conn(inbox, fate, is_server, room, who)
 }
 
 // ================================================================ talking to its process

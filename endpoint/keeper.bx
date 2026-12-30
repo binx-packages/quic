@@ -780,7 +780,7 @@ type Keeper {
   // Hands the connection to who accepts them.
   private var fn offer(self) {
     self.is_offered = true
-    if self.hub.accepted.send_within(conn_of(self.inbox, self.fate, true), 0) {
+    if self.hub.accepted.send_within(conn_of(self.inbox, self.fate, true, self.hub.room, self.hub.who_is(self.core.path.to)), 0) {
       self.hub.numbers.accepted.add(1)
     } else {
       self.core.close(time.now_ns() / 1_000, CONNECTION_REFUSED, "too many wait to be accepted", false)

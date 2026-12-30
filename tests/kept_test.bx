@@ -2,9 +2,12 @@
   tests/kept_test.bx: how many bodies one connection may have in memory at once.
 */
 
+import endpoint.room
+import fs
 import h3.codes
 import http
 import quic
+import shared
 import tests.kit
 import time
 
@@ -160,4 +163,246 @@ fn test_read_all_in_pieces() -> ! {
     none -> {}
   }
   b.finish()
+}
+
+// A client that leaves while all its places are busy: whoever answers it goes home once the
+// handlers are done, and doesn't wait for ever.
+fn test_a_client_that_leaves_with_a_full_house() -> ! {
+  let p = kit.papers()
+  let server = quic.listen_at(quic.Place(address: "127.0.0.1"), quic.Server(protocols: ["h3"], identities: [p.server(["shop.example"])?]))
+  let web = quic.web(quic.Web(client: quic.Client(roots: [p.root], name: "shop.example")))
+  let ended: Channel[Bool] = channel(1)
+  let busy = shared.number(0)
+  spawn attend_one(server, busy, ended)
+  for _ in 0..100 {
+    let x = web.open(quic.Ask("GET", "https://127.0.0.1:{server.port}/"))
+    x.finish()
+  }
+  for _ in 0..200 {
+    if busy.get() == 100 {
+      break
+    }
+    time.sleep(10)
+  }
+  assert_eq(busy.get(), 100)
+  web.close()
+  match ended.receive_within(5_000) {
+    Message(_) -> {}
+    _ -> panic("it still waits")
+  }
+  time.sleep(1_200)
+  assert_eq(busy.get(), 0)
+  server.close(0, "")
+}
+
+private fn attend_one(server: quic.Endpoint, busy: shared.Number, ended: Channel[Bool]) {
+  match server.accept() {
+    some(c) -> quic.attend(c, quic.Site(fn(_r: http.Request) {
+      let _ = busy.add(1)
+      time.sleep(1_000)
+      let _ = busy.add(-1)
+      http.text("")
+    }))
+    none -> {}
+  }
+  ended.send(true)
+}
+
+// ================================================================ all connections together
+
+private type Crowd {
+  papers: kit.Papers
+  site: quic.OpenSite
+
+  // Each one is a connection of its own.
+  fn visitor(self) -> Both! {
+    let web = quic.web(quic.Web(client: quic.Client(roots: [self.papers.root], name: "shop.example")))
+    Both(self.site, web, "https://127.0.0.1:{self.site.port}")
+  }
+}
+
+private fn crowd(s: quic.Site, counts_private: Bool) -> Crowd! {
+  let p = kit.papers()
+  let server = quic.Server(identities: [p.server(["shop.example"])?], private_addresses: counts_private)
+  Crowd(p, quic.site_at(quic.Place(address: "127.0.0.1"), server, s)?)
+}
+
+// Sends `size` bytes of a body, and waits until the server has them.
+private fn hold(b: Both, said: Int, size: Int) -> quic.Exchange! {
+  let x = b.begin("/", said)
+  x.write(say(size))
+  time.sleep(60)
+  x
+}
+
+let NO = "503 503 Service Unavailable"
+
+fn test_bodies_of_all_connections_together() -> ! {
+  let c = crowd(quic.Site(count, max_body: 1_000, max_kept_in_all: 2_500), false)
+  let first = c.visitor()
+  let one = hold(first, 1_000, 900)
+  let second = c.visitor()
+  let two = hold(second, -1, 900)
+
+  // The third one finds no room, whether it says its length or not.
+  let third = c.visitor()
+  assert_eq(text_of(hold(third, 1_000, 900)?)?, NO)
+  let refused = hold(third, -1, 900)
+  let head = refused.answer()
+  assert_eq(head.code, 503)
+  assert_eq(head.headers.filter(fn(h) => h.name == "retry-after")[0].value, "1")
+  refused.close()
+  let small = hold(third, 300, 300)
+  small.finish()
+  assert_eq(text_of(small)?, "200 300 bytes")
+
+  // A request that is over gives its room back...
+  one.write(say(100))
+  one.finish()
+  assert_eq(text_of(one)?, "200 1000 bytes")
+  let again = hold(third, 1_000, 900)
+
+  // ...so does one that is given up...
+  two.give_up(codes.REQUEST_CANCELLED)
+  time.sleep(100)
+  let more = hold(first, 1_000, 900)
+
+  // ...and a connection that is closed, or whose handler crashes.
+  third.web.close()
+  time.sleep(200)
+  let _ = again
+  for _ in 0..5 {
+    let x = c.visitor()?.begin("/crash", 1_000)
+    x.write(say(1_000))
+    x.finish()
+    match x.answer() {
+      ok(a) -> assert(false, "{a.code}")
+      err(e) -> assert_eq(quic.app_code(e) ?? 0, codes.INTERNAL_ERROR)
+    }
+    time.sleep(50)
+  }
+  let last = hold(second, 1_000, 900)
+  assert_eq(text_of(hold(c.visitor()?, 1_000, 900)?)?, NO)
+  last.write(say(100))
+  last.finish()
+  assert_eq(text_of(last)?, "200 1000 bytes")
+  more.close()
+  c.site.stop(0)
+}
+
+// Whoever only says that much will come doesn't take anybody's room.
+fn test_room_isn_t_taken_by_words() -> ! {
+  let c = crowd(quic.Site(count, max_body: 1_000, max_kept_in_all: 1_000), false)
+  for _ in 0..5 {
+    let x = c.visitor()?.begin("/", 1_000)
+    x.write(say(1))
+  }
+  time.sleep(100)
+  let honest = hold(c.visitor()?, 900, 900)
+  honest.finish()
+  assert_eq(text_of(honest)?, "200 900 bytes")
+  c.site.stop(0)
+}
+
+// A handler that still works holds its body, also when its client has left, and also when it
+// crashes after that.
+fn test_a_client_that_leaves_its_body_behind() -> ! {
+  let c = crowd(quic.Site(fn(r: http.Request) {
+    if r.path == "/slow" {
+      time.sleep(700)
+      panic("on purpose")
+    }
+    count(r)
+  }, max_body: 1_000, max_kept_in_all: 1_000), false)
+  let gone = c.visitor()
+  let x = hold(gone, 900, 900)
+  let _ = x
+  let y = gone.begin("/slow", 100)
+  y.write(say(100))
+  y.finish()
+  time.sleep(100)
+  gone.web.close()
+  time.sleep(200)
+  let other = c.visitor()
+  assert_eq(text_of(hold(other, 950, 950)?)?, NO) // the handler has 100 bytes
+  time.sleep(700)
+  let now = hold(other, 950, 950)
+  now.finish()
+  assert_eq(text_of(now)?, "200 950 bytes")
+  c.site.stop(0)
+}
+
+// One visitor gets a quarter, over all its connections, and nobody else suffers for it.
+fn test_one_visitor_gets_a_part() -> ! {
+  let c = crowd(quic.Site(count, max_body: 1_000, max_kept_in_all: 8_000), true)
+  let one = hold(c.visitor()?, 1_000, 900)
+  let two = hold(c.visitor()?, -1, 900)
+  assert_eq(text_of(hold(c.visitor()?, 1_000, 900)?)?, NO)
+  one.write(say(100))
+  one.finish()
+  assert_eq(text_of(one)?, "200 1000 bytes")
+  let three = hold(c.visitor()?, 1_000, 1_000)
+  three.finish()
+  assert_eq(text_of(three)?, "200 1000 bytes")
+  two.close()
+  c.site.stop(0)
+
+  // Private addresses aren't one visitor by themselves; and 0 is any number.
+  for most in [8_000, 0] {
+    let d = crowd(quic.Site(count, max_body: 1_000, max_kept_in_all: most), most == 0)
+    var all: List[quic.Exchange] = []
+    for _ in 0..4 {
+      all.push(hold(d.visitor()?, 1_000, 900)?)
+    }
+    for x in all {
+      x.write(say(100))
+      x.finish()
+      assert_eq(text_of(x)?, "200 1000 bytes")
+    }
+    d.site.stop(0)
+  }
+}
+
+fn test_who_gets_how_much() -> ! {
+  let r = room.room()
+  let a = "2001:db8:1:1".replace(":", "0").slice(0, 12) + "0001"
+  let b = a.slice(0, 12) + "0002"
+  let c = a.slice(0, 12) + "0003"
+  assert(r.take(a, 200, 800, 100), "a quarter")
+  assert(not r.take(a, 1, 800, 100), "and no more")
+  assert(r.take(b, 200, 800, 100), "a neighbour in the same site")
+  assert(not r.take(c, 1, 800, 100), "half for the whole site")
+  assert_eq(r.taken(), 400)
+  assert(r.take("08080808", 200, 800, 100), "somebody else")
+  assert(r.take("", 200, 800, 100), "one who isn't counted")
+  assert(not r.take("", 1, 800, 100), "it's full")
+  r.give_back(a, 200)
+  assert(r.take(c, 200, 800, 100), "room again")
+  r.give_back(c, 200)
+  r.give_back(b, 200)
+  r.give_back("08080808", 200)
+  r.give_back("", 200)
+  assert_eq(r.taken(), 0)
+  assert(r.take(a, 100, 50, 100), "one body always has room")
+}
+
+fn test_how_much_memory_there_is() -> ! {
+  let all = room.machine_memory([])
+  assert(all > 100_000_000, "{all}")
+  let dir = fs.temp_dir()
+  for text, least in ({"268435456\n": 268_435_456, "max\n": all, "": all, "99999999999999999999": all, "-5": all}) {
+    let file = "{dir}/memory.max"
+    fs.write(file, text)
+    assert_eq(room.machine_memory([file, "{dir}/nothing"]), least)
+  }
+  assert_eq(room.machine_memory(["/" + "x".repeat(300)]), all)
+
+  // One that may not be read: there may be a limit.
+  let secret = "{dir}/hidden"
+  fs.write(secret, "1")
+  fs.set_permissions(secret, "000")
+  let careful = room.machine_memory([secret])
+  // (Whoever runs this as root may read everything.)
+  assert(careful == 1 or careful == (all < room.UNKNOWN ? all : room.UNKNOWN), "{careful}")
+  fs.remove_all(dir)
 }

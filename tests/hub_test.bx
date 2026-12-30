@@ -345,6 +345,7 @@ fn test_a_client_without_a_server_behind_it() -> ! {
   let e = quic.endpoint(quic.Place(address: "127.0.0.1", port: 21_106))
   let me = socket.pair_of("127.0.0.1:5")
   assert(e.hub.let_in(5, me), "nobody counts")
+  assert_eq(e.hub.who_is(me), "")
   assert_eq(e.hub.later_token(me), nothing())
 
   // Strangers get no answer from a client.

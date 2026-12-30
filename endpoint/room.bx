@@ -1,0 +1,93 @@
+/*
+  endpoint/room.bx: the memory that a server has for what strangers send: all its
+  connections share one room, and one visitor gets only a part of it.
+*/
+
+import endpoint.socket.{site_of}
+import shared
+
+extern fn quic_memory() -> Int
+extern fn quic_memory_limit(path: Bytes) -> Int
+
+// Where Linux says how much a container may have: today's way, and the one before it.
+let LIMITS = ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"]
+
+// What the machine is thought to have when it may not be asked.
+let UNKNOWN = 4_294_967_296
+
+// How many bytes of memory this machine has, or the container that the program is in, by
+// what `files` say.
+fn machine_memory(files: List[String]) -> Int {
+  let all = quic_memory()
+  var least = all > 0 ? all : UNKNOWN
+  for file in files {
+    let n = quic_memory_limit(file.to_bytes())
+    // A sandbox hides it: there may be a limit, and nobody says which.
+    let most = n < 0 ? UNKNOWN : n
+    least = most > 0 and most < least ? most : least
+  }
+  least
+}
+
+/*
+  What all bodies together may take, and those of one visitor. Bytes count when they are
+  here, and not when somebody says that they will come: else a few words would be enough to
+  take all of the room.
+*/
+type Room {
+  private all: shared.Number
+  private each: shared.Table[String, Int]
+
+  // Whether there's room for `count` bytes more from `who` ("" for somebody who isn't
+  // counted alone), of `most` for all. One body of `one` bytes always has room, as far as
+  // its visitor is concerned.
+  fn take(self, who: String, count: Int, most: Int, one: Int) -> Bool {
+    let whole = most > one ? most : one
+    if self.all.add(count) > whole {
+      let _ = self.all.add(-count)
+      return false
+    }
+    if who == "" {
+      return true
+    }
+    let site = site_of(who)
+    let alone = self.more(who, count) <= (whole / 4 > one ? whole / 4 : one)
+    let together = site == "" or self.more(site, count) <= (whole / 2 > one ? whole / 2 : one)
+    if alone and together {
+      return true
+    }
+    self.give_back(who, count)
+    false
+  }
+
+  fn give_back(self, who: String, count: Int) {
+    let _ = self.all.add(-count)
+    if who != "" {
+      self.less(who, count)
+      if site_of(who) != "" {
+        self.less(site_of(who), count)
+      }
+    }
+  }
+
+  // How much is taken, by everybody.
+  fn taken(self) -> Int {
+    self.all.get()
+  }
+
+  private fn more(self, who: String, count: Int) -> Int {
+    self.each.update(who, fn(n) => (n ?? 0) + count) ?? count
+  }
+
+  private fn less(self, who: String, count: Int) {
+    let _ = self.each.update(who, fn(n) {
+      let left = (n ?? count) - count
+      let rest: Int? = left > 0 ? left : none
+      rest
+    })
+  }
+}
+
+fn room() -> Room {
+  Room(shared.number(0), shared.table())
+}

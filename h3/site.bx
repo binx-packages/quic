@@ -8,6 +8,7 @@ import endpoint.endpoint.{Endpoint}
 import endpoint.hub.{Totals}
 import endpoint.mail.{Fate}
 import endpoint.pace.{pace}
+import endpoint.room
 import endpoint.server.{Server}
 import endpoint.socket.{Place}
 import h3.codes
@@ -39,6 +40,11 @@ type Site {
   // `read_all`: a request for which there's no room gets a 503. One body of `max_body`
   // always fits. 0 is any number.
   max_kept: Int = 33_554_432
+  // The same for all connections of the port together. none: a quarter of the memory of
+  // the machine, or of the container. One visitor (as `per_visitor` counts them) gets a
+  // quarter of it, and all networks of one IPv6 customer half; both have room for at least
+  // one body of `max_body`. 0 is any number.
+  max_kept_in_all: Int? = none
   // Milliseconds for all the headers to come. Then, only while the server waits for the
   // client: for the next part of a body to come, and for the client to take the next part
   // of an answer. A large body may take as long as it needs, as long as it moves.
@@ -151,7 +157,9 @@ fn site_at(place: Place, server: Server, s: Site) -> OpenSite! {
   let e = endpoint.listen_at(place, all)?
   let leaving = mail.fate()
   let most = all.settings.max_streams
-  spawn e.each(fn(c) => attend_until(c, s, most, leaving))
+  var mine = s
+  mine.max_kept_in_all = in_all(s)
+  spawn e.each(fn(c) => attend_until(c, mine, most, leaving))
   OpenSite(e, leaving, e.port)
 }
 
@@ -200,13 +208,20 @@ fn attend(c: Conn, s: Site) {
   attend_until(c, s, 100, mail.fate())
 }
 
+// What all bodies together may take, in bytes; 0 for any number. A mistake, below 0, takes no
+// limit away.
+private fn in_all(s: Site) -> Int {
+  let said = s.max_kept_in_all ?? -1
+  said < 0 ? room.machine_memory(room.LIMITS) / 4 : said
+}
+
 private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
   let others: (fn(Int, Stream))? = match s.other_streams {
     some(f) -> fn(kind: Int, one: Stream) { f(c, kind, one) }
     none -> none
   }
   let code = codes.REQUEST_CANCELLED
-  let with = Manners(s.compress, pace(s.body_time, s.slowest, code, false), pace(s.send_time, s.slowest, code, true), s.max_kept)
+  let with = Manners(s.compress, pace(s.body_time, s.slowest, code, false), pace(s.send_time, s.slowest, code, true), s.max_kept, in_all(s))
   let l = flow.link(c, s.terms(), with, others) catch _ { return }
   let control = l.begin() catch _ { return }
 
@@ -217,7 +232,9 @@ private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
     places.send(true)
   }
   let exits: Channel[Exited[Int]] = channel(most)
-  spawn mind(l, control, leaving, places, exits)
+  let began: Channel[Int] = channel(1)
+  var count = 0
+  spawn mind(l, control, leaving, places, exits, began)
   while true {
     let _ = places.receive()
     match c.accept() {
@@ -225,14 +242,18 @@ private fn attend_until(c: Conn, s: Site, most: Int, leaving: Fate) {
         l.came.set(one.id / 4 + 1)
         let p = spawn answer(l, one, s)
         p.watch_as(one.id, exits)
+        count += 1
       }
-      none -> return
+      none -> {
+        began.send(count)
+        return
+      }
     }
   }
 }
 
 // Gives places back, and says goodbye when the site closes.
-private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], exits: Channel[Exited[Int]]) {
+private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], exits: Channel[Exited[Int]], began: Channel[Int]) {
   let over = l.conn.end_channel()
   let leave = leaving.channel()
   var ended = 0
@@ -244,6 +265,7 @@ private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], 
       }
       how = over.receive() -> {
         over.send(how ?? End("closed here"))
+        see_off(l, places, exits, began, ended)
         return
       }
       how = leave.receive() -> {
@@ -264,6 +286,7 @@ private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], 
       }
       how = over.receive() -> {
         over.send(how ?? End("closed here"))
+        see_off(l, places, exits, began, ended)
         return
       }
     }
@@ -273,6 +296,22 @@ private fn mind(l: Link, control: Stream, leaving: Fate, places: Channel[Bool], 
   // how long all of it may take.
   l.conn.settle(0) catch _ {}
   l.conn.close(codes.NO_ERROR, "")
+}
+
+// The connection is over, and some handlers may still work: what they hold counts until
+// they're done.
+private fn see_off(l: Link, places: Channel[Bool], exits: Channel[Exited[Int]], began: Channel[Int], ended: Int) {
+  var gone = ended
+  var all = -1
+  while all < 0 or gone < all {
+    select {
+      e = exits.receive() -> {
+        gone += 1
+        give_back(l, e, places)
+      }
+      n = began.receive() -> all = n ?? gone
+    }
+  }
 }
 
 private fn give_back(l: Link, e: Exited[Int]?, places: Channel[Bool]) {

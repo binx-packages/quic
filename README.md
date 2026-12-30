@@ -143,7 +143,7 @@ fn receive(r: quic.Incoming) -> ! {
 | `datagrams` | Datagrams with requests. |
 | `compress` | Remembers headers that are sent often: fewer bytes, a little more time. |
 | `more_terms`, `other_streams` | Settings and streams that an extension of HTTP/3 brings along. |
-| The [limits](#limits) | `max_head`, `max_body`, `max_kept`, `head_time`, `body_time`, `send_time`, `slowest`, `table`, `blocked`. |
+| The [limits](#limits) | `max_head`, `max_body`, `max_kept`, `max_kept_in_all`, `head_time`, `body_time`, `send_time`, `slowest`, `table`, `blocked`. |
 
 ## Asking with HTTP/3
 
@@ -420,6 +420,7 @@ quic.Server(max_connections: 50_000, per_visitor: 1_000, settings: quic.Settings
 | `max_head` | 64 KB (256 KB) | Headers. More is a 431. |
 | `max_body` | 16 MB (64 MB) | A body that is kept in memory, unpacked too. More is a 413. Large uploads belong to `incoming`, which keeps nothing. |
 | `max_kept` | 32 MB (none) | The bodies that one connection has in memory at once, for `handler` and `read_all`, until each request is answered. Without it, 100 requests at once with 16 MB each would be 1.6 GB, from one connection. See [Memory](#memory-of-bodies). |
+| `max_kept_in_all` | a quarter of the memory | The same for all connections of the port together, of which one visitor gets a quarter. Without it, 100 connections with 32 MB each would be 3.2 GB, and any number of visitors any number of times that. |
 | `head_time` | 10 s | All headers of a request. `Web` has `answer_time`, 60 s, for all headers of an answer. |
 | `body_time`, `send_time` | 60 s each | Waiting for the next part of a body, and for the other side to take the next part of what it's sent. |
 | `slowest` | 500 | Bytes a second that have to move during those times. See [Slow clients](#slow-clients). |
@@ -447,10 +448,28 @@ A client that moves one byte now and then only wants to keep its place, and the 
 
 ### Memory of bodies
 
-A request that says its length gets its room before it has sent anything. One that doesn't is counted as it comes. Without room, the answer is a 503 with `Retry-After: 1`, and `read_all` fails. It's a clear "no" instead of a wait: bodies that wait half read would hold up the ones that everybody waits for. One body of `max_body` always fits, also when `max_kept` is less.
+A body for a plain handler, or for `read_all`, is in memory until its request is over. So there are three limits:
 
-- **Raise it** when honest clients send many large files at once to plain handlers, or let `incoming` read those in pieces.
-- **Lower it** for many clients in little memory. The most for one visitor is `per_visitor` times `max_kept`: 3.2 GB with the usual numbers, for somebody who really sends that much. While a body is put together it can take up to three times its size for a moment.
+| For | Limit | With 16 GB of memory |
+|---|---|---|
+| One connection | `max_kept` | 32 MB |
+| One visitor, over all connections | A quarter of `max_kept_in_all`. All networks of one IPv6 customer (a /48) together: half. | 1 GB, 2 GB |
+| Everybody together | `max_kept_in_all`: a quarter of the memory of the machine, or of the container | 4 GB |
+
+- **Without room, the answer is a 503** with `Retry-After: 1`, and `read_all` fails. It's a clear "no" instead of a wait: bodies that wait half read would hold up the ones that everybody waits for.
+- **One body of `max_body` always has room** in the part of its connection and in that of its visitor, also when that part is less. Only when all of the room is taken does it get a "no" too.
+- **What somebody only announces takes nothing from others.** In the two shared limits, bytes count when they are here. Within its own connection, a request that says its length takes that room at once, so it hears the "no" before it has sent anything.
+- **The room is free again** when the request is over, was cut, or its handler crashed. A handler that goes on after its client has left still holds its body, so that counts until it's done.
+- **Visitors are counted as in `per_visitor`:** private addresses only with `private_addresses`. Behind a balancer that hides addresses, only the limit for everybody counts.
+
+Raise `max_kept_in_all` on a server that takes many large uploads and does little else, and `max_kept` when honest clients send many large files at once. Or let `incoming` read those in pieces, which keeps nothing. Lower both for a program that needs its memory for other things: while a body is put together it can take up to three times its size for a moment. 0 is any number.
+
+```
+quic.Site(app.answer, max_body: 100_000_000, max_kept: 200_000_000, max_kept_in_all: 4_000_000_000)
+```
+
+- **The container's limit** is what Linux says in `/sys/fs/cgroup`. When a sandbox hides that file, the program counts with 4 GB of memory at most, which makes 1 GB for all bodies. Then, or when a limit is set further up (a systemd unit, for example), it's better to give a number yourself.
+- **Each port has its own room.** With `quic.serve`, the server over TCP has another one.
 - **Your answers don't count.** What a handler returns is in memory until the client has it. Large ones belong to `incoming` or `http.stream`.
 
 These have no setting, because the protocol fixes them or nobody honest comes near: before an address is proven, a server sends at most three times what came from there; a connection keeps at most 256 packets that it had no time for; packets with more than 64 gaps between them aren't all remembered; at most 4 ways to the other side are tried at once.

@@ -42,6 +42,10 @@ type Link {
   most_kept: Int
   kept: shared.Number
   private shares: shared.Table[Int, Int]
+  // The same for all connections of the server together, 0 for any number: only what
+  // has come counts there.
+  most_in_all: Int
+  private came_shares: shared.Table[Int, Int]
   // The other side's settings, once they came.
   private theirs: Channel[Terms]
   private notes: Channel[Note]
@@ -192,11 +196,29 @@ type Link {
     true
   }
 
+  // The same in the room of the whole server, for bytes that are here.
+  fn keep_in_all(self, stream: Int, count: Int, limit: Int) -> Bool {
+    if self.most_in_all <= 0 or count <= 0 {
+      return true
+    }
+    if not self.conn.room.take(self.conn.who, count, self.most_in_all, limit) {
+      return false
+    }
+    let _ = self.came_shares.update(stream, fn(n) => (n ?? 0) + count)
+    true
+  }
+
   // Nobody needs the body of this stream any more.
   fn let_go(self, stream: Int) {
     if self.most_kept > 0 {
       let count = self.shares.pull(stream) ?? 0
       let _ = self.kept.add(-count)
+    }
+    if self.most_in_all > 0 {
+      match self.came_shares.pull(stream) {
+        some(count) -> self.conn.room.give_back(self.conn.who, count)
+        none -> {}
+      }
     }
   }
 
@@ -244,6 +266,7 @@ type Manners {
   gives: Pace = Pace()
   takes: Pace = Pace()
   most_kept: Int = 0
+  most_in_all: Int = 0
 }
 
 /*
@@ -255,7 +278,7 @@ fn link(c: Conn, mine: Terms, with: Manners, more: (fn(Int, Stream))?) -> Link! 
   let notes: Channel[Note] = channel(64)
   let hopes: shared.Table[Int, Priority] = shared.table()
   hopes.limit(256, 0)
-  let l = Link(conn: c, address: c.report()?.address, mine: mine, gives: with.gives, takes: with.takes, most_kept: with.most_kept, kept: shared.number(0), shares: shared.table(), theirs: channel(2), notes: notes, compress: compress, inboxes: shared.table(), priorities: hopes, going: shared.number(-1), came: shared.number(0), last: shared.number(-1), running: shared.number(0))
+  let l = Link(conn: c, address: c.report()?.address, mine: mine, gives: with.gives, takes: with.takes, most_kept: with.most_kept, kept: shared.number(0), shares: shared.table(), most_in_all: with.most_in_all, came_shares: shared.table(), theirs: channel(2), notes: notes, compress: compress, inboxes: shared.table(), priorities: hopes, going: shared.number(-1), came: shared.number(0), last: shared.number(-1), running: shared.number(0))
   if mine.table > 0 or compress {
     let first = Coder(conn: c, decoder: Decoder(mine.table), encoder: Encoder(0), own: compress ? 4_096 : 0, most_head: l.most_head(), most_blocked: mine.blocked, send_time: with.takes.time)
     spawn coder.work(first, notes)
@@ -611,8 +634,9 @@ type Flow {
 
   /*
     The whole body, or a failure when it's longer than `limit`, or when this connection
-    has too many bodies in memory already. One that says its length gets its room at once,
-    so that who sends it hears a "no" before it has sent anything.
+    or the server has too many bodies in memory already. One that says its length gets its
+    room in the connection's part at once, so that who sends it hears a "no" before it has
+    sent anything. In the part of others, what somebody only says counts for nothing.
   */
   fn read_all(self, limit: Int) -> Bytes! {
     let said = self.length()
@@ -621,7 +645,7 @@ type Flow {
     }
     var room = said > 0 ? said : 0
     if not self.link.keep(self.stream.id, room, limit) {
-      return no_room()
+      return no_room("this connection")
     }
 
     var first = nothing()
@@ -637,9 +661,12 @@ type Flow {
           }
           if size > room {
             if not self.link.keep(self.stream.id, size - room, limit) {
-              return no_room()
+              return no_room("this connection")
             }
             room = size
+          }
+          if not self.link.keep_in_all(self.stream.id, data.len(), limit) {
+            return no_room("the server")
           }
           // Most bodies come in one piece, which is given as it is.
           if size == data.len() {
@@ -815,8 +842,8 @@ type Flow {
   }
 }
 
-private fn no_room() -> Error {
-  Unavailable("this connection has too many bodies in memory already", {"no_room": "yes"})
+private fn no_room(who: String) -> Error {
+  Unavailable("{who} has too many bodies in memory already", {"no_room": "yes"})
 }
 
 private fn too_much(limit: Int) -> Error {

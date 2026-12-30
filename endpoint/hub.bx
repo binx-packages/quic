@@ -10,6 +10,7 @@ import endpoint.keeper.{Keeper}
 import endpoint.mail.{Fate, Mail}
 import endpoint.memory.{Memory}
 import endpoint.server.{Decision, Server, Visitor}
+import endpoint.room.{Room, room}
 import endpoint.socket.{Came, Place, Socket, address_text, site_of, visitor}
 import endpoint.tokens
 import os
@@ -89,6 +90,8 @@ type Hub {
   // Connections of each visitor, and whose place each one takes.
   private visitors: shared.Table[String, Int]
   private places: shared.Table[Int, String]
+  // The memory for bodies that all connections share.
+  room: Room
   // Handshakes that aren't over.
   private shaking: shared.Table[Int, Bool]
   // Resets sent in each second.
@@ -136,6 +139,14 @@ type Hub {
   }
 
   // ================================================================ places
+
+  // Who an address counts as: "" for one of a private network, when those don't count.
+  fn who_is(self, address: Bytes) -> String {
+    match self.services.get(0) {
+      some(s) -> visitor(address, s.settings.private_addresses)
+      none -> ""
+    }
+  }
 
   // Whether one more connection of this visitor is let in. It takes a place then, once.
   fn let_in(self, number: Int, address: Bytes) -> Bool {
@@ -304,7 +315,7 @@ type Hub {
     let k = Keeper(core: core, hub: self, route: route, inbox: inbox, fate: f, sockets: [self.socket], memory: memory, server: server, first_id: start.is_server ? start.first : nothing())
     let p = spawn keep(k)
     p.watch_as(Departed(number, f), self.departed)
-    conn_of(inbox, f, start.is_server)
+    conn_of(inbox, f, start.is_server, self.room, "")
   }
 
   // ================================================================ what comes in
@@ -666,6 +677,7 @@ fn hub(socket: Socket, place: Place, waiting: Int) -> Hub! {
     resets: resets,
     visitors: visitors,
     places: places,
+    room: room(),
     shaking: shaking,
     turns: turns,
     services: services,

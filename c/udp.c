@@ -3,6 +3,8 @@
   go, the network's marks (ECN) on each of them, packets that nobody on the way may cut in
   pieces, and which of this computer's addresses a datagram came to.
 
+  And how much memory there is, which decides how much of it strangers may fill.
+
   Every function works only with what it's given. Addresses are bytes: two of port, 4 or 16
   of the other side's address, and as many of this side's when the socket was opened with
   `local` (zeros when it isn't known).
@@ -22,6 +24,7 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/udp.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -633,4 +636,27 @@ int64_t quic_udp_send(int64_t fd, binx_bytes to, binx_bytes data, int64_t size, 
         at += len;
     }
     return (int64_t)at;
+}
+
+/* Bytes of memory that the machine has, 0 when the system doesn't say. */
+int64_t quic_memory(void) {
+    int64_t pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 && pages < INT64_MAX / size ? pages * size : 0;
+}
+
+/* The number in a file of Linux that holds a limit: 0 when there's no such file or no limit
+   in it ("max"), -1 when this program may not read it. */
+int64_t quic_memory_limit(binx_bytes path) {
+    char name[256], text[32];
+    if (path.len >= sizeof name) return 0;
+    memcpy(name, path.data, path.len);
+    name[path.len] = 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno == EACCES || errno == EPERM ? -1 : 0;
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    text[n] = 0;
+    long long limit = strtoll(text, NULL, 10);
+    return limit > 0 ? limit : 0;
 }
