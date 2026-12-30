@@ -237,8 +237,7 @@ type Connection {
   end: End? = none
   // The bit that turns once in each round trip, and what it was last seen as.
   spin: Int = 0
-  // Luck that is cheap: for what only has to be uneven.
-  luck: Int
+  // The next number that is left out.
   skip_next: Int = 0
 
   // Everything that happened since the last time.
@@ -246,12 +245,6 @@ type Connection {
     let all = self.events
     self.events = []
     all
-  }
-
-  // A number that is hard to guess from outside, below `most`.
-  var fn chance(self, most: Int) -> Int {
-    self.luck = (self.luck * 6_364_136_223 + 1_442_695_041) & 0x3FFF_FFFF_FFFF
-    (self.luck >> 16) % most
   }
 
   fn is_alive(self) -> Bool {
@@ -381,7 +374,6 @@ fn connection(s: Start, now: Int) -> Connection! {
     heard_at: now,
     idle_at: now + t.idle_timeout * 1_000,
     sent_at: now,
-    luck: s.luck,
   )
   for one in ids {
     c.events.push(NewId(one.id))

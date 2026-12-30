@@ -133,17 +133,15 @@ type Line {
     self.server_events.append(from_server)
   }
 
-  // On to the next moment when something happens. False when nothing will.
-  var fn step(self) -> Bool {
+  // On to the next moment when something happens, `end` at the latest.
+  var fn step(self, end: Int) {
     self.send()
     var next = self.client.wake_at()
     next = self.server.wake_at() < next ? self.server.wake_at() : next
     for f in self.flying {
       next = f.at < next ? f.at : next
     }
-    if next > self.now + 1_000_000_000_000 {
-      return false
-    }
+    next = next > end ? end : next
     self.now = next > self.now ? next : self.now + 1
 
     let all = self.flying
@@ -165,20 +163,13 @@ type Line {
     if self.server.wake_at() <= self.now {
       self.server.wake(self.now)
     }
-    true
   }
 
   // Goes on for so many milliseconds.
   var fn run(self, ms: Int) {
     let end = self.now + ms * 1_000
-    for _ in 0..1_000_000 {
-      if self.now >= end {
-        break
-      }
-      let more = self.step()
-      if not more {
-        break
-      }
+    while self.now < end {
+      self.step(end)
     }
     self.send()
   }

@@ -33,9 +33,11 @@ type Sent {
   // On which path, by its number, and with which mark of the network.
   path: Int
   mark: Int = 0
-  // How much had arrived until then, and when: for measuring the rate.
+  // How much had arrived until then, when that was, and when the newest of it had left:
+  // for measuring the rate.
   delivered: Int = 0
   delivered_at: Int = 0
+  first_at: Int = 0
   idle: Bool = false
   // The bytes of a stream in it: most packets carry just that.
   stream: Int = -1

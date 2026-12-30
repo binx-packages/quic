@@ -3,6 +3,7 @@
   and goodbyes.
 */
 
+import congestion.congestion
 import tests.line
 import transport.connection.{Connection}
 
@@ -69,4 +70,91 @@ fn test_a_stream_there_and_back() -> ! {
   l.run(200)
   assert_eq(l.client.streams.len(), 0)
   assert_eq(l.server.streams.len(), 0)
+}
+
+// ================================================================ a bad line
+
+// Sends `size` bytes in both directions over a few streams, whatever the line does.
+fn both_ways(before: line.Line, size: Int, count: Int, ms: Int) -> line.Line! {
+  var l = before
+  for _ in 0..200 {
+    if l.client.stage == connection.Shaking {
+      l.run(50)
+    }
+  }
+  assert_eq(l.client.stage, connection.Open)
+  for i in 0..count {
+    let id = l.client.open(0) ?? -1
+    let _ = l.client.write(id, letters(size, i))?
+    l.client.finish_stream(id)
+  }
+  var there: Map[Int, List[Byte]] = {}
+  var back: Map[Int, List[Byte]] = {}
+  var done = 0
+  for _ in 0..ms / 5 {
+    l.run(5)
+    if l.server.is_alive() {
+      for i in 0..count {
+        let got = drain(l.server, i * 4, l.now)
+        l.server = got.c
+        var all = there[i] ?? []
+        all.append(got.data)
+        there[i] = all
+        if got.done {
+          let _ = l.server.write(i * 4, letters(size, i + 100))?
+          l.server.finish_stream(i * 4)
+        }
+      }
+    }
+    for i in 0..count {
+      let got = drain(l.client, i * 4, l.now)
+      l.client = got.c
+      var all = back[i] ?? []
+      all.append(got.data)
+      back[i] = all
+      done += got.done ? 1 : 0
+    }
+    if done == count {
+      break
+    }
+  }
+  for i in 0..count {
+    let one = (there[i] ?? []).to_bytes()
+    let two = (back[i] ?? []).to_bytes()
+    assert(one == letters(size, i), "stream {i}: {one.len()} of {size} bytes arrived there")
+    assert(two == letters(size, i + 100), "stream {i}: {two.len()} of {size} bytes came back")
+  }
+  l
+}
+
+fn test_losses_on_the_way() -> ! {
+  for luck in 1..12 {
+    var l = line.line(line.sides()?)
+    l.luck = luck * 7_919
+    l.lose = 80
+    l.double = 30
+    l.damage = 20
+    l.uneven = 5_000
+    l = both_ways(l, 60_000, 4, 60_000)?
+    l.run(3_000)
+    assert_eq(l.client.streams.len(), 0)
+    assert_eq(l.server.streams.len(), 0)
+    assert_eq(l.client.path.in_flight, 0)
+  }
+}
+
+fn test_every_way_to_send() -> ! {
+  for way in ["cubic", "newreno", "bbr", "prague"] {
+    var s = line.sides()
+    s.client.congestion = congestion.Algorithm.from(way)?
+    s.server.congestion = s.client.congestion
+    for lose in [0, 20] {
+      var l = line.line(s)
+      l.lose = lose
+      l.carries = 2_000_000
+      l.mark_every = 50
+      l = both_ways(l, 400_000, 3, 60_000)?
+      print("{way} {lose}: {l.now / 1_000} ms, lost {l.client.counters.packets_lost} of {l.client.counters.packets_sent}, {l.client.path.smoothed} µs")
+    }
+  }
 }

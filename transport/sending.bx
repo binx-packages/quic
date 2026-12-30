@@ -3,6 +3,7 @@
   because the system takes them faster that way.
 */
 
+import crypto
 import protection.keys.{Keys, SEAL}
 import transport.connection.{Connection}
 import transport.outgoing.{Piece}
@@ -184,8 +185,7 @@ extend Connection {
         self.spaces[2] = s
       }
       let wait = next < 128 ? 128 : next > 100_000 ? 100_000 : next
-      let more = self.chance(wait)
-      self.skip_next = next + wait / 2 + more
+      self.skip_next = next + wait / 2 + crypto.random_bytes(4).uint32_be(0) % wait
     }
     self.spaces[space].next
   }
@@ -207,12 +207,15 @@ extend Connection {
     one.last = load.last
     one.more = load.more
     one.told = load.told
+    one.tries_size = n.tries_size
     if load.eliciting {
       if self.path.in_flight == 0 {
         self.path.delivered_at = now
+        self.path.first_at = now
       }
       one.delivered = self.path.delivered
       one.delivered_at = self.path.delivered_at
+      one.first_at = self.path.first_at
       one.idle = self.path.delivered < self.path.idle_until
       self.path.left(now, size)
       if self.heard_at >= self.sent_at {

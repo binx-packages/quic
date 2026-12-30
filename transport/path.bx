@@ -58,6 +58,7 @@ type Path {
   in_flight: Int = 0
   delivered: Int = 0
   delivered_at: Int = 0
+  first_at: Int = 0
   idle_until: Int = 0
   // How much may leave right now, and since when that is counted.
   private tokens: Int = 0
@@ -165,9 +166,6 @@ type Path {
   }
 
   var fn left(self, now: Int, size: Int) {
-    if self.in_flight == 0 {
-      self.delivered_at = now
-    }
     self.in_flight += size
     self.tokens -= size
     self.congestion.sent(now, size, self.in_flight)
@@ -192,7 +190,11 @@ type Path {
       return
     }
 
-    let time = now - last.delivered_at
+    // Over how long they were sent, or arrived, whichever took longer: answers that come
+    // all at once would make the line look faster than it is.
+    let there = now - last.delivered_at
+    let sending = last.at - last.first_at
+    let time = there > sending ? there : sending
     self.congestion.told(Arrival(
       now: now,
       sent_at: last.at,
@@ -206,6 +208,7 @@ type Path {
       least: self.least,
     ))
     self.delivered_at = now
+    self.first_at = last.at
   }
 
   var fn lost(self, now: Int, packets: List[Sent], collapsed: Bool) {

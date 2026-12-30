@@ -297,7 +297,7 @@ extend Connection {
       var s = self.spaces[2]
       s.came(number, now, eliciting, mark, self.ack_every, self.ack_delay, self.ack_reordered)
       self.spaces[2] = s
-    } else if space == 1 or self.spaces[0].is_open {
+    } else if self.spaces[space].is_open {
       // In the handshake everything is answered at once.
       var s = self.spaces[space]
       s.came(number, now, eliciting, mark, 1, 0, 1)

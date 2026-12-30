@@ -51,6 +51,8 @@ type Bbr implements Congestion {
   private full_rate: Int = 0
   private full_rounds: Int = 0
   private filled: Bool = false
+  // Bytes that were lost in this round.
+  private bled: Int = 0
 
   private step: Int = 0
   private step_at: Int = 0
@@ -86,7 +88,7 @@ type Bbr implements Congestion {
       }
     }
     // Until the line was measured, as fast as what arrives.
-    if self.best.len() == 0 or not self.filled {
+    if not self.filled and self.size < self.fills(HIGH) {
       self.size += bytes
     }
   }
@@ -159,13 +161,19 @@ type Bbr implements Congestion {
   // What fills the line, times `gain`.
   private fn fills(self, gain: Float) -> Int {
     if self.best.len() == 0 or self.least == 0 {
-      return self.first
+      return (self.first.to_float() * gain).to_int() ?? 0
     }
     (self.carries().to_float() * self.least.to_float() / 1_000_000.0 * gain).to_int() ?? 0
   }
 
   private var fn check_full(self) {
     let now = self.carries()
+    if self.bled * 20 > self.size {
+      // More than it carries: it's losing packets already.
+      self.filled = true
+      return
+    }
+    self.bled = 0
     if now * 4 >= self.full_rate * 5 {
       self.full_rate = now
       self.full_rounds = 0
@@ -199,6 +207,7 @@ type Bbr implements Congestion {
   }
 
   var fn lost(self, now: Int, sent_at: Int, bytes: Int, in_flight: Int) {
+    self.bled += bytes
     if sent_at > self.held_until {
       self.held_until = now
       self.held = in_flight
