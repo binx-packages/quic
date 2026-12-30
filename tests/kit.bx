@@ -34,7 +34,7 @@ fn papers() -> Papers! {
 
 fn papers_of(name: String) -> Papers! {
   let key = x509.generate_p256()
-  Papers(x509.self_signed(x509.ca_template(name, 30)?, key)?, key)
+  Papers(x509.self_signed(x509.ca_template(name, 60)?, key)?, key)
 }
 
 fn server_settings(p: Papers) -> handshake.Settings! {

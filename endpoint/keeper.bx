@@ -13,6 +13,7 @@ import endpoint.socket.{Socket, address_text}
 import os
 import time
 import transport.connection.{Connection, End, Event}
+import transport.sending.{Batch}
 import transport.path.{FAR}
 import transport.streams
 import wire.codes.{CONNECTION_REFUSED}
@@ -48,10 +49,10 @@ type Keeper {
   fate: Fate
   sockets: List[Socket]
   // For a client: where what it learns goes, and under which name.
-  memory: Memory? = none
-  server: String = ""
+  memory: Memory?
+  server: String
   // For a server: the id that the client chose at first, which is used until it has another.
-  first_id: Bytes = "".to_bytes()
+  first_id: Bytes
 
   // Who waits, and for which stream.
   private reads: Map[Int, Reading] = {}
@@ -69,10 +70,14 @@ type Keeper {
   // The first moment that somebody doesn't want to wait any longer, or `FAR`.
   private patience: Int = 0x3FFF_FFFF_FFFF_FFFF
   private is_ready: Bool = false
-  // Whether who accepts connections has it, and whether its visitor's place is counted.
+  // Whether who accepts connections has it.
   private is_offered: Bool = false
-  private counted: Bool = false
   private outbox: List[Outbox] = []
+  private unsent: Batch? = none
+  // Tries of another way that came before the handshake was over for both sides, and the
+  // processes that read more sockets.
+  private tries: List[Try] = []
+  private readers: List[Channel[Bool]] = []
 
   // Until the connection is gone.
   var fn run(self) {
@@ -88,6 +93,10 @@ type Keeper {
       }
       self.take_more(AT_ONCE)
       self.after()
+    }
+    for i, reader in self.readers {
+      let _ = reader.receive()
+      self.sockets[i + 1].close()
     }
   }
 
@@ -115,25 +124,30 @@ type Keeper {
   }
 
   // Sends all there is to send now, and listens in between: answers let more go.
-  private var fn send(self) {
+  var fn send(self) {
     while true {
-      let batch = self.core.fill(time.now_ns() / 1_000)
+      let batch = self.next_batch()
       match batch {
         some(b) -> {
-          let socket = self.sockets[b.socket]
-          var at = 0
-          while at < b.data.len() {
-            let sent = socket.send(b.to, at == 0 ? b.data : b.data.slice(at, b.data.len()), b.size, b.mark)
-            at += sent < 0 ? b.data.len() : sent
-            if at < b.data.len() {
-              // The system has no room: it will in a moment.
-              time.sleep(1)
-            }
-          }
+          let sent = self.sockets[b.socket].send(b.to, b.data, b.size, b.mark)
+          self.unsent = rest_of(b, sent)
           self.take_more(4)
         }
         none -> return
       }
+    }
+  }
+
+  // What the system had no room for the last time, a millisecond later; or what is next.
+  private var fn next_batch(self) -> Batch? {
+    let left = self.unsent
+    match left {
+      some(_) -> {
+        self.unsent = none
+        time.sleep(1)
+        left
+      }
+      none -> self.core.fill(time.now_ns() / 1_000)
     }
   }
 
@@ -155,7 +169,10 @@ type Keeper {
       }
       Arrival(id, until, reply) -> self.arrival(id, Waiting(reply, until))
       FinishStream(id) -> self.core.finish_stream(id)
-      ResetStream(id, code, keep) -> self.core.reset(id, code, keep)
+      ResetStream(id, code, keep) -> {
+        self.core.reset(id, code, keep)
+        self.all_arrived(id)
+      }
       StopStream(id, code) -> self.core.stop(id, code, now)
       Prioritize(id, urgency, takes_turns) -> self.core.prioritize(id, urgency, takes_turns)
       Release(kind) -> self.core.release(kind)
@@ -179,7 +196,10 @@ type Keeper {
       Ping -> self.core.ping = true
       LetIn(streams, one_way) -> self.core.let_more(streams, one_way)
       Widen(window) -> self.core.widen_to(window, now)
-      TryWay(socket, address, until, reply) -> self.try_way(now, socket, address, Waiting(reply, until))
+      TryWay(socket, address, until, reply) -> {
+        self.tries.push(Try(socket, address, Waiting(reply, until)))
+        self.try_ways(now)
+      }
       UseWay(number, reply) -> {
         let done = self.use_way(now, number)
         reply.send(done)
@@ -266,22 +286,33 @@ type Keeper {
   }
 
   private var fn arrival(self, id: Int, w: Waiting[Int]) {
-    match self.core.streams[id] {
-      some(s) -> if s.sending != streams.Over {
-        var all = self.arrivals[id] ?? []
-        all.push(w)
-        self.arrivals[id] = all
-        self.be_patient(w.until)
+    match self.stopped[id] {
+      some(code) -> {
+        w.reply.send(cut(id, code))
         return
       }
       none -> {}
     }
-    match self.stopped[id] {
-      some(code) -> w.reply.send(cut(id, code))
-      none -> match self.core.end {
-        some(how) -> w.reply.send(ended(how))
-        none -> w.reply.send(0)
+    match self.core.streams[id] {
+      some(s) -> match s.sending {
+        Going -> {
+          var all = self.arrivals[id] ?? []
+          all.push(w)
+          self.arrivals[id] = all
+          self.be_patient(w.until)
+          return
+        }
+        Cut -> {
+          w.reply.send(Conflict("stream {id} was given up here"))
+          return
+        }
+        Over -> {}
       }
+      none -> {}
+    }
+    match self.core.end {
+      some(how) -> w.reply.send(ended(how))
+      none -> w.reply.send(0)
     }
   }
 
@@ -395,15 +426,35 @@ type Keeper {
 
   // ---- ways
 
+  // Those that wait, as soon as both sides know that the handshake is over.
+  private var fn try_ways(self, now: Int) {
+    if self.tries.len() > 0 and (self.core.confirmed or not self.core.is_alive()) {
+      let all = self.tries
+      self.tries = []
+      for one in all {
+        self.try_way(now, one.socket, one.address, one.wait)
+      }
+    }
+  }
+
   private var fn try_way(self, now: Int, socket: Socket, address: Bytes, w: Waiting[Int]) {
     self.sockets.push(socket)
     let number = self.sockets.len() - 1
+    let done: Channel[Bool] = channel(1)
+    self.readers.push(done)
+    spawn listen_too(socket, number, self.inbox, self.fate, done)
+    match self.core.end {
+      some(how) -> {
+        w.reply.send(ended(how))
+        return
+      }
+      none -> {}
+    }
     let to = address.len() == 0 ? self.core.path.to : address
     let way = self.core.try_way(now, number, to) catch e {
       w.reply.send(e)
       return
     }
-    spawn listen_too(socket, number, self.inbox, self.fate)
     self.ways[way] = w
     self.be_patient(w.until)
   }
@@ -426,6 +477,7 @@ type Keeper {
     if self.outbox.len() > 0 {
       self.send_outbox()
     }
+    self.try_ways(time.now_ns() / 1_000)
   }
 
   private var fn tell(self, e: Event) {
@@ -498,7 +550,6 @@ type Keeper {
       self.core.close(time.now_ns() / 1_000, CONNECTION_REFUSED, "too many connections from this address", false)
       return
     }
-    self.counted = self.core.is_server
     for w in self.readies {
       w.reply.send(0)
     }
@@ -531,7 +582,7 @@ type Keeper {
     }
   }
 
-  private var fn was_stopped(self, id: Int, code: Int) {
+  var fn was_stopped(self, id: Int, code: Int) {
     if self.stopped.len() > 1_000 {
       self.stopped = {}
     }
@@ -559,15 +610,12 @@ type Keeper {
   }
 
   // Nobody has to wait any more.
-  private var fn over(self, how: End) {
+  var fn over(self, how: End) {
     if not self.is_ready {
       self.not_shaking()
       self.is_ready = true
     }
-    if self.counted {
-      self.counted = false
-      self.hub.let_out(self.route.number)
-    }
+    self.hub.let_out(self.route.number)
     if self.first_id.len() > 0 {
       self.hub.remove(self.first_id)
     }
@@ -611,7 +659,7 @@ type Keeper {
   }
 
   // Answers those who don't want to wait any longer, and finds the next moment.
-  private var fn give_up(self, now: Int) {
+  var fn give_up(self, now: Int) {
     self.patience = FAR
     for id, r in self.reads {
       if r.wait.is_late(now) {
@@ -699,16 +747,37 @@ type Keeper {
   }
 }
 
+// What is left of a batch of which `sent` bytes went. A failure is a loss, as on the way.
+private fn rest_of(b: Batch, sent: Int) -> Batch? {
+  if sent < 0 or sent >= b.data.len() {
+    return none
+  }
+  var rest = b
+  rest.data = b.data.slice(sent, b.data.len())
+  rest
+}
+
 // A message that waits for room.
 private type Outbox {
   data: Bytes
   reply: Channel[Int!]
 }
 
+private type Try {
+  socket: Socket
+  address: Bytes
+  wait: Waiting[Int]
+}
+
 // Reads another socket of the same connection, for as long as it lasts.
-private fn listen_too(socket: Socket, number: Int, inbox: Channel[Mail], fate: Fate) {
-  let waiter = socket.waiter() catch _ { return }
-  spawn close_later(socket, waiter, fate)
+private fn listen_too(socket: Socket, number: Int, inbox: Channel[Mail], fate: Fate, done: Channel[Bool]) {
+  listen_on(socket, number, inbox, fate) catch _ {}
+  done.send(true)
+}
+
+private fn listen_on(socket: Socket, number: Int, inbox: Channel[Mail], fate: Fate) -> ! {
+  let waiter = socket.waiter()?
+  spawn close_at_the_end(waiter, fate)
   while waiter.readable() {
     match socket.receive() {
       some(records) -> {
@@ -719,11 +788,7 @@ private fn listen_too(socket: Socket, number: Int, inbox: Channel[Mail], fate: F
   }
 }
 
-private fn close_later(socket: Socket, waiter: os.Descriptor, fate: Fate) {
+private fn close_at_the_end(waiter: os.Descriptor, fate: Fate) {
   let _ = fate.wait()
   waiter.close()
-
-  // Nobody sends through it any more by then.
-  time.sleep(5_000)
-  socket.close()
 }

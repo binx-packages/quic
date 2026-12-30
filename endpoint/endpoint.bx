@@ -197,10 +197,7 @@ private fn open(place: Place, local: Bool, waiting: Int) -> Endpoint! {
     return Invalid("a key for resets has 32 bytes, and this one {place.reset_key.len()}")
   }
   let s = socket.open(place, local)?
-  let h = hub.hub(s, place.id_size, place.reset_key, waiting) catch e {
-    s.close()
-    return e
-  }
+  let h = hub.hub(s, place.id_size, place.reset_key, waiting)?
   Endpoint(h, s.port)
 }
 
@@ -255,7 +252,9 @@ private fn preferred(places: List[String]) -> Preferred?! {
   if places.len() == 0 {
     return none
   }
-  var p = Preferred(v4: nothing(), v4_port: 0, v6: nothing(), v6_port: 0, id: nothing(), token: nothing())
+  // Zeros stand for none of that kind.
+  let zeros: List[Byte] = List.filled(16, 0)
+  var p = Preferred(v4: zeros.to_bytes().slice(0, 4), v4_port: 0, v6: zeros.to_bytes(), v6_port: 0, id: nothing(), token: nothing())
   for text in places {
     let at = pair_of(text)?
     let host = at.slice(2, at.len())
@@ -329,6 +328,7 @@ private fn start(h: Hub, to: Bytes, server: String, t: handshake.Settings, c: Cl
       chosen_again: again,
       luck: crypto.random_bytes(4).uint32_be(0),
     ),
+    h.next_number(),
     c.memory,
     server,
     nothing(),

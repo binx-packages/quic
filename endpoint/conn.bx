@@ -214,10 +214,7 @@ private fn ask[T](c: Conn, m: Mail, reply: Channel[T!]) -> T! {
   tell(c, m)?
   let over = c.fate.channel()
   select {
-    answer = reply.receive() -> match answer {
-      some(a) -> a
-      none -> Unavailable("no answer")
-    }
+    answer = reply.receive() -> answer ?? panic("a channel that nobody closes")
     how = over.receive() -> {
       let one = how ?? End("closed here")
       c.fate.set(one)

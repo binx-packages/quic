@@ -1,0 +1,481 @@
+/*
+  What happens to an endpoint when things go wrong around it: processes that crash, a
+  system without room, strangers of every kind.
+*/
+
+import congestion.congestion.{Arrival, Congestion}
+import crypto
+import endpoint.hub
+import endpoint.keeper
+import endpoint.mail
+import endpoint.socket
+import endpoint.tokens
+import net
+import process
+import protection.keys
+import quic
+import tests.kit.{Papers}
+import tests.line
+import time
+import tls.tickets
+import transport.sending.{Batch}
+import wire.codes
+import wire.frames
+import wire.hex.{unhex}
+import wire.packets.{Version}
+import wire.reading.{nothing}
+import wire.writing.{Writer}
+
+private fn cafe(p: Papers) -> quic.Server! {
+  quic.Server(protocols: ["cafe"], identities: [p.server(["shop.example"])?])
+}
+
+private fn visitor(p: Papers) -> quic.Client {
+  quic.Client(protocols: ["cafe"], roots: [p.root], name: "shop.example")
+}
+
+// A way to decide how fast to send that breaks at the tenth packet.
+type Broken implements Congestion {
+  count: Int = 0
+
+  fn window(self) -> Int {
+    100_000
+  }
+
+  fn pace(self) -> Int {
+    0
+  }
+
+  fn mark(self) -> Int {
+    0
+  }
+
+  var fn sent(self, _now: Int, _bytes: Int, _in_flight: Int) {
+    self.count += 1
+    if self.count == 10 {
+      panic("broken")
+    }
+  }
+
+  var fn acked(self, _now: Int, _sent_at: Int, _bytes: Int, _full: Bool) {}
+
+  var fn told(self, _a: Arrival) {}
+
+  var fn lost(self, _now: Int, _sent_at: Int, _bytes: Int, _in_flight: Int) {}
+
+  var fn marked(self, _now: Int, _sent_at: Int, _count: Int, _of: Int) {}
+
+  var fn collapsed(self) {}
+
+  var fn resized(self, _size: Int) {}
+}
+
+// One connection crashes: everybody who waits is told, and the others go on.
+fn test_a_connection_that_crashes() -> ! {
+  let p = kit.papers()
+  var s = cafe(p)
+  s.per_visitor = 1
+  s.private_addresses = true
+  s.settings.own_congestion = fn(_size, _packets) -> Congestion { Broken() }
+  let server = quic.listen(21_100, s)
+  let c = quic.connect("127.0.0.1", 21_100, visitor(p))
+  let there = server.accept() ?? panic("nobody came")
+  for _ in 0..12 {
+    c.ping()
+    time.sleep(20)
+    there.ping() catch _ { break }
+  }
+  let how = there.wait_closed_within(3_000) ?? panic("it goes on")
+  assert_eq(how.code, codes.INTERNAL_ERROR)
+  assert(how.why.contains("broken"), how.why)
+  time.sleep(50)
+  assert_eq(server.totals().connections, 0)
+  assert_eq(server.totals().handshakes, 0)
+  c.close(0, "")
+
+  // Its place is free again.
+  let next = quic.connect("127.0.0.1", 21_100, visitor(p))
+  next.close(0, "")
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "the port is free")
+  assert(server.wait_closed(5_000), "it can be asked twice")
+}
+
+fn test_a_system_without_room() {
+  let b = Batch(0, nothing(), "0123456789".to_bytes(), 4)
+  let rest = keeper.rest_of(b, 4) ?? panic("some is left")
+  assert_eq(rest.data, "456789".to_bytes())
+  assert_eq(rest.size, 4)
+  assert_eq(keeper.rest_of(b, 10), none)
+  assert_eq(keeper.rest_of(b, -5), none)
+}
+
+// ================================================================ strangers
+
+// A first packet as an honest client would seal it, with what's given inside.
+private fn first(v: Version, to: Bytes, token: Bytes, inside: Bytes) -> Bytes {
+  var plain = Writer()
+  plain.raw(inside)
+  plain.padding(1_180 - token.len() - inside.len())
+  let k = keys.first_keys(v, to).client
+  let head = packets.long_head(packets.Initial, v, to, unhex("0102030405060708"), token, 0, 1, 1 + plain.len() + keys.SEAL)
+  var w = Writer()
+  w.seal(k, 0, 1, head.done(), plain.done())
+  w.done()
+}
+
+private fn answer_to(udp: net.Udp, port: Int, data: Bytes) -> Bytes! {
+  udp.send(net.peer("127.0.0.1", port)?, data)
+  match udp.receive_within(300) catch _ { none } {
+    some(p) -> p.data
+    none -> nothing()
+  }
+}
+
+// The code of a goodbye that anybody can read.
+private fn code_in(data: Bytes, v: Version, original: Bytes) -> Int! {
+  let h = packets.head(data, 0, 8)
+  let k = keys.first_keys(v, original).server
+  let bare = keys.unmask(k, data, h, -1) ?? panic("not masked")
+  let plain = k.open(bare.number, bare.head, bare.sealed) ?? panic("not sealed")
+  var r = reading.Reader(plain)
+  while true {
+    let f = r.frame()
+    match f {
+      ConnectionClose(_, code, _) -> return code
+      _ -> {}
+    }
+  }
+}
+
+fn test_strangers() -> ! {
+  let p = kit.papers()
+  var s = cafe(p)
+  s.versions = ["1"]
+  s.ticket_key = crypto.random_bytes(32)
+  s.retry_life = 5_000
+  let server = quic.listen(21_101, s)
+  let udp = net.udp(0)
+  let id = unhex("1122334455667788")
+  let hello = unhex("060000")
+
+  // Too small, an id that is too short, a seal that is wrong: nothing comes back, and
+  // nothing is kept.
+  let good = first("1", id, nothing(), hello)
+  assert_eq(answer_to(udp, 21_101, good.slice(0, 1_100)), nothing())
+  assert_eq(answer_to(udp, 21_101, first("1", unhex("1122"), nothing(), hello)), nothing())
+  var bad = good.to_list()
+  bad[600] = bad[600] ^ 1
+  assert_eq(answer_to(udp, 21_101, bad.to_bytes()), nothing())
+  assert_eq(server.totals().handshakes, 0)
+
+  // Versions that aren't spoken: one that nobody knows, and one that isn't wanted.
+  for v in [unhex("0a0a0a0a"), unhex("6b3343cf")] {
+    var other = good.to_list()
+    for i in 0..4 {
+      other[1 + i] = v.byte(i)
+    }
+    // Version 2 has other numbers for the kinds of packets.
+    other[0] = (other[0] & 15) | 0xD0
+    let said = answer_to(udp, 21_101, other.to_bytes())
+    let h = packets.head(said, 0, 8)
+    assert_eq(h.kind, packets.Negotiation)
+    assert(packets.offered(said, h)?.contains(1), "it names the one")
+  }
+
+  // Proofs that somebody made up, that are too old, or that belong to another packet.
+  let sealer = tickets.sealer(s.ticket_key, tickets.DAY)
+  let now = time.now_ms()
+  let me = socket.pair_of("127.0.0.1:{udp.port}")
+  let proof = tokens.Proof(unhex("aa"), id)
+  assert_eq(code_in(answer_to(udp, 21_101, first("1", id, unhex("0200112233"), hello))?, "1", id), codes.INVALID_TOKEN)
+  let old = tokens.retry_token(sealer, me, proof, now - 6_000)
+  assert_eq(code_in(answer_to(udp, 21_101, first("1", id, old, hello))?, "1", id), codes.INVALID_TOKEN)
+  let elsewhere = tokens.retry_token(sealer, socket.pair_of("127.0.0.1:9")?, proof, now)
+  assert_eq(code_in(answer_to(udp, 21_101, first("1", id, elsewhere, hello))?, "1", id), codes.INVALID_TOKEN)
+  let another = tokens.retry_token(sealer, me, tokens.Proof(unhex("aa"), unhex("bb")), now)
+  assert_eq(code_in(answer_to(udp, 21_101, first("1", id, another, hello))?, "1", id), codes.INVALID_TOKEN)
+
+  // A later proof holds once.
+  let later = tokens.later_token(sealer, me, now)
+  assert(tokens.is_good_later(sealer, later, me, now, 1_000), "it's good")
+  assert(not tokens.is_good_later(sealer, later, me, now + 2_000, 1_000), "too old")
+  assert(not tokens.is_good_later(sealer, later, socket.pair_of("127.0.0.2:5")?, now, 1_000), "somebody else")
+  assert(not tokens.is_good_later(sealer, unhex("0355"), me, now, 1_000), "made up")
+  assert(not tokens.is_good_later(sealer, sealer.seal(tokens.LATER, nothing(), now), me, now, 1_000), "nothing in it")
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "the port is free")
+}
+
+// Many strangers who begin and don't go on: from a number of them on, everybody has to
+// prove the address first, and one of them can't take all the places.
+fn test_many_who_begin() -> ! {
+  let p = kit.papers()
+  var s = cafe(p)
+  s.retry_after = 5
+  s.max_handshakes = 20
+  s.per_visitor = 3
+  s.private_addresses = true
+  s.ticket_key = crypto.random_bytes(32)
+  s.settings.handshake_timeout = 1_500
+  let server = quic.listen(21_102, s)
+  let udp = net.udp(0)
+  let to = net.peer("127.0.0.1", 21_102)
+  for i in 0..50 {
+    udp.send(to, first("1", crypto.random_bytes(8), nothing(), unhex("060000")))
+    if i % 10 == 9 {
+      time.sleep(20)
+    }
+  }
+  time.sleep(100)
+  let t = server.totals()
+  assert_eq(t.handshakes, 5)
+  assert(t.retried >= 40, "{t.retried} were asked")
+
+  // With proofs, but only so many for each.
+  let sealer = tickets.sealer(s.ticket_key, tickets.DAY)
+  let me = socket.pair_of("127.0.0.1:{udp.port}")
+  for _ in 0..10 {
+    let id = crypto.random_bytes(8)
+    udp.send(to, first("1", id, tokens.retry_token(sealer, me, tokens.Proof(id, id), time.now_ms()), unhex("060000")))
+  }
+  time.sleep(100)
+  assert_eq(server.totals().handshakes, 8)
+
+  // They don't stay.
+  time.sleep(2_500)
+  assert_eq(server.totals().handshakes, 0)
+  let c = quic.connect("127.0.0.1", 21_102, visitor(p))
+  c.close(0, "")
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "the port is free")
+}
+
+// ================================================================ addresses
+
+fn test_addresses() -> ! {
+  assert_eq(socket.address_text(socket.pair_of("203.0.113.7:4433")?), "203.0.113.7:4433")
+  assert_eq(socket.address_text(socket.pair_of("[2001:db8::7]:4433")?), "[2001:db8::7]:4433")
+  for wrong in ["", "x", "1.2.3.4", "1.2.3.4:0", "1.2.3.4:70000", "shop:80"] {
+    match socket.pair_of(wrong) {
+      ok(_) -> panic(wrong)
+      err(e) -> assert(e.message.contains("isn't an address"), e.message)
+    }
+  }
+
+  // A whole network of an IPv6 customer counts as one, and private ones only when asked.
+  let one = socket.visitor(socket.pair_of("[2001:db8::7]:1")?, false)
+  assert_eq(one, socket.visitor(socket.pair_of("[2001:db8::8:1]:2")?, false))
+  assert(one != socket.visitor(socket.pair_of("[2001:db8:0:1::7]:1")?, false), "another customer")
+  for text in ["127.0.0.1", "10.1.2.3", "192.168.1.1", "172.16.0.1", "169.254.1.1", "[::1]", "[fd00::1]", "[fe80::1]"] {
+    assert_eq(socket.visitor(socket.pair_of("{text}:5")?, false), "")
+    assert(socket.visitor(socket.pair_of("{text}:5")?, true) != "", text)
+  }
+  assert_eq(socket.visitor(socket.pair_of("8.8.8.8:5")?, false), "08080808")
+}
+
+// A process that somebody stopped counts as one that crashed.
+fn test_a_connection_that_is_stopped() -> ! {
+  let p = kit.papers()
+  let server = quic.listen(21_103, cafe(p)?)
+  let f = mail.fate()
+  server.hub.numbers.open.add(1)
+  server.hub.departed.send(process.Exited(hub.Departed(77, f), process.Stopped("by hand")))
+  assert_eq(f.wait().why, "by hand")
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "the port is free")
+}
+
+// Passes everything on between whoever writes to `port` and a server: as a second address
+// of that server would.
+private fn relay(udp: net.Udp, server: net.Peer) {
+  var client: net.Peer? = none
+  while true {
+    let p = udp.receive() ?? panic("closed")
+    if p.from.port() == server.port() {
+      match client {
+        some(c) -> udp.send(c, p.data) catch _ {}
+        none -> {}
+      }
+    } else {
+      client = p.from
+      udp.send(server, p.data) catch _ {}
+    }
+  }
+}
+
+fn test_going_on_to_the_preferred_address() -> ! {
+  let p = kit.papers()
+  var s = cafe(p)
+  s.preferred = ["127.0.0.1:21105"]
+  let server = quic.listen(21_104, s)
+  let udp = net.udp(21_105)
+  spawn relay(udp, net.peer("127.0.0.1", 21_104))
+  let c = quic.connect("127.0.0.1", 21_104, visitor(p))
+  let there = server.accept() ?? panic("nobody came")
+  for _ in 0..50 {
+    if c.report()?.address != "127.0.0.1:21104" {
+      break
+    }
+    time.sleep(20)
+  }
+  assert_eq(c.report()?.address, "127.0.0.1:21105")
+  let s1 = c.open()
+  s1.write_last("still here".to_bytes())
+  let t = there.accept() ?? panic("no stream")
+  assert_eq(t.read_all(100), "still here".to_bytes())
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "the port is free")
+}
+
+// ================================================================ the insides, one by one
+
+fn test_a_client_without_a_server_behind_it() -> ! {
+  let e = quic.endpoint(quic.Place(address: "127.0.0.1", port: 21_106))
+  let me = socket.pair_of("127.0.0.1:5")
+  assert(e.hub.let_in(5, me), "nobody counts")
+  assert_eq(e.hub.later_token(me), nothing())
+
+  // Strangers get no answer from a client.
+  let udp = net.udp(0)
+  let id = unhex("1122334455667788")
+  let hello = first("1", id, nothing(), unhex("060000"))
+  assert_eq(answer_to(udp, 21_106, hello), nothing())
+  var other = hello.to_list()
+  other[1] = 0x55
+  assert_eq(answer_to(udp, 21_106, other.to_bytes()), nothing())
+  for text in ["@", "@abcdefghij", "\u{41}{"x".repeat(18)}", "\u{41}{"x".repeat(50)}"] {
+    assert_eq(answer_to(udp, 21_106, text.to_bytes()), nothing())
+  }
+  e.stop()
+  assert(e.wait_closed(5_000), "closed")
+  match e.accept_within(10) {
+    some(_) -> panic("somebody")
+    none -> {}
+  }
+  match e.receive_other() {
+    some(_) -> panic("something")
+    none -> {}
+  }
+}
+
+fn test_an_endpoint_that_cannot_begin() -> ! {
+  let s = socket.open(quic.Place(address: "127.0.0.1"), false)
+  s.close()
+  match hub.hub(s, 8, nothing(), 1) {
+    ok(_) -> panic("on a socket that is closed")
+    err(e) -> assert(e.message.contains("file descriptor"), e.message)
+  }
+  let e = quic.endpoint(quic.Place(address: "127.0.0.1"))
+  assert(not e.wait_closed(20), "it's open")
+  match e.accept_within(20) {
+    some(_) -> panic("somebody")
+    none -> {}
+  }
+
+  // The process that sweeps ends with its channel.
+  e.hub.departed.close()
+}
+
+// A first packet that is too short to be masked, in a datagram that is long enough.
+fn test_a_first_packet_with_nothing_in_it() -> ! {
+  let p = kit.papers()
+  let server = quic.listen(21_107, cafe(p)?)
+  let udp = net.udp(0)
+  let id = unhex("1122334455667788")
+  var w = Writer()
+  let head = packets.long_head(packets.Initial, "1", id, id, nothing(), 0, 1, 3)
+  w.raw(head.done())
+  w.raw("xx".to_bytes())
+  w.raw("\0".repeat(1_250).to_bytes())
+  assert_eq(answer_to(udp, 21_107, w.done()), nothing())
+  assert_eq(server.totals().handshakes, 0)
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "the port is free")
+}
+
+// More than a connection's process has time for is lost, as on the way.
+fn test_a_flood_for_one_connection() -> ! {
+  let p = kit.papers()
+  let server = quic.listen(21_108, cafe(p)?)
+  let c = quic.connect("127.0.0.1", 21_108, visitor(p))
+  let there = server.accept() ?? panic("nobody came")
+  let inbox: Channel[mail.Mail] = channel(1)
+  server.hub.add("floodies".to_bytes(), hub.Route(inbox, 99))
+  let udp = net.udp(0)
+  let to = net.peer("127.0.0.1", 21_108)
+  for _ in 0..20 {
+    udp.send(to, "@floodies and more".to_bytes())
+    time.sleep(1)
+  }
+  time.sleep(50)
+  assert(server.totals().dropped >= 10, "{server.totals().dropped}")
+  server.hub.remove("floodies".to_bytes())
+  there.ping()
+  c.close(0, "")
+  server.close(0, "")
+  assert(server.wait_closed(5_000), "the port is free")
+}
+
+private fn keeper_of(e: quic.Endpoint) -> keeper.Keeper! {
+  let l = line.open_line(line.sides()?)
+  let inbox: Channel[mail.Mail] = channel(10)
+  keeper.Keeper(core: l.client, hub: e.hub, route: hub.Route(inbox, 1), inbox: inbox, fate: mail.fate(), sockets: [e.hub.socket], memory: none, server: "", first_id: nothing())
+}
+
+fn test_the_process_of_a_connection() -> ! {
+  let e = quic.endpoint(quic.Place(address: "127.0.0.1", port: 21_109))
+  let udp = net.udp(0)
+
+  // What the system had no room for goes the next time.
+  var k = keeper_of(e)
+  k.unsent = Batch(0, socket.pair_of("127.0.0.1:{udp.port}")?, "the rest".to_bytes(), 1_200)
+  k.send()
+  assert_eq((udp.receive_within(1_000)? ?? panic("nothing")).data, "the rest".to_bytes())
+
+  // Whoever still waits at the end is told.
+  let messages: Channel[Int!] = channel(1)
+  let ways: Channel[Int!] = channel(1)
+  k.outbox = [keeper.Outbox("m".to_bytes(), messages)]
+  k.ways[5] = keeper.Waiting(ways, 0)
+  k.over(quic.End(quic.TimedOut, why: "the end"))
+  for ch in [messages, ways] {
+    match ch.receive() ?? 0 {
+      ok(_) -> panic("it worked")
+      err(x) -> assert(x.message.contains("the end"), x.message)
+    }
+  }
+
+  // A try that takes too long, beside one that has more time.
+  k = keeper_of(e)
+  let late: Channel[Int!] = channel(1)
+  k.ways[5] = keeper.Waiting(late, 10)
+  k.ways[6] = keeper.Waiting(ways, 1_000)
+  k.give_up(500)
+  match late.receive() ?? 0 {
+    ok(_) -> panic("it worked")
+    err(x) -> assert(quic.timed_out(x), x.message)
+  }
+  assert_eq(k.patience, 1_000)
+  assert_eq(k.ways.len(), 1)
+
+  // Only so many codes of streams that were stopped are kept.
+  for i in 0..1_001 {
+    k.stopped[i] = i
+  }
+  k.was_stopped(5_000, 1)
+  assert_eq(k.stopped.len(), 1)
+  e.stop()
+}
+
+fn test_a_memory() {
+  let m = quic.memory(2)
+  for i in 0..6 {
+    m.keep_token("a", "{i}".to_bytes())
+  }
+  assert_eq(m.take_token("a"), "5".to_bytes())
+  assert_eq(m.take_token("a"), "4".to_bytes())
+  assert_eq(m.take_token("a"), "3".to_bytes())
+  assert_eq(m.take_token("a"), "2".to_bytes())
+  assert_eq(m.take_token("a"), nothing())
+}

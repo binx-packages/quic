@@ -62,7 +62,8 @@ type Server {
   private_addresses: Bool = false
   // Connections that may wait for `accept`.
   max_waiting: Int = 128
-  // Decides about each visitor, after those limits.
+  // Decides about each visitor, after those limits. The first thing that a client says may
+  // take two packets: whoever isn't accepted can be asked about twice.
   decide: (fn(Visitor) -> Decision)? = none
   // Other settings for some of them.
   settings_for: (fn(Visitor) -> Settings)? = none

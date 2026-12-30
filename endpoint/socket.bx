@@ -152,10 +152,7 @@ fn look_up(host: String, port: Int) -> Bytes! {
   }
   let peer = net.peer(host, port)
   let text = peer.address().split("%")[0]
-  match host_of(text) {
-    some(bytes) -> pack(port, bytes)
-    none -> return Invalid("{host} leads to {text}, which isn't an address")
-  }
+  pack(port, host_of(text) ?? panic("{text} isn't an address"))
 }
 
 // The bytes of "203.0.113.7:4433" or "[2001:db8::7]:4433".

@@ -12,7 +12,7 @@ import x509
 type Piece {
   data: Bytes?
   // Whether any of them came as early data.
-  early: Bool = false
+  early: Bool
 }
 
 // How a connection is doing.

@@ -99,6 +99,7 @@ type Hub {
   strays: Channel[Stray]
   private departed: Channel[process.Exited[Departed]]
   private waiter: Channel[os.Descriptor]
+  private read_all: Channel[Bool]
   private closed: Channel[Bool]
 
   // ================================================================ the table of ids
@@ -132,8 +133,11 @@ type Hub {
 
   // ================================================================ places
 
-  // Whether one more connection of this visitor is let in. It takes a place then.
+  // Whether one more connection of this visitor is let in. It takes a place then, once.
   fn let_in(self, number: Int, address: Bytes) -> Bool {
+    if self.places.has(number) {
+      return true
+    }
     let s = match self.services.get(0) {
       some(one) -> one.settings
       none -> return true
@@ -185,6 +189,7 @@ type Hub {
   // Reads the socket until it's closed.
   fn read(self, started: Channel[Bool!]) {
     let waiter = self.socket.waiter() catch e {
+      self.socket.close()
       started.send(e)
       return
     }
@@ -196,6 +201,7 @@ type Hub {
         none -> {}
       }
     }
+    self.read_all.send(true)
   }
 
   // Looks after what connections leave behind, also those that crashed, and closes the
@@ -221,6 +227,9 @@ type Hub {
           some(w) -> w.close()
           none -> {}
         }
+        // The system may give the socket's number to somebody else: first the last look at
+        // it has to be over.
+        let _ = self.read_all.receive()
         self.strays.close()
         self.socket.close()
         self.closed.send(true)
@@ -246,10 +255,14 @@ type Hub {
     }
   }
 
+  // Connections are counted, so that everything that belongs to one can be found.
+  fn next_number(self) -> Int {
+    self.numbers.next.add(1)
+  }
+
   // Starts the process of a connection.
-  fn start(self, start: connection.Start, memory: Memory?, server: String, first: Bytes) -> Conn! {
+  fn start(self, start: connection.Start, number: Int, memory: Memory?, server: String, first: Bytes) -> Conn! {
     let core = connection.connection(start, time.now_ns() / 1_000)
-    let number = self.numbers.next.add(1)
     let inbox: Channel[Mail] = channel(INBOX)
     let f = mail.fate()
     let route = Route(inbox, number)
@@ -378,8 +391,8 @@ type Hub {
 
     // Shorter than what came, so that two of them can't answer each other for ever; and
     // only so many a second.
-    if self.services.has(0) and d.len() > 42 and self.may_answer() {
-      let size = d.len() - 17 > 60 ? 60 : d.len() - 17
+    if self.services.has(0) and d.len() > 21 and self.may_answer() {
+      let size = d.len() > 43 ? 43 : d.len() - 1
       var out = crypto.random_bytes(size - 16).to_list()
       out[0] = 0x40 | (out[0] & 0x3F)
       let answer = out.to_bytes() + self.reset_token(h.to)
@@ -459,6 +472,17 @@ type Hub {
       }
     }
 
+    // Anybody can write something that looks like a first packet, but not without taking the
+    // trouble to seal it.
+    if not is_sealed(version, d, h) {
+      return
+    }
+    let number = self.next_number()
+    if proven and not self.let_in(number, c.from) {
+      self.refuse(c, h, version, codes.CONNECTION_REFUSED)
+      return
+    }
+
     let settings = match s.settings.settings_for {
       some(f) -> f(who)
       none -> s.settings.settings
@@ -498,10 +522,7 @@ type Hub {
       versions: s.settings.versions,
       luck: crypto.random_bytes(4).uint32_be(0),
     )
-    let _ = self.start(start, none, "", alone(c, d)) catch _ {
-      self.numbers.refused.add(1)
-      return
-    }
+    let _ = self.start(start, number, none, "", alone(c, d)) catch _ { return }
   }
 
   // The limits first, then what the program thinks.
@@ -639,6 +660,7 @@ fn hub(socket: Socket, id_size: Int, reset_key: Bytes, waiting: Int) -> Hub! {
     strays: channel(64),
     departed: channel(),
     waiter: channel(1),
+    read_all: channel(1),
     closed: channel(1),
   )
   let started: Channel[Bool!] = channel()
@@ -657,6 +679,18 @@ private fn alone(c: Came, d: Bytes) -> Bytes {
   w.vector(1, c.from)
   w.raw(d)
   w.done()
+}
+
+// Whether a first packet was sealed with the keys that belong to its id.
+private fn is_sealed(version: Version, d: Bytes, h: Head) -> Bool {
+  let k = keys.first_keys(version, h.to).client
+  match keys.unmask(k, d, h, -1) {
+    some(b) -> match k.open(b.number, b.head, b.sealed) {
+      some(_) -> true
+      none -> false
+    }
+    none -> false
+  }
 }
 
 private fn keep(k: Keeper) {

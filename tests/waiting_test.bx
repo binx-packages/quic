@@ -1,0 +1,173 @@
+/*
+  Everybody who waits for something of a connection: until it comes, until the time is up,
+  or until the connection is over.
+*/
+
+import quic
+import tests.kit
+import time
+
+type Pair {
+  server: quic.Endpoint
+  here: quic.Conn
+  there: quic.Conn
+}
+
+private fn pair(port: Int, there: quic.Settings, here: quic.Settings) -> Pair! {
+  let p = kit.papers()
+  let server = quic.listen(port, quic.Server(protocols: ["cafe"], identities: [p.server(["shop.example"])?], settings: there))
+  let c = quic.connect("127.0.0.1", port, quic.Client(protocols: ["cafe"], roots: [p.root], name: "shop.example", settings: here))
+  Pair(server, c, server.accept() ?? panic("nobody came"))
+}
+
+private fn finish(p: Pair) {
+  p.server.close(0, "")
+  assert(p.server.wait_closed(5_000), "the port isn't free")
+}
+
+private fn told(f: fn() -> !, to: Channel[String]) {
+  to.send(match f() {
+    ok -> "ok"
+    err(e) -> e.message
+  })
+}
+
+private fn soon(f: fn() -> !) -> Channel[String] {
+  let ch: Channel[String] = channel(1)
+  spawn told(f, ch)
+  ch
+}
+
+fn test_a_writer_that_waits() -> ! {
+  let p = pair(21_200, quic.Settings(stream_window: 20_000, max_stream_window: 20_000), quic.Settings(send_buffer: 30_000))
+  let big = "x".repeat(100_000).to_bytes()
+  let s = p.here.open()
+  s.write("x".to_bytes())
+  let t = p.there.accept() ?? panic("no stream")
+
+  // Nobody reads: the time is up, and the bytes are there anyway.
+  let late = soon(fn() => s.write_within(big, 100))
+  let another = p.here.open()
+  let longer = soon(fn() => another.write_within(big, 60_000))
+  assert_eq(late.receive() ?? "", "writing to stream 0 took too long")
+
+  // Then somebody does.
+  assert_eq(t.read_exact(100_001).len(), 100_001)
+  s.write_within("more".to_bytes(), 1_000)
+
+  // One that isn't wanted while its writer waits.
+  let u = p.there.accept() ?? panic("no stream")
+  u.stop(9)
+  assert_eq(longer.receive() ?? "", "the other side gave stream 4 up, with the code 9")
+  finish(p)
+}
+
+fn test_everybody_hears_the_end() -> ! {
+  let small = quic.Settings(stream_window: 10_000, max_stream_window: 10_000, max_streams: 2, datagrams: true)
+  let p = pair(21_201, small, quic.Settings(send_buffer: 20_000, datagrams: true))
+  let one = p.here.open()
+  one.write("x".to_bytes())
+  let two = p.here.open()
+  let conn = p.here
+  let all = [
+    soon(fn() => one.write("x".repeat(50_000).to_bytes())),
+    soon(fn() -> ! { let _ = one.read()? }),
+    soon(fn() -> ! { let _ = two.read_within(60_000)? }),
+    soon(fn() => one.arrived()),
+    soon(fn() => one.arrived_within(60_000)),
+    soon(fn() -> ! { let _ = conn.open()? }),
+    soon(fn() -> ! { let _ = conn.open_within(60_000)? }),
+  ]
+  let nobody = soon(fn() -> ! {
+    match conn.accept_within(60_000)? {
+      some(_) -> panic("a stream of nobody")
+      none -> {}
+    }
+  })
+  let silence = soon(fn() -> ! {
+    match conn.receive_message_within(60_000)? {
+      some(_) -> panic("a message of nobody")
+      none -> {}
+    }
+  })
+  time.sleep(100)
+
+  // Those who are more patient than others stay in their places.
+  match one.arrived_within(20) {
+    ok -> panic("nobody read it")
+    err(e) -> assert(quic.timed_out(e), e.message)
+  }
+  p.there.close(5, "closed for the night")
+  for ch in all {
+    let text = ch.receive() ?? ""
+    assert(text.contains("closed for the night"), text)
+  }
+  assert_eq(nobody.receive() ?? "", "ok")
+  assert_eq(silence.receive() ?? "", "ok")
+
+  // And whoever comes later too, however often.
+  match one.write("y".to_bytes()) {
+    ok -> panic("to nobody")
+    err(e) -> assert_eq(quic.app_code(e) ?? -1, 5)
+  }
+  time.sleep(500)
+  var count = 0
+  for _ in 0..600 {
+    conn.ping() catch _ {
+      count += 1
+      if count > 1 {
+        break
+      }
+    }
+  }
+  assert(count > 0, "it says so")
+  finish(p)
+}
+
+fn test_a_try_that_takes_too_long() -> ! {
+  let p = pair(21_202, quic.Settings(), quic.Settings())
+  let conn = p.here
+  let first = soon(fn() -> ! { let _ = conn.try_way_to(quic.Place(address: "0.0.0.0"), "127.0.0.1", 21_997)? })
+  time.sleep(50)
+  p.there.close(1, "bye")
+  let text = first.receive() ?? ""
+  assert(text.contains("bye") or text.contains("nothing gets through"), text)
+  finish(p)
+}
+
+fn test_messages_that_wait_for_room() -> ! {
+  let s = quic.Settings(datagrams: true, max_datagrams: 1)
+  let p = pair(21_203, quic.Settings(datagrams: true), s)
+  let conn = p.here
+  var all: List[Channel[String]] = []
+  for _ in 0..200 {
+    all.push(soon(fn() => conn.send_message_wait("patient".to_bytes())))
+  }
+  for ch in all {
+    assert_eq(ch.receive() ?? "", "ok")
+  }
+
+  // Without patience the oldest ones go.
+  all = []
+  for _ in 0..200 {
+    all.push(soon(fn() => conn.send_message("now".to_bytes())))
+  }
+  for ch in all {
+    assert_eq(ch.receive() ?? "", "ok")
+  }
+  finish(p)
+}
+
+fn test_a_stream_that_comes_slowly() -> ! {
+  let p = pair(21_204, quic.Settings(), quic.Settings())
+  let s = p.here.open()
+  s.write("first".to_bytes())
+  let t = p.there.accept() ?? panic("no stream")
+  let slow = soon(fn() -> ! { let _ = t.read_all_within(100, 200)? })
+  for _ in 0..20 {
+    time.sleep(20)
+    s.write("x".to_bytes())
+  }
+  assert_eq(slow.receive() ?? "", "reading from stream 0 took too long")
+  finish(p)
+}
