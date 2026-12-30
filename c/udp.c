@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/udp.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -321,14 +322,29 @@ static size_t record(uint8_t *out, const struct sockaddr_storage *from, struct s
     return (size_t)(p - out) + len;
 }
 
+/*
+  Each thread's own room for what it receives, which it keeps. Not a `__thread` array: Linux
+  takes those from the stack of every thread, also of those that never receive anything, and
+  refuses to start one whose stack is smaller.
+*/
+static uint8_t *room(size_t size) {
+    static __thread uint8_t *kept;
+    if (kept == NULL) kept = malloc(size);
+    if (kept == NULL) {
+        fprintf(stderr, "quic: no memory left to receive with\n");
+        abort();
+    }
+    return kept;
+}
+
 /* The datagrams that wait, as records; none when there are none. `fast` uses the system's
    own way for many at once, where it has one that isn't public. */
 binx_result quic_udp_receive(int64_t fd, bool local, bool fast) {
 #if defined(__linux__)
     /* With GRO one message may hold 64 KB of datagrams of one size. */
     enum { COUNT = 8, SIZE = 65536 };
-    static __thread uint8_t buffers[COUNT][SIZE];
-    static __thread uint8_t out[COUNT * (SIZE + 64)];
+    uint8_t(*buffers)[SIZE] = (uint8_t(*)[SIZE])room(COUNT * SIZE + COUNT * (SIZE + 64));
+    uint8_t *out = buffers[COUNT];
     struct sockaddr_storage names[COUNT];
     uint8_t controls[COUNT][CONTROL];
     struct iovec parts[COUNT];
@@ -355,8 +371,8 @@ binx_result quic_udp_receive(int64_t fd, bool local, bool fast) {
     (void)fast;
     return binx_give(out, total);
 #else
-    static __thread uint8_t buffers[MESSAGES][ROOM];
-    static __thread uint8_t out[MESSAGES * (ROOM + 64) + LARGEST];
+    uint8_t(*buffers)[ROOM] = (uint8_t(*)[ROOM])room(MESSAGES * ROOM + MESSAGES * (ROOM + 64) + LARGEST);
+    uint8_t *out = buffers[MESSAGES];
     struct sockaddr_storage names[MESSAGES];
     size_t total = 0;
 
