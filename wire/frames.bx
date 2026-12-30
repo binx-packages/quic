@@ -1,0 +1,446 @@
+/*
+  wire/frames.bx: what a packet is made of (RFC 9000, 19; datagrams: RFC 9221; ACK
+  frequency and resets that keep a part: their IETF drafts).
+*/
+
+import wire.codes.{FRAME_ENCODING_ERROR, broken}
+import wire.reading.{Reader}
+import wire.writing.{Writer}
+
+// Numbers from `from` up to, not including, `to`.
+type Span {
+  from: Int
+  to: Int
+
+  fn len(self) -> Int {
+    self.to - self.from
+  }
+}
+
+// Which packets arrived.
+type Acked {
+  largest: Int
+  // How long the other side kept it, in units that it chose itself.
+  delay: Int
+  // The highest first.
+  spans: List[Span]
+  // Packets that came with each mark of the network (ECN), -1 when they aren't said.
+  ect0: Int = -1
+  ect1: Int = -1
+  ce: Int = -1
+}
+
+enum Frame {
+  // So many bytes of nothing.
+  Padding(size: Int)
+  Ping
+  Ack(acked: Acked)
+  ResetStream(id: Int, code: Int, size: Int, kept: Int)
+  StopSending(id: Int, code: Int)
+  Crypto(at: Int, data: Bytes)
+  NewToken(token: Bytes)
+  StreamData(id: Int, at: Int, data: Bytes, last: Bool)
+  MaxData(most: Int)
+  MaxStreamData(id: Int, most: Int)
+  MaxStreams(two_way: Bool, most: Int)
+  DataBlocked(at: Int)
+  StreamDataBlocked(id: Int, at: Int)
+  StreamsBlocked(two_way: Bool, at: Int)
+  NewConnectionId(number: Int, retire: Int, id: Bytes, token: Bytes)
+  RetireConnectionId(number: Int)
+  PathChallenge(data: Bytes)
+  PathResponse(data: Bytes)
+  ConnectionClose(by_app: Bool, code: Int, why: Bytes)
+  HandshakeDone
+  Datagram(data: Bytes)
+  AckFrequency(number: Int, every: Int, delay: Int, reordered: Int)
+  ImmediateAck
+}
+
+let PADDING = 0x00
+let PING = 0x01
+let ACK = 0x02
+let ACK_ECN = 0x03
+let RESET_STREAM = 0x04
+let STOP_SENDING = 0x05
+let CRYPTO = 0x06
+let NEW_TOKEN = 0x07
+let STREAM = 0x08
+let MAX_DATA = 0x10
+let MAX_STREAM_DATA = 0x11
+let MAX_STREAMS = 0x12
+let DATA_BLOCKED = 0x14
+let STREAM_DATA_BLOCKED = 0x15
+let STREAMS_BLOCKED = 0x16
+let NEW_CONNECTION_ID = 0x18
+let RETIRE_CONNECTION_ID = 0x19
+let PATH_CHALLENGE = 0x1a
+let PATH_RESPONSE = 0x1b
+let CONNECTION_CLOSE = 0x1c
+let APPLICATION_CLOSE = 0x1d
+let HANDSHAKE_DONE = 0x1e
+let IMMEDIATE_ACK = 0x1f
+let RESET_STREAM_AT = 0x24
+let DATAGRAM = 0x30
+let ACK_FREQUENCY = 0xaf
+
+// More streams than this can't exist: their numbers wouldn't fit.
+let MOST_STREAMS = 0x1000_0000_0000_0000
+
+// An ACK with more gaps than this isn't read to its end: what is left out counts as not
+// said, and the other side says it again.
+let MOST_SPANS = 256
+
+// ================================================================ reading
+
+extend Reader {
+  // The next frame of a packet.
+  var fn frame(self) -> Frame! {
+    let kind = self.varint()
+    if kind >= STREAM and kind < STREAM + 8 {
+      return self.stream(kind)
+    }
+
+    match kind {
+      0x00 -> self.padding()
+      0x01 -> Ping
+      0x02, 0x03 -> self.ack(kind == ACK_ECN)
+      0x04, 0x24 -> self.reset(kind == RESET_STREAM_AT)
+      0x05 -> {
+        let id = self.varint()
+        let code = self.varint()
+        StopSending(id, code)
+      }
+      0x06 -> {
+        let at = self.varint()
+        let data = self.block()
+        Crypto(at, data)
+      }
+      0x07 -> {
+        let token = self.block()
+        if token.len() == 0 {
+          return broken(FRAME_ENCODING_ERROR, "an empty token")
+        }
+        NewToken(token)
+      }
+      0x10 -> {
+        let most = self.varint()
+        MaxData(most)
+      }
+      0x11 -> {
+        let id = self.varint()
+        let most = self.varint()
+        MaxStreamData(id, most)
+      }
+      0x12, 0x13 -> {
+        let most = self.streams()
+        MaxStreams(kind == MAX_STREAMS, most)
+      }
+      0x14 -> {
+        let at = self.varint()
+        DataBlocked(at)
+      }
+      0x15 -> {
+        let id = self.varint()
+        let at = self.varint()
+        StreamDataBlocked(id, at)
+      }
+      0x16, 0x17 -> {
+        let at = self.streams()
+        StreamsBlocked(kind == STREAMS_BLOCKED, at)
+      }
+      0x18 -> self.connection_id()
+      0x19 -> {
+        let number = self.varint()
+        RetireConnectionId(number)
+      }
+      0x1a -> {
+        let data = self.take(8)
+        PathChallenge(data)
+      }
+      0x1b -> {
+        let data = self.take(8)
+        PathResponse(data)
+      }
+      0x1c -> {
+        let code = self.varint()
+        let _ = self.varint()
+        let why = self.block()
+        ConnectionClose(false, code, why)
+      }
+      0x1d -> {
+        let code = self.varint()
+        let why = self.block()
+        ConnectionClose(true, code, why)
+      }
+      0x1e -> HandshakeDone
+      0x1f -> ImmediateAck
+      0x30 -> {
+        let data = self.rest()
+        Datagram(data)
+      }
+      0x31 -> {
+        let data = self.block()
+        Datagram(data)
+      }
+      0xaf -> {
+        let number = self.varint()
+        let every = self.varint()
+        let delay = self.varint()
+        let reordered = self.varint()
+        AckFrequency(number, every, delay, reordered)
+      }
+      _ -> broken(FRAME_ENCODING_ERROR, "a kind of frame that isn't known: {kind}")
+    }
+  }
+
+  private var fn padding(self) -> Frame {
+    let from = self.at - 1
+    while self.at < self.data.len() and self.data.byte(self.at) == 0 {
+      self.at++
+    }
+    Padding(self.at - from)
+  }
+
+  private var fn stream(self, kind: Int) -> Frame! {
+    let id = self.varint()
+    var at = 0
+    if kind & 4 != 0 {
+      at = self.varint()
+    }
+    var data = "".to_bytes()
+    if kind & 2 != 0 {
+      data = self.block()
+    } else {
+      data = self.rest()
+    }
+    if at + data.len() > 0x3FFF_FFFF_FFFF_FFFF {
+      return broken(FRAME_ENCODING_ERROR, "a stream longer than a stream can be")
+    }
+    StreamData(id, at, data, kind & 1 != 0)
+  }
+
+  private var fn ack(self, with_marks: Bool) -> Frame! {
+    let largest = self.varint()
+    let delay = self.varint()
+    let gaps = self.varint()
+    let first = self.varint()
+    var lowest = largest - first
+    if lowest < 0 {
+      return broken(FRAME_ENCODING_ERROR, "an ACK of packets below 0")
+    }
+
+    var spans = [Span(lowest, largest + 1)]
+    for i in 0..gaps {
+      let gap = self.varint()
+      let more = self.varint()
+      let top = lowest - gap - 2
+      lowest = top - more
+      if lowest < 0 {
+        return broken(FRAME_ENCODING_ERROR, "an ACK of packets below 0")
+      }
+      if i < MOST_SPANS {
+        spans.push(Span(lowest, top + 1))
+      }
+    }
+
+    var acked = Acked(largest, delay, spans)
+    if with_marks {
+      acked.ect0 = self.varint()
+      acked.ect1 = self.varint()
+      acked.ce = self.varint()
+    }
+    Ack(acked)
+  }
+
+  private var fn reset(self, keeps: Bool) -> Frame! {
+    let id = self.varint()
+    let code = self.varint()
+    let size = self.varint()
+    var kept = 0
+    if keeps {
+      kept = self.varint()
+      if kept > size {
+        return broken(FRAME_ENCODING_ERROR, "a reset that keeps more than there is")
+      }
+    }
+    ResetStream(id, code, size, kept)
+  }
+
+  private var fn streams(self) -> Int! {
+    let most = self.varint()
+    if most > MOST_STREAMS {
+      return broken(FRAME_ENCODING_ERROR, "more streams than can be")
+    }
+    most
+  }
+
+  private var fn connection_id(self) -> Frame! {
+    let number = self.varint()
+    let retire = self.varint()
+    let id = self.vector(1)
+    let token = self.take(16)
+    if retire > number or id.len() < 1 or id.len() > 20 {
+      return broken(FRAME_ENCODING_ERROR, "a connection id that can't be")
+    }
+    NewConnectionId(number, retire, id, token)
+  }
+}
+
+// Whether the other side has to say that it got a packet with this frame.
+fn wants_answer(f: Frame) -> Bool {
+  match f {
+    Padding(_), Ack(_), ConnectionClose(_, _, _) -> false
+    _ -> true
+  }
+}
+
+// Whether a frame may be in a packet of the handshake (Initial and Handshake).
+fn in_handshake(f: Frame) -> Bool {
+  match f {
+    Padding(_), Ping, Ack(_), Crypto(_, _) -> true
+    ConnectionClose(by_app, _, _) -> not by_app
+    _ -> false
+  }
+}
+
+// Whether a client may send a frame before the handshake is over (0-RTT).
+fn in_early(f: Frame) -> Bool {
+  match f {
+    Ack(_), Crypto(_, _), HandshakeDone, NewToken(_), PathResponse(_), RetireConnectionId(_) -> false
+    _ -> true
+  }
+}
+
+// Whether a frame only tries a path, without making it the one in use (RFC 9000, 9.1).
+fn only_tries(f: Frame) -> Bool {
+  match f {
+    Padding(_), PathChallenge(_), PathResponse(_), NewConnectionId(_, _, _, _) -> true
+    _ -> false
+  }
+}
+
+// ================================================================ writing
+
+extend Writer {
+  // Any frame but a stream's data, which is written where it's cut.
+  var fn frame(self, f: Frame) {
+    match f {
+      Padding(size) -> self.padding(size)
+      Ping -> self.byte(PING)
+      Ack(acked) -> self.ack(acked)
+      ResetStream(id, code, size, kept) -> {
+        self.varint(kept > 0 ? RESET_STREAM_AT : RESET_STREAM)
+        self.varint(id)
+        self.varint(code)
+        self.varint(size)
+        if kept > 0 {
+          self.varint(kept)
+        }
+      }
+      StopSending(id, code) -> self.two(STOP_SENDING, id, code)
+      Crypto(at, data) -> {
+        self.byte(CRYPTO)
+        self.varint(at)
+        self.block(data)
+      }
+      NewToken(token) -> {
+        self.byte(NEW_TOKEN)
+        self.block(token)
+      }
+      StreamData(id, at, data, last) -> {
+        self.stream(id, at, data.len(), last)
+        self.raw(data)
+      }
+      MaxData(most) -> self.one(MAX_DATA, most)
+      MaxStreamData(id, most) -> self.two(MAX_STREAM_DATA, id, most)
+      MaxStreams(two_way, most) -> self.one(two_way ? MAX_STREAMS : MAX_STREAMS + 1, most)
+      DataBlocked(at) -> self.one(DATA_BLOCKED, at)
+      StreamDataBlocked(id, at) -> self.two(STREAM_DATA_BLOCKED, id, at)
+      StreamsBlocked(two_way, at) -> self.one(two_way ? STREAMS_BLOCKED : STREAMS_BLOCKED + 1, at)
+      NewConnectionId(number, retire, id, token) -> {
+        self.two(NEW_CONNECTION_ID, number, retire)
+        self.vector(1, id)
+        self.raw(token)
+      }
+      RetireConnectionId(number) -> self.one(RETIRE_CONNECTION_ID, number)
+      PathChallenge(data) -> {
+        self.byte(PATH_CHALLENGE)
+        self.raw(data)
+      }
+      PathResponse(data) -> {
+        self.byte(PATH_RESPONSE)
+        self.raw(data)
+      }
+      ConnectionClose(by_app, code, why) -> {
+        self.one(by_app ? APPLICATION_CLOSE : CONNECTION_CLOSE, code)
+        if not by_app {
+          self.byte(0)
+        }
+        self.block(why)
+      }
+      HandshakeDone -> self.byte(HANDSHAKE_DONE)
+      Datagram(data) -> {
+        self.byte(DATAGRAM + 1)
+        self.block(data)
+      }
+      AckFrequency(number, every, delay, reordered) -> {
+        self.varint(ACK_FREQUENCY)
+        self.varint(number)
+        self.varint(every)
+        self.varint(delay)
+        self.varint(reordered)
+      }
+      ImmediateAck -> self.byte(IMMEDIATE_ACK)
+    }
+  }
+
+  var fn padding(self, size: Int) {
+    for _ in 0..size {
+      self.out.push(0)
+    }
+  }
+
+  // The head of a stream's frame; `size` bytes of data follow it.
+  var fn stream(self, id: Int, at: Int, size: Int, last: Bool) {
+    self.byte(STREAM | 2 | (at > 0 ? 4 : 0) | (last ? 1 : 0))
+    self.varint(id)
+    if at > 0 {
+      self.varint(at)
+    }
+    self.varint(size)
+  }
+
+  var fn ack(self, a: Acked) {
+    self.byte(a.ce < 0 ? ACK : ACK_ECN)
+    self.varint(a.largest)
+    self.varint(a.delay)
+    self.varint(a.spans.len() - 1)
+
+    var before = 0
+    for i, s in a.spans {
+      if i > 0 {
+        self.varint(before - s.to - 1)
+      }
+      self.varint(s.to - s.from - 1)
+      before = s.from
+    }
+
+    if a.ce >= 0 {
+      self.varint(a.ect0)
+      self.varint(a.ect1)
+      self.varint(a.ce)
+    }
+  }
+
+  private var fn one(self, kind: Int, n: Int) {
+    self.byte(kind)
+    self.varint(n)
+  }
+
+  private var fn two(self, kind: Int, n: Int, m: Int) {
+    self.byte(kind)
+    self.varint(n)
+    self.varint(m)
+  }
+}

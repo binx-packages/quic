@@ -1,0 +1,74 @@
+/*
+  wire/writing.bx: numbers and bytes, written for the other side.
+*/
+
+let MOST_VARINT = 0x3FFF_FFFF_FFFF_FFFF
+
+type Writer {
+  out: List[Byte] = []
+
+  fn done(self) -> Bytes {
+    self.out.to_bytes()
+  }
+
+  fn len(self) -> Int {
+    self.out.len()
+  }
+
+  var fn byte(self, n: Int) {
+    self.out.push(n)
+  }
+
+  // A number in `size` bytes, 1 to 4.
+  var fn number(self, n: Int, size: Int) {
+    var shift = (size - 1) * 8
+    while shift >= 0 {
+      self.out.push((n >> shift) & 255)
+      shift -= 8
+    }
+  }
+
+  // QUIC's own way to write a number, in as few bytes as it fits.
+  var fn varint(self, n: Int) {
+    if n < 64 {
+      self.out.push(n)
+    } else if n < 0x4000 {
+      self.out.push_int16_be(n | 0x4000)
+    } else if n < 0x4000_0000 {
+      self.out.push_int32_be(n | 0x8000_0000)
+    } else {
+      self.out.push_int64_be(n | (3 << 62))
+    }
+  }
+
+  // Bytes as they are.
+  var fn raw(self, data: Bytes) {
+    self.out.append(data)
+  }
+
+  // Bytes with their length before them, as a varint.
+  var fn block(self, data: Bytes) {
+    self.varint(data.len())
+    self.out.append(data)
+  }
+
+  // Bytes with their length before them, as a number of `size` bytes: TLS's way.
+  var fn vector(self, size: Int, data: Bytes) {
+    self.number(data.len(), size)
+    self.out.append(data)
+  }
+}
+
+// How many bytes `varint` takes for `n`.
+@inline
+fn varint_size(n: Int) -> Int {
+  if n < 64 {
+    1
+  } else if n < 0x4000 {
+    2
+  } else if n < 0x4000_0000 {
+    4
+  } else {
+    8
+  }
+}

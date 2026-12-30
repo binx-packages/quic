@@ -1,0 +1,10 @@
+{
+  "name": "quic",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "x509": "github.com/binx-packages/x509@0.2.2"
+  },
+  "c": {
+    "parallel": true
+  }
+}

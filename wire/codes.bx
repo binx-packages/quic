@@ -1,0 +1,79 @@
+/*
+  wire/codes.bx: the numbers QUIC has for what went wrong (RFC 9000, 20.1).
+
+  A failure inside the package carries its number in the field "quic", so that whoever
+  ends the connection can tell the other side.
+*/
+
+let NO_ERROR = 0
+let INTERNAL_ERROR = 1
+let CONNECTION_REFUSED = 2
+let FLOW_CONTROL_ERROR = 3
+let STREAM_LIMIT_ERROR = 4
+let STREAM_STATE_ERROR = 5
+let FINAL_SIZE_ERROR = 6
+let FRAME_ENCODING_ERROR = 7
+let TRANSPORT_PARAMETER_ERROR = 8
+let CONNECTION_ID_LIMIT_ERROR = 9
+let PROTOCOL_VIOLATION = 10
+let INVALID_TOKEN = 11
+let APPLICATION_ERROR = 12
+let CRYPTO_BUFFER_EXCEEDED = 13
+let KEY_UPDATE_ERROR = 14
+let AEAD_LIMIT_REACHED = 15
+let VERSION_NEGOTIATION_ERROR = 17
+
+// 256 and more: an alert of TLS (RFC 8446, 6).
+let CRYPTO_ERROR = 256
+
+// A failure with one of the numbers above.
+fn broken(code: Int, why: String) -> Error {
+  Invalid(why, {"quic": "{code}"})
+}
+
+// The number that a failure carries. What wasn't made here is our own mistake.
+fn code_of(e: Error) -> Int {
+  (e.fields["quic"] ?? "").to_int() ?? INTERNAL_ERROR
+}
+
+// A code in words, for logs and failures.
+fn code_text(code: Int) -> String {
+  if code >= CRYPTO_ERROR and code < CRYPTO_ERROR + 256 {
+    return "TLS alert {code - CRYPTO_ERROR}, {alert_text(code - CRYPTO_ERROR)}"
+  }
+  let names = [
+    "no error", "internal error", "connection refused", "flow control error", "stream limit error",
+    "stream state error", "final size error", "frame encoding error", "transport parameter error",
+    "connection id limit error", "protocol violation", "invalid token", "application error",
+    "crypto buffer exceeded", "key update error", "AEAD limit reached", "no viable path",
+    "version negotiation error",
+  ]
+  code >= 0 and code < names.len() ? names[code] : "code {code}"
+}
+
+private fn alert_text(alert: Int) -> String {
+  match alert {
+    0 -> "close notify"
+    10 -> "unexpected message"
+    40 -> "handshake failure"
+    42 -> "bad certificate"
+    43 -> "unsupported certificate"
+    44 -> "certificate revoked"
+    45 -> "certificate expired"
+    46 -> "certificate unknown"
+    47 -> "illegal parameter"
+    48 -> "unknown authority"
+    49 -> "access denied"
+    50 -> "decode error"
+    51 -> "decrypt error"
+    70 -> "protocol version"
+    71 -> "insufficient security"
+    80 -> "internal error"
+    109 -> "missing extension"
+    110 -> "unsupported extension"
+    112 -> "unrecognized name"
+    116 -> "certificate required"
+    120 -> "no application protocol"
+    _ -> "unknown"
+  }
+}

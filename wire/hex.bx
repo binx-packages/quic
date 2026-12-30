@@ -1,0 +1,23 @@
+/*
+  wire/hex.bx: bytes written as text, for the fixed numbers of the specifications.
+*/
+
+// The bytes that `text` writes, two digits each. What isn't a digit is passed over.
+fn unhex(text: String) -> Bytes {
+  var out: List[Byte] = []
+  var high = -1
+  for i in 0..text.len() {
+    let c = text.byte(i)
+    let digit = if c >= 48 and c <= 57 { c - 48 } else if c >= 97 and c <= 102 { c - 87 } else { -1 }
+    if digit < 0 {
+      continue
+    }
+    if high < 0 {
+      high = digit
+    } else {
+      out.push(high * 16 + digit)
+      high = -1
+    }
+  }
+  out.to_bytes()
+}

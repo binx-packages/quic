@@ -1,0 +1,298 @@
+/*
+  wire/parameters.bx: what each side says about itself in the handshake (RFC 9000, 18):
+  how much it takes, how long it waits, which additions it knows.
+*/
+
+import wire.codes.{TRANSPORT_PARAMETER_ERROR, broken}
+import wire.frames.{MOST_STREAMS}
+import wire.packets.{Version}
+import wire.reading.{Reader}
+import wire.writing.{Writer, varint_size}
+
+let ORIGINAL_DESTINATION = 0x00
+let IDLE_TIMEOUT = 0x01
+let RESET_TOKEN = 0x02
+let MOST_UDP = 0x03
+let FIRST_MAX_DATA = 0x04
+let FIRST_MAX_BIDI_LOCAL = 0x05
+let FIRST_MAX_BIDI_REMOTE = 0x06
+let FIRST_MAX_UNI = 0x07
+let FIRST_STREAMS_BIDI = 0x08
+let FIRST_STREAMS_UNI = 0x09
+let ACK_EXPONENT = 0x0a
+let MOST_ACK_DELAY = 0x0b
+let NO_MIGRATION = 0x0c
+let PREFERRED_ADDRESS = 0x0d
+let ID_LIMIT = 0x0e
+let FIRST_SOURCE = 0x0f
+let RETRY_SOURCE = 0x10
+let VERSIONS = 0x11
+let RESET_STREAM_AT_KNOWN = 0x1d
+let MOST_DATAGRAM = 0x20
+let GREASE_BIT = 0x2ab2
+let LEAST_ACK_DELAY = 0xff04de1b
+
+// Another address of a server, for a client to move to once it's in.
+type Preferred {
+  // 4 bytes and a port, 16 bytes and a port; port 0 when there's none.
+  v4: Bytes
+  v4_port: Int
+  v6: Bytes
+  v6_port: Int
+  id: Bytes
+  token: Bytes
+}
+
+type Parameters {
+  // Milliseconds; 0 is for ever.
+  idle: Int = 0
+  max_udp: Int = 65_527
+  max_data: Int = 0
+  // What a stream may bring at first: one that its owner opened, one that the other
+  // side opened, one with a single direction.
+  max_bidi_local: Int = 0
+  max_bidi_remote: Int = 0
+  max_uni: Int = 0
+  streams_bidi: Int = 0
+  streams_uni: Int = 0
+  ack_exponent: Int = 3
+  // Milliseconds.
+  ack_delay: Int = 25
+  no_migration: Bool = false
+  ids: Int = 2
+  // 0: no datagrams.
+  datagram: Int = 0
+  grease_bit: Bool = false
+  reset_at: Bool = false
+  // Microseconds; -1 when it can't be asked to answer less often.
+  least_ack_delay: Int = -1
+
+  original: Bytes? = none
+  source: Bytes? = none
+  retry_source: Bytes? = none
+  reset_token: Bytes? = none
+  preferred: Preferred? = none
+  // The version in use, and all that this side speaks (RFC 9368); 0 when not said.
+  version: Int = 0
+  versions: List[Int] = []
+
+  // As it goes into the handshake. `luck` makes one that nobody knows (RFC 9000, 18.1).
+  fn encode(self, luck: Int) -> Bytes {
+    var w = Writer()
+    w.varint(31 * (luck & 0xFF_FFFF) + 27)
+    w.block("".to_bytes())
+
+    w = number(w, IDLE_TIMEOUT, self.idle, 0)
+    w = number(w, MOST_UDP, self.max_udp, 65_527)
+    w = number(w, FIRST_MAX_DATA, self.max_data, 0)
+    w = number(w, FIRST_MAX_BIDI_LOCAL, self.max_bidi_local, 0)
+    w = number(w, FIRST_MAX_BIDI_REMOTE, self.max_bidi_remote, 0)
+    w = number(w, FIRST_MAX_UNI, self.max_uni, 0)
+    w = number(w, FIRST_STREAMS_BIDI, self.streams_bidi, 0)
+    w = number(w, FIRST_STREAMS_UNI, self.streams_uni, 0)
+    w = number(w, ACK_EXPONENT, self.ack_exponent, 3)
+    w = number(w, MOST_ACK_DELAY, self.ack_delay, 25)
+    w = number(w, ID_LIMIT, self.ids, 2)
+    w = number(w, MOST_DATAGRAM, self.datagram, 0)
+    w = number(w, LEAST_ACK_DELAY, self.least_ack_delay, -1)
+    w = flag(w, NO_MIGRATION, self.no_migration)
+    w = flag(w, GREASE_BIT, self.grease_bit)
+    w = flag(w, RESET_STREAM_AT_KNOWN, self.reset_at)
+    w = bytes(w, ORIGINAL_DESTINATION, self.original)
+    w = bytes(w, FIRST_SOURCE, self.source)
+    w = bytes(w, RETRY_SOURCE, self.retry_source)
+    w = bytes(w, RESET_TOKEN, self.reset_token)
+
+    match self.preferred {
+      some(p) -> {
+        var inner = Writer()
+        inner.raw(p.v4)
+        inner.number(p.v4_port, 2)
+        inner.raw(p.v6)
+        inner.number(p.v6_port, 2)
+        inner.vector(1, p.id)
+        inner.raw(p.token)
+        w = bytes(w, PREFERRED_ADDRESS, inner.done())
+      }
+      none -> {}
+    }
+
+    if self.version != 0 {
+      var inner = Writer()
+      inner.number(self.version, 4)
+      for v in self.versions {
+        inner.number(v, 4)
+      }
+      w = bytes(w, VERSIONS, inner.done())
+    }
+    w.done()
+  }
+}
+
+private fn number(before: Writer, name: Int, n: Int, usual: Int) -> Writer {
+  var w = before
+  if n != usual {
+    w.varint(name)
+    w.varint(varint_size(n))
+    w.varint(n)
+  }
+  w
+}
+
+private fn flag(before: Writer, name: Int, yes: Bool) -> Writer {
+  var w = before
+  if yes {
+    w.varint(name)
+    w.varint(0)
+  }
+  w
+}
+
+private fn bytes(before: Writer, name: Int, value: Bytes?) -> Writer {
+  var w = before
+  match value {
+    some(b) -> {
+      w.varint(name)
+      w.block(b)
+    }
+    none -> {}
+  }
+  w
+}
+
+private fn wrong(what: String) -> Error {
+  broken(TRANSPORT_PARAMETER_ERROR, "the other side's {what}")
+}
+
+// What the other side said. `from_client`: a client may not say what only a server can.
+fn parameters(data: Bytes, from_client: Bool) -> Parameters! {
+  read(data, from_client) catch e {
+    return broken(TRANSPORT_PARAMETER_ERROR, e.message)
+  }
+}
+
+private fn read(data: Bytes, from_client: Bool) -> Parameters! {
+  var p = Parameters()
+  var r = Reader(data)
+  var seen: Map[Int, Bool] = {}
+
+  while not r.is_done() {
+    let name = r.varint()
+    let value = r.block()
+    if seen.has(name) {
+      return wrong("parameter {name} came twice")
+    }
+    seen[name] = true
+
+    match name {
+      0x01 -> p.idle = whole(value)
+      0x03 -> p.max_udp = whole(value)
+      0x04 -> p.max_data = whole(value)
+      0x05 -> p.max_bidi_local = whole(value)
+      0x06 -> p.max_bidi_remote = whole(value)
+      0x07 -> p.max_uni = whole(value)
+      0x08 -> p.streams_bidi = whole(value)
+      0x09 -> p.streams_uni = whole(value)
+      0x0a -> p.ack_exponent = whole(value)
+      0x0b -> p.ack_delay = whole(value)
+      0x0c -> p.no_migration = empty(value)
+      0x0e -> p.ids = whole(value)
+      0x0f -> p.source = id(value)
+      0x11 -> {
+        if value.len() < 4 or value.len() % 4 != 0 {
+          return wrong("list of versions makes no sense")
+        }
+        for i, one in value.records(4) {
+          if i == 0 {
+            p.version = one.uint32_be(0)
+          } else {
+            p.versions.push(one.uint32_be(0))
+          }
+        }
+      }
+      0x1d -> p.reset_at = empty(value)
+      0x20 -> p.datagram = whole(value)
+      0x2ab2 -> p.grease_bit = empty(value)
+      0xff04de1b -> p.least_ack_delay = whole(value)
+      0x00, 0x02, 0x0d, 0x10 -> {
+        if from_client {
+          return wrong("parameter {name} is for servers only")
+        }
+        match name {
+          0x00 -> p.original = id(value)
+          0x02 -> {
+            if value.len() != 16 {
+              return wrong("reset token has {value.len()} bytes, not 16")
+            }
+            p.reset_token = value
+          }
+          0x0d -> p.preferred = preferred(value)
+          _ -> p.retry_source = id(value)
+        }
+      }
+      // What isn't known is passed over (RFC 9000, 7.4.2).
+      _ -> {}
+    }
+  }
+
+  if p.max_udp < 1200 {
+    return wrong("largest datagram is {p.max_udp}, and may not be below 1200")
+  }
+  if p.ack_exponent > 20 {
+    return wrong("ACK exponent is {p.ack_exponent}, above 20")
+  }
+  if p.ack_delay >= 0x4000 {
+    return wrong("longest ACK delay is {p.ack_delay} ms")
+  }
+  if p.ids < 2 {
+    return wrong("limit of connection ids is {p.ids}, below 2")
+  }
+  if p.streams_bidi > MOST_STREAMS or p.streams_uni > MOST_STREAMS {
+    return wrong("limit of streams is more than there can be")
+  }
+  if p.least_ack_delay > p.ack_delay * 1000 {
+    return wrong("least ACK delay is above its longest")
+  }
+  p
+}
+
+private fn whole(value: Bytes) -> Int! {
+  var r = Reader(value)
+  let n = r.varint()
+  r.end()
+  n
+}
+
+private fn empty(value: Bytes) -> Bool! {
+  if value.len() > 0 {
+    return wrong("yes-or-no parameter has a value")
+  }
+  true
+}
+
+private fn id(value: Bytes) -> Bytes! {
+  if value.len() > 20 {
+    return wrong("connection id is too long")
+  }
+  value
+}
+
+private fn preferred(value: Bytes) -> Preferred! {
+  var r = Reader(value)
+  let v4 = r.take(4)
+  let v4_port = r.number(2)
+  let v6 = r.take(16)
+  let v6_port = r.number(2)
+  let id = r.vector(1)
+  let token = r.take(16)
+  r.end()
+  if id.len() < 1 or id.len() > 20 {
+    return wrong("preferred address has no connection id")
+  }
+  Preferred(v4, v4_port, v6, v6_port, id, token)
+}
+
+// The versions in numbers, for `Parameters.versions`.
+fn numbers(versions: List[Version]) -> List[Int] {
+  versions.map(fn(v) => v.number())
+}

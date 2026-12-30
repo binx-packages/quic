@@ -1,0 +1,104 @@
+/*
+  wire/reading.bx: numbers and bytes, read from what a stranger sent.
+
+  Every length is compared with what is really there before anything is taken, so a
+  message that promises 4 GB costs nothing. What makes no sense is a failure, `Invalid`,
+  that carries the code QUIC has for it.
+*/
+
+import wire.codes.{FRAME_ENCODING_ERROR, broken}
+
+type Reader {
+  data: Bytes
+  at: Int = 0
+
+  fn left(self) -> Int {
+    self.data.len() - self.at
+  }
+
+  fn is_done(self) -> Bool {
+    self.at >= self.data.len()
+  }
+
+  var fn byte(self) -> Int! {
+    let at = self.pass(1)
+    self.data.byte(at)
+  }
+
+  // A number of 1 to 4 bytes.
+  var fn number(self, size: Int) -> Int! {
+    let at = self.pass(size)
+    match size {
+      1 -> self.data.byte(at)
+      2 -> self.data.uint16_be(at)
+      3 -> (self.data.byte(at) << 16) | self.data.uint16_be(at + 1)
+      _ -> self.data.uint32_be(at)
+    }
+  }
+
+  // QUIC's own way to write a number (RFC 9000, 16): its first two bits say whether it
+  // takes 1, 2, 4 or 8 bytes. 0 to 2^62 - 1.
+  var fn varint(self) -> Int! {
+    let first = self.byte()
+    if first < 64 {
+      return first
+    }
+    let at = self.at - 1
+    if first < 128 {
+      self.pass(1)?
+      return self.data.uint16_be(at) & 0x3FFF
+    }
+    if first < 192 {
+      self.pass(3)?
+      return self.data.uint32_be(at) & 0x3FFF_FFFF
+    }
+    self.pass(7)?
+    self.data.int64_be(at) & 0x3FFF_FFFF_FFFF_FFFF
+  }
+
+  // Exactly so many bytes.
+  var fn take(self, count: Int) -> Bytes! {
+    let at = self.pass(count)
+    self.data.slice(at, at + count)
+  }
+
+  // Bytes with their length before them, as a varint.
+  var fn block(self) -> Bytes! {
+    let count = self.varint()
+    self.take(count)
+  }
+
+  // Bytes with their length before them, as a number of `size` bytes: TLS's way.
+  var fn vector(self, size: Int) -> Bytes! {
+    let count = self.number(size)
+    self.take(count)
+  }
+
+  // Everything that is left.
+  var fn rest(self) -> Bytes {
+    let at = self.at
+    self.at = self.data.len()
+    self.data.slice(at, self.at)
+  }
+
+  // Nothing more may follow.
+  fn end(self) -> ! {
+    if not self.is_done() {
+      return broken(FRAME_ENCODING_ERROR, "a message goes on after its end")
+    }
+  }
+
+  // Goes on by `count` bytes, and says where it was.
+  @ignorable
+  private var fn pass(self, count: Int) -> Int! {
+    if count > self.data.len() - self.at {
+      return broken(FRAME_ENCODING_ERROR, "a message is cut short")
+    }
+    self.at += count
+    self.at - count
+  }
+}
+
+fn nothing() -> Bytes {
+  "".to_bytes()
+}

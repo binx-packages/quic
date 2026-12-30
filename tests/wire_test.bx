@@ -1,0 +1,336 @@
+/*
+  tests/wire_test.bx: numbers, frames, heads of packets and parameters: written, read
+  back, and refused when they make no sense.
+*/
+
+import math
+import wire.codes
+import wire.frames
+import wire.hex.{unhex}
+import wire.packets
+import wire.parameters
+import wire.reading.{Reader}
+import wire.writing.{Writer, varint_size}
+
+// RFC 9000, A.1.
+fn test_the_numbers_of_the_rfc() -> ! {
+  let cases = {"c2197c5eff14e88c": 151288809941952652, "9d7f3e7d": 494878333, "7bbd": 15293, "25": 37}
+  for text, n in cases {
+    var r = Reader(unhex(text))
+    let got = r.varint()
+    assert_eq(got, n)
+    r.end()
+
+    var w = Writer()
+    w.varint(n)
+    assert_eq(w.done().hex(), text)
+    assert_eq(varint_size(n), text.len() / 2)
+  }
+
+  // 37 again, in 2 bytes: longer than it has to be is allowed.
+  var r = Reader(unhex("4025"))
+  let got = r.varint()
+  assert_eq(got, 37)
+}
+
+fn test_numbers_of_a_fixed_size() -> ! {
+  for size in 1..5 {
+    var w = Writer()
+    w.number(0x81, size)
+    w.vector(size, "Laval".to_bytes())
+    assert_eq(w.len(), size * 2 + 5)
+
+    var r = Reader(w.done())
+    let n = r.number(size)
+    assert_eq(n, 0x81)
+    let text = r.vector(size)
+    assert_eq(text.to_string() ?? "", "Laval")
+    assert(r.is_done())
+  }
+}
+
+fn test_what_is_cut_short_fails() {
+  for text in ["", "40", "80", "800000", "c0", "c000000000", "05aabb"] {
+    var r = Reader(unhex(text))
+    let failed = r.block() catch e {
+      assert_eq(codes.code_of(e), codes.FRAME_ENCODING_ERROR)
+      "failed".to_bytes()
+    }
+    assert_eq(failed.to_string() ?? "", "failed")
+  }
+}
+
+fn test_codes_have_words() {
+  assert_eq(codes.code_text(0), "no error")
+  assert_eq(codes.code_text(17), "version negotiation error")
+  assert_eq(codes.code_text(99), "code 99")
+  assert_eq(codes.code_of(error("our mistake")), codes.INTERNAL_ERROR)
+
+  var words: Map[String, Bool] = {}
+  for alert in [0, 10, 40, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 70, 71, 80, 109, 110, 112, 116, 120, 121] {
+    words[codes.code_text(256 + alert)] = true
+  }
+  assert_eq(words.len(), 22)
+  assert(words.has("TLS alert 120, no application protocol"))
+}
+
+// ================================================================ frames
+
+private fn all_frames() -> List[frames.Frame] {
+  let eight = "12345678".to_bytes()
+  let token = ("0123456789abcdef").to_bytes()
+  [
+    frames.Padding(3),
+    frames.Ping,
+    frames.Ack(frames.Acked(9, 5, [frames.Span(8, 10), frames.Span(3, 6), frames.Span(0, 1)])),
+    frames.Ack(frames.Acked(9, 5, [frames.Span(0, 10)], 7, 2, 1)),
+    frames.ResetStream(4, 8, 1000, 0),
+    frames.ResetStream(4, 8, 1000, 20),
+    frames.StopSending(4, 300),
+    frames.Crypto(70, eight),
+    frames.NewToken(token),
+    frames.StreamData(4, 0, eight, false),
+    frames.StreamData(4, 100_000, eight, true),
+    frames.MaxData(1 << 40),
+    frames.MaxStreamData(5, 1 << 20),
+    frames.MaxStreams(true, 100),
+    frames.MaxStreams(false, 3),
+    frames.DataBlocked(12),
+    frames.StreamDataBlocked(4, 12),
+    frames.StreamsBlocked(true, 12),
+    frames.StreamsBlocked(false, 12),
+    frames.NewConnectionId(3, 1, eight, token),
+    frames.RetireConnectionId(2),
+    frames.PathChallenge(eight),
+    frames.PathResponse(eight),
+    frames.ConnectionClose(false, 10, "bye".to_bytes()),
+    frames.ConnectionClose(true, 1000, "bye".to_bytes()),
+    frames.HandshakeDone,
+    frames.Datagram(eight),
+    frames.AckFrequency(1, 10, 25_000, 3),
+    frames.ImmediateAck,
+  ]
+}
+
+fn test_every_frame_there_and_back() -> ! {
+  for f in all_frames() {
+    var w = Writer()
+    w.frame(f)
+    let raw = w.done()
+    var r = Reader(raw)
+    let got = r.frame()
+    assert_eq(got, f)
+    assert(r.is_done())
+
+    // Cut anywhere, it fails or is another frame, and never stops the program.
+    for cut in 0..raw.len() {
+      var short = Reader(raw.slice(0, cut))
+      let _ = short.frame() catch _ { frames.Ping }
+    }
+  }
+}
+
+fn test_data_up_to_the_end() -> ! {
+  var r = Reader(unhex("0a04 02 6869") + unhex("08 04 6869"))
+  let first = r.frame()
+  assert_eq(first, frames.StreamData(4, 0, "hi".to_bytes(), false))
+  let second = r.frame()
+  assert_eq(second, frames.StreamData(4, 0, "hi".to_bytes(), false))
+
+  var d = Reader(unhex("30 6869"))
+  let datagram = d.frame()
+  assert_eq(datagram, frames.Datagram("hi".to_bytes()))
+}
+
+fn test_frames_that_cannot_be() {
+  let bad = [
+    "21",                                                   // nobody knows it
+    "0700",                                                 // an empty token
+    "0204000005",                                           // below packet 0
+    "0209000105 0500",                                      // the same, in a later gap
+    "2404080410",                                           // keeps more than there is
+    "12d000000000000001",                                   // too many streams
+    "18010208 1234567812345678 00112233445566778899aabbccddeeff",
+    "18010100 00112233445566778899aabbccddeeff",            // an id of nothing
+    "0e04ffffffffffffffff 0168",                            // past the end of all streams
+  ]
+  for text in bad {
+    var r = Reader(unhex(text))
+    let got = r.frame() catch e {
+      assert_eq(codes.code_of(e), codes.FRAME_ENCODING_ERROR)
+      frames.HandshakeDone
+    }
+    assert_eq(got, frames.HandshakeDone)
+  }
+}
+
+fn test_an_ack_with_too_many_gaps_is_cut() -> ! {
+  var spans: List[frames.Span] = []
+  for i in 0..400 {
+    let top = 4000 - i * 4
+    spans.push(frames.Span(top, top + 1))
+  }
+  var w = Writer()
+  w.frame(frames.Ack(frames.Acked(4000, 0, spans)))
+  var r = Reader(w.done())
+  let got = r.frame()
+  match got {
+    Ack(a) -> assert_eq(a.spans.len(), frames.MOST_SPANS + 1)
+    _ -> panic("not an ACK")
+  }
+}
+
+fn test_which_frames_go_where() {
+  var asks = 0
+  var early = 0
+  var handshake = 0
+  var tries = 0
+  for f in all_frames() {
+    asks += frames.wants_answer(f) ? 1 : 0
+    early += frames.in_early(f) ? 1 : 0
+    handshake += frames.in_handshake(f) ? 1 : 0
+    tries += frames.only_tries(f) ? 1 : 0
+  }
+  assert_eq([asks, early, handshake, tries], [24, 22, 6, 4])
+}
+
+// ================================================================ packets
+
+// RFC 9000, A.2 and A.3.
+fn test_short_numbers_of_packets() {
+  assert_eq(packets.number_size(0xac5c02, 0xabe8b3), 2)
+  assert_eq(packets.number_size(0xace8fe, 0xabe8b3), 3)
+  assert_eq(packets.number_size(0, -1), 1)
+  assert_eq(packets.number_size(1 << 30, 5), 4)
+  assert_eq(packets.whole_number(0x9b32, 2, 0xa82f30ea), 0xa82f9b32)
+
+  for size in 1..5 {
+    for largest in [-1, 0, 100, 255, 256, 65_535, 70_000, 1 << 33] {
+      for step in [1, 2, 100] {
+        let number = largest + step
+        let short = number & ((1 << (size * 8)) - 1)
+        assert_eq(packets.whole_number(short, size, largest), number)
+      }
+    }
+  }
+  // One that comes late.
+  assert_eq(packets.whole_number(0xFE, 1, 300), 254)
+}
+
+fn test_heads_there_and_back() -> ! {
+  let to = "eightlet".to_bytes()
+  let from = "four".to_bytes()
+  for version in packets.Version.all() {
+    for kind in [packets.Initial, packets.EarlyData, packets.Handshake] {
+      let token = kind == packets.Initial ? "token".to_bytes() : "".to_bytes()
+      var w = packets.long_head(kind, version, to, from, token, 0x1234, 2, 2 + 30)
+      assert_eq(w.len(), packets.long_size(kind, to, from, token, 2))
+      w.raw(List.filled(30, 0).map(fn(_) => "x").join("").to_bytes())
+      w.raw("next".to_bytes())
+
+      let h = packets.head(w.done(), 0, 8)
+      assert_eq(h.kind, kind)
+      assert_eq(h.version, version.number())
+      assert_eq([h.to, h.from, h.token], [to, from, token])
+      assert_eq([h.number_at, h.end], [w.len() - 36, w.len() - 4])
+      assert_eq(packets.Version.of(h.version), version)
+    }
+  }
+
+  let short = packets.head(unhex("40 0102030405060708 99"), 0, 8)
+  assert_eq(short.kind, packets.OneRtt)
+  assert_eq([short.to.hex(), "{short.number_at}"], ["0102030405060708", "9"])
+}
+
+fn test_heads_that_cannot_be() {
+  let bad = [
+    "", "40 0102", "c0 00000001 08 01",
+    "c0 00000001 15 000000000000000000000000000000000000000000 00 00 14",   // an id of 21 bytes
+    "f0 00000001 00 00 00112233445566778899aabbccddeeff",                  // a Retry of nothing
+    "c0 00000001 00 00 00 4100 00",                                         // longer than it is
+    "c0 00000001 00 00 00 05 0000000000",                                   // too short to be sealed
+  ]
+  for text in bad {
+    let got = packets.head(unhex(text), 0, 8) catch _ {
+      packets.Head(kind: packets.Retry, to: "bad".to_bytes())
+    }
+    assert_eq(got.to.to_string() ?? "", "bad")
+  }
+}
+
+fn test_other_versions() -> ! {
+  let foreign = packets.head(unhex("c0 0a1a2a3a 02 0102 01 03 ffff"), 0, 8)
+  assert_eq(foreign.kind, packets.Foreign)
+  assert_eq([foreign.to.hex(), foreign.from.hex()], ["0102", "03"])
+
+  for _ in 0..20 {
+    let raw = packets.negotiation("you".to_bytes(), "me".to_bytes(), packets.Version.all(), math.random_int(0, 1 << 32))
+    let h = packets.head(raw, 0, 8)
+    assert_eq(h.kind, packets.Negotiation)
+    assert_eq([h.to.to_string() ?? "", h.from.to_string() ?? ""], ["you", "me"])
+    let versions = packets.offered(raw, h)
+    assert_eq(versions.slice(1, 3), [1, 0x6b3343cf])
+    assert_eq(versions[0] & 0x0F0F_0F0F, 0x0a0a_0a0a)
+  }
+  let cut = packets.offered(unhex("80 00000000 00 00 0000"), packets.Head(kind: packets.Negotiation, to: "".to_bytes(), number_at: 7)) catch _ { [7] }
+  assert_eq(cut, [7])
+}
+
+// ================================================================ parameters
+
+fn test_parameters_there_and_back() -> ! {
+  let id = "an id".to_bytes()
+  let p = parameters.Parameters(
+    idle: 30_000,
+    max_udp: 1500,
+    max_data: 1 << 20,
+    max_bidi_local: 1,
+    max_bidi_remote: 2,
+    max_uni: 3,
+    streams_bidi: 100,
+    streams_uni: 3,
+    ack_exponent: 8,
+    ack_delay: 20,
+    no_migration: true,
+    ids: 8,
+    datagram: 65_535,
+    grease_bit: true,
+    reset_at: true,
+    least_ack_delay: 1000,
+    original: id,
+    source: id,
+    retry_source: id,
+    reset_token: ("0123456789abcdef").to_bytes(),
+    preferred: parameters.Preferred("1234".to_bytes(), 443, "0123456789abcdef".to_bytes(), 444, id, "0123456789abcdef".to_bytes()),
+    version: 1,
+    versions: parameters.numbers(packets.Version.all()),
+  )
+  assert_eq(parameters.parameters(p.encode(math.random_int(0, 1 << 40)), false), p)
+  assert_eq(parameters.parameters(parameters.Parameters().encode(5), true), parameters.Parameters())
+}
+
+fn test_parameters_that_cannot_be() {
+  let bad = [
+    "01", "0102 4000 0102 4000",     // cut short; twice
+    "0101 05 0101 05", "0102 0505",  // twice; more than a number
+    "0302 4400", "0a01 15", "0b04 80004000", "0e01 01",
+    "0808 d000000000000001", "0908 d000000000000001",
+    "0c01 00", "0f15 000000000000000000000000000000000000000000",
+    "1103 000000", "1100", "0203 000000",
+    "0d02 0000", "0d29 " + "00".repeat(41),
+    "c0000000ff04de1b 04 80010000",
+  ]
+  for text in bad {
+    let got = parameters.parameters(unhex(text), false) catch e {
+      assert_eq(codes.code_of(e), codes.TRANSPORT_PARAMETER_ERROR)
+      parameters.Parameters(idle: -5)
+    }
+    assert_eq(got.idle, -5)
+  }
+
+  // Only a server may say these.
+  for text in ["0000", "0210 00112233445566778899aabbccddeeff", "0d00", "1000"] {
+    let got = parameters.parameters(unhex(text), true) catch _ { parameters.Parameters(idle: -5) }
+    assert_eq(got.idle, -5)
+  }
+}
