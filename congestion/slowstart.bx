@@ -1,0 +1,61 @@
+/*
+  congestion/slowstart.bx: the first moments of a connection, when the window doubles in
+  each round trip. Growing until something is lost loses a lot at once, so it slows down
+  as soon as the round trips take longer (HyStart++, RFC 9406).
+*/
+
+let LEAST_SAMPLES = 8
+let CAREFUL_ROUNDS = 5
+let FOR_EVER = 0x3FFF_FFFF_FFFF
+
+type SlowStart {
+  // The shortest round trip of the round before, and of this one.
+  private before: Int = 0x3FFF_FFFF_FFFF
+  private now: Int = 0x3FFF_FFFF_FFFF
+  private samples: Int = 0
+  // This round ends when this much arrived.
+  private round_ends: Int = 0
+  // How many careful rounds there were, and the round trip that began them.
+  careful: Int = 0
+  private base: Int = 0
+
+  // How much the window grows for `bytes` that arrived.
+  fn growth(self, bytes: Int) -> Int {
+    self.careful > 0 ? bytes / 4 : bytes
+  }
+
+  // True when it's over: from now on the window grows slowly.
+  var fn told(self, rtt: Int, delivered: Int, in_flight: Int) -> Bool {
+    if delivered >= self.round_ends {
+      self.before = self.now
+      self.now = FOR_EVER
+      self.samples = 0
+      self.round_ends = delivered + in_flight
+      if self.careful > 0 {
+        self.careful += 1
+        if self.careful > CAREFUL_ROUNDS {
+          self.careful = 0
+          return true
+        }
+      }
+    }
+
+    self.samples += 1
+    self.now = rtt < self.now ? rtt : self.now
+    if self.samples < LEAST_SAMPLES or self.before == FOR_EVER {
+      return false
+    }
+    if self.careful == 0 {
+      let eighth = self.before / 8
+      let more = eighth < 4_000 ? 4_000 : eighth > 16_000 ? 16_000 : eighth
+      if self.now >= self.before + more {
+        self.base = self.now
+        self.careful = 1
+      }
+    } else if self.now < self.base {
+      // It was only a bump.
+      self.careful = 0
+    }
+    false
+  }
+}

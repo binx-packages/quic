@@ -1,0 +1,653 @@
+/*
+  transport/receiving.bx: what a datagram says. Whatever it holds, the worst that comes of
+  it is the end of this connection, and only when it was sealed with its keys: anything
+  else is dropped without a word.
+*/
+
+import protection.keys.{Bare, Keys, space_of, unmask}
+import transport.connection.{Connection, End, Kept}
+import transport.path.{FAR}
+import transport.ranges.{Ranges}
+import transport.space.{MOST_GAPS}
+import wire.codes.{AEAD_LIMIT_REACHED, APPLICATION_ERROR, CRYPTO_BUFFER_EXCEEDED, INTERNAL_ERROR, PROTOCOL_VIOLATION, TRANSPORT_PARAMETER_ERROR, VERSION_NEGOTIATION_ERROR, broken}
+import wire.frames.{Frame}
+import wire.packets.{Head, head}
+import wire.parameters.{Parameters, parameters}
+import wire.reading.{Reader, nothing}
+
+// Packets that came before their keys: kept, because sending them again takes long.
+let MOST_KEPT = 8
+
+// Answers that wait to be sent, whoever asked for them. More are only there when somebody
+// asks without listening.
+let MOST_CONTROLS = 5_000
+
+extend Connection {
+  // One datagram that came from `from`, to the socket `socket`.
+  var fn receive(self, now: Int, socket: Int, from: Bytes, datagram: Bytes, mark: Int) {
+    self.counters.datagrams_received += 1
+    self.counters.bytes_received += datagram.len()
+    match self.stage {
+      Closing -> {
+        self.goodbye_again()
+        return
+      }
+      Draining, Gone -> return
+      _ -> {}
+    }
+
+    if self.path.to == from and self.path.socket == socket {
+      self.path.came += datagram.len()
+    } else {
+      let taken = self.came_from_elsewhere(now, socket, from, datagram.len())
+      if not taken {
+        self.counters.dropped += 1
+        return
+      }
+    }
+
+    let before = self.counters.packets_received
+    self.packets_in(now, datagram, mark, socket, from)
+    if self.counters.packets_received == before and datagram.len() >= 21 {
+      if self.is_reset(datagram.slice(datagram.len() - 16, datagram.len())) {
+        self.vanish(End(connection.Forgotten))
+      }
+    }
+  }
+
+  private var fn packets_in(self, now: Int, datagram: Bytes, mark: Int, socket: Int, from: Bytes) {
+    var at = 0
+    var first = nothing()
+    while at < datagram.len() and self.is_alive() {
+      let h = head(datagram, at, self.my_ids[0].id.len()) catch _ {
+        self.counters.dropped += 1
+        return
+      }
+      // All packets of a datagram are for the same connection.
+      if at == 0 {
+        first = h.to
+      } else if h.to != first {
+        self.counters.dropped += 1
+        return
+      }
+      at = h.end
+      self.packet_in(now, datagram, h, mark, socket, from)
+    }
+  }
+
+  private var fn packet_in(self, now: Int, datagram: Bytes, h: Head, mark: Int, socket: Int, from: Bytes) {
+    match h.kind {
+      Retry -> {
+        self.got_retry(now, datagram, h)
+        return
+      }
+      Negotiation -> {
+        self.got_versions(datagram, h)
+        return
+      }
+      Foreign -> {
+        self.counters.dropped += 1
+        return
+      }
+      OneRtt -> {}
+      _ -> if h.version != self.version.number() {
+        self.counters.dropped += 1
+        return
+      }
+    }
+
+    let space = space_of(h.kind)
+    let found = h.kind == packets.EarlyData ? (self.is_server ? self.early : none) : self.theirs[space]
+    let k = match found {
+      some(one) -> one
+      none -> {
+        self.keep_for_later(datagram, h, mark)
+        return
+      }
+    }
+
+    let largest = self.spaces[space].got.highest()
+    let bare = match unmask(k, datagram, h, largest) {
+      some(b) -> b
+      none -> {
+        self.counters.dropped += 1
+        return
+      }
+    }
+    var opened: Bytes? = none
+    if h.kind == packets.OneRtt {
+      opened = self.open_main(now, k, bare)
+    } else {
+      opened = k.open(bare.number, bare.head, bare.sealed)
+    }
+    let plain = match opened {
+      some(p) -> p
+      none -> {
+        self.counters.dropped += 1
+        self.forged += 1
+        if self.forged > k.suite.most_forged() {
+          self.close(now, AEAD_LIMIT_REACHED, "too many packets that aren't real", false)
+        }
+        return
+      }
+    }
+    if self.spaces[space].is_copy(bare.number) {
+      self.counters.dropped += 1
+      return
+    }
+
+    self.counters.packets_received += 1
+    self.payload(now, h, bare, plain, mark, Seen(socket, from, largest)) catch e {
+      self.fail(now, e)
+    }
+  }
+
+  // The third line's packets change their keys now and then (RFC 9001, 6).
+  private var fn open_main(self, now: Int, k: Keys, bare: Bare) -> Bytes? {
+    if bare.phase() == self.phase {
+      let plain = k.open(bare.number, bare.head, bare.sealed)
+      let real = match plain {
+        some(_) -> true
+        none -> false
+      }
+      if real and bare.number < self.phase_got {
+        if self.phase_got == FAR and self.counters.key_updates > 0 {
+          // The other side changed them too: the old ones go soon.
+          self.old_until = now + 3 * self.patience()
+        }
+        self.phase_got = bare.number
+      }
+      return plain
+    }
+
+    // From before the last change, or from after the next one.
+    if bare.number < self.phase_got {
+      return match self.old_theirs {
+        some(old) -> old.open(bare.number, bare.head, bare.sealed)
+        none -> none
+      }
+    }
+    let next = match self.next_theirs {
+      some(one) -> one
+      none -> return none
+    }
+    let plain = next.open(bare.number, bare.head, bare.sealed)
+    match plain {
+      some(_) -> {
+        self.turn_keys(now, true)
+        self.phase_got = bare.number
+        self.old_until = now + 3 * self.patience()
+      }
+      none -> {}
+    }
+    plain
+  }
+
+  // New keys in both directions: the other side has them already (`theirs`), or will.
+  var fn turn_keys(self, _now: Int, theirs: Bool) {
+    match self.next_theirs {
+      some(next) -> {
+        self.old_theirs = self.theirs[2]
+        self.old_until = 0
+        self.theirs[2] = next
+        self.next_theirs = next.next()
+      }
+      none -> {}
+    }
+    match self.mine[2] {
+      some(k) -> self.mine[2] = k.next()
+      none -> {}
+    }
+    self.phase = 1 - self.phase
+    self.phase_got = FAR
+    self.phase_sent = self.spaces[2].next
+    self.phase_count = 0
+    self.phase_known = false
+    self.counters.key_updates += 1
+    self.log("security:key_updated", "\"trigger\":\"{theirs ? "remote_update" : "local_update"}\"")
+  }
+
+  private var fn keep_for_later(self, datagram: Bytes, h: Head, mark: Int) {
+    if self.kept.len() < MOST_KEPT and self.stage == connection.Shaking {
+      self.kept.push(Kept(datagram.slice(h.at, h.end), mark))
+    } else {
+      self.counters.dropped += 1
+    }
+  }
+
+  // Those that waited for keys.
+  var fn try_kept(self, now: Int) {
+    let all = self.kept
+    self.kept = []
+    for one in all {
+      if self.is_alive() {
+        self.packets_in(now, one.data, one.mark, self.path.socket, self.path.to)
+      }
+    }
+  }
+
+  // ================================================================ a packet's frames
+
+  private var fn payload(self, now: Int, h: Head, bare: Bare, plain: Bytes, mark: Int, seen: Seen) -> ! {
+    if bare.has_reserved() {
+      return broken(PROTOCOL_VIOLATION, "bits that have to be 0")
+    }
+    if plain.len() == 0 {
+      return broken(PROTOCOL_VIOLATION, "a packet with nothing in it")
+    }
+    let space = space_of(h.kind)
+    self.heard_at = now
+    self.idle_at = now + self.idle_time()
+
+    if h.kind == packets.Initial and not self.is_server and self.their_ids[0].number == 0 and not self.heard_id {
+      // From now on the server is reached by the id that it chose.
+      self.their_ids[0].id = h.from
+      self.heard_id = true
+    }
+    if h.kind == packets.Handshake and self.is_server {
+      // Only who got this side's answer can write one.
+      self.path.proven = true
+      self.drop_space(0)
+    }
+    if h.kind == packets.OneRtt {
+      self.see_spin(bare.first, bare.number)
+    }
+
+    var r = Reader(plain)
+    var eliciting = false
+    var only_tries = true
+    var kinds: List[String] = []
+    while not r.is_done() {
+      let f = r.frame()?
+      let allowed = match h.kind {
+        Initial, Handshake -> frames.in_handshake(f)
+        EarlyData -> frames.in_early(f)
+        _ -> true
+      }
+      if not allowed {
+        return broken(PROTOCOL_VIOLATION, "a frame that doesn't belong into such a packet")
+      }
+      eliciting = eliciting or frames.wants_answer(f)
+      only_tries = only_tries and frames.only_tries(f)
+      if self.is_logged() {
+        kinds.push(self.describe(f))
+      }
+      self.frame_in(now, space, f, h, seen)?
+      if not self.is_alive() {
+        return
+      }
+    }
+    if self.is_logged() {
+      self.log_packet("transport:packet_received", h.kind, bare.number, h.end - h.at, kinds)
+    }
+
+    // Early data and what follows it share their numbers.
+    self.note_packet(space, bare.number, now, eliciting, mark)
+    if h.kind == packets.OneRtt and not only_tries and bare.number > seen.largest and self.path_changed(seen) {
+      self.moved(now, seen.socket, seen.from)
+    }
+  }
+
+  private fn path_changed(self, seen: Seen) -> Bool {
+    self.path.to != seen.from or self.path.socket != seen.socket
+  }
+
+  private var fn note_packet(self, space: Int, number: Int, now: Int, eliciting: Bool, mark: Int) {
+    if space == 2 {
+      var s = self.spaces[2]
+      s.came(number, now, eliciting, mark, self.ack_every, self.ack_delay, self.ack_reordered)
+      self.spaces[2] = s
+    } else if space == 1 or self.spaces[0].is_open {
+      // In the handshake everything is answered at once.
+      var s = self.spaces[space]
+      s.came(number, now, eliciting, mark, 1, 0, 1)
+      self.spaces[space] = s
+    }
+  }
+
+  private var fn frame_in(self, now: Int, space: Int, f: Frame, h: Head, seen: Seen) -> ! {
+    match f {
+      Padding(_), Ping -> {}
+      Ack(acked) -> self.got_ack(space, acked, now)?
+      Crypto(at, data) -> self.got_crypto(now, space, at, data)?
+      StreamData(id, at, data, last) -> self.got_data(id, at, data, last, h.kind == packets.EarlyData, now)?
+      ResetStream(id, code, size, kept) -> self.got_reset(id, code, size, kept, now)?
+      StopSending(id, code) -> self.got_stop(id, code)?
+      MaxData(most) -> self.out_most = most > self.out_most ? most : self.out_most
+      MaxStreamData(id, most) -> self.got_room(id, most)?
+      MaxStreams(two_way, most) -> self.got_streams(two_way ? 0 : 1, most)
+
+      // The other side would like to send more: it's told by itself when it may.
+      DataBlocked(_), StreamsBlocked(_, _) -> {}
+      StreamDataBlocked(id, _) -> self.names_stream(id)?
+      NewToken(token) -> {
+        if self.is_server {
+          return broken(PROTOCOL_VIOLATION, "a token from a client")
+        }
+        self.events.push(connection.Token(token))
+      }
+      NewConnectionId(number, retire, id, token) -> self.got_id(number, retire, id, token)?
+      RetireConnectionId(number) -> self.id_retired(number, h.to)?
+      PathChallenge(data) -> self.asked(data, seen)
+      PathResponse(data) -> self.answered(data)
+      ConnectionClose(by_app, code, why) -> self.told_goodbye(now, by_app, code, why.to_string_lossy())
+      HandshakeDone -> {
+        if self.is_server {
+          return broken(PROTOCOL_VIOLATION, "a client that says that the handshake is over")
+        }
+        self.confirm(now)
+      }
+      Datagram(data) -> self.got_message(data)?
+      AckFrequency(number, every, delay, reordered) -> {
+        if number > self.ack_asked {
+          self.ack_asked = number
+          self.ack_every = every + 1
+          self.ack_delay = delay > 1_000_000 ? 1_000_000 : delay
+          self.ack_reordered = reordered
+        }
+      }
+      ImmediateAck -> self.spaces[2].ack_at = now
+    }
+    if self.controls.len() > MOST_CONTROLS {
+      return broken(INTERNAL_ERROR, "too many answers that nobody takes")
+    }
+  }
+
+  // Somebody asks whether this side is there: the answer goes the way that it came.
+  private var fn asked(self, data: Bytes, seen: Seen) {
+    if not self.path_changed(seen) {
+      self.path.answer = data
+      return
+    }
+    for i, way in self.others {
+      if way.to == seen.from and way.socket == seen.socket {
+        self.others[i].answer = data
+      }
+    }
+  }
+
+  private var fn got_streams(self, kind: Int, most: Int) {
+    if most > self.allowed[kind] {
+      self.allowed[kind] = most
+      if self.wants_room {
+        self.wants_room = false
+        self.events.push(connection.Room)
+      }
+    }
+  }
+
+  private var fn got_message(self, data: Bytes) -> ! {
+    if not self.settings.datagrams {
+      return broken(PROTOCOL_VIOLATION, "a message, and this side takes none")
+    }
+    if self.messages_in.len() >= self.settings.max_datagrams {
+      self.messages_in.remove_at(0)
+      self.counters.messages_dropped += 1
+    }
+    self.messages_in.push(data)
+    if self.messages_in.len() == 1 {
+      self.events.push(connection.Message)
+    }
+  }
+
+  // ================================================================ the handshake
+
+  private var fn got_crypto(self, now: Int, space: Int, at: Int, data: Bytes) -> ! {
+    var c = self.crypto_in[space]
+    if at + data.len() > c.read + self.settings.max_handshake + 4_096 {
+      return broken(CRYPTO_BUFFER_EXCEEDED, "more of the handshake than fits")
+    }
+    c.add(at, data, MOST_GAPS)?
+    let next = c.next(FOR_ALL)
+    self.crypto_in[space] = c
+    if next.len() > 0 {
+      self.tls.now = now / 1_000
+      self.tls.feed(space, next)?
+      self.steps(now)?
+    }
+  }
+
+  // Does what TLS says.
+  var fn steps(self, now: Int) -> ! {
+    let all = self.tls.take()
+    for one in all {
+      match one {
+        Send(space, data) -> {
+          var c = self.crypto_out[space]
+          c.write(data)
+          self.crypto_out[space] = c
+        }
+        UseKeys(space, early, mine, suite, secret) -> self.use_keys(space, early, mine, keys.keys(suite, self.version, secret))
+        Heard(data) -> self.hear(data)?
+        EarlyTaken -> self.early_taken = true
+        EarlyRefused -> self.early_refused()?
+        Finished -> self.shaken(now)
+        Learned(what) -> {
+          var next = what
+          next.given = now / 1_000
+          next.parameters = self.peer_said
+          self.events.push(connection.Learned(next))
+        }
+      }
+    }
+    if self.is_alive() and self.kept.len() > 0 {
+      self.try_kept(now)
+    }
+  }
+
+  private var fn use_keys(self, space: Int, early: Bool, mine: Bool, k: Keys) {
+    if early {
+      self.early = k
+    } else if mine {
+      self.mine[space] = k
+      if space == 2 {
+        // A client has no more use for the keys of early data.
+        self.early = self.is_server ? self.early : none
+      }
+    } else {
+      self.theirs[space] = k
+      if space == 2 {
+        self.next_theirs = k.next()
+      }
+    }
+  }
+
+  // What the other side says about itself.
+  private var fn hear(self, data: Bytes) -> ! {
+    let p = parameters(data, self.is_server)?
+    let said = p.source ?? "?".repeat(21).to_bytes()
+    if said != self.their_ids[0].id {
+      return broken(TRANSPORT_PARAMETER_ERROR, "somebody changed the ids of the first packets")
+    }
+    if not self.is_server {
+      if (p.original ?? nothing()) != self.original or (p.retry_source ?? nothing()) != (self.retry_source ?? nothing()) {
+        return broken(TRANSPORT_PARAMETER_ERROR, "somebody answered in the server's place")
+      }
+      self.their_ids[0].token = p.reset_token ?? nothing()
+    }
+    if p.version != 0 and p.version != self.version.number() {
+      return broken(VERSION_NEGOTIATION_ERROR, "the other side thinks that it's another version")
+    }
+
+    // With early data, nothing may be less than what the client counted on.
+    if self.early_taken and not self.is_server and is_less(p, self.peer) {
+      return broken(PROTOCOL_VIOLATION, "a server that takes less than it said")
+    }
+    self.peer = p
+    self.peer_said = data
+    self.heard = true
+    self.use_limits()
+    self.path.search.high = self.path.search.high > p.max_udp ? p.max_udp : self.path.search.high
+    self.idle_at = self.heard_at + self.idle_time()
+    self.log("transport:parameters_set", "\"owner\":\"remote\",\"initial_max_data\":{p.max_data},\"max_idle_timeout\":{p.idle}")
+  }
+
+  // How much the other side takes, for the streams that are open already too.
+  var fn use_limits(self) {
+    let p = self.peer
+    self.out_most = p.max_data > self.out_most ? p.max_data : self.out_most
+    self.allowed = [p.streams_bidi, p.streams_uni]
+    for id in self.streams.keys() {
+      var s = self.stream(id)
+      let fresh = self.new_stream(id)
+      s.most = fresh.most > s.most ? fresh.most : s.most
+      self.queue(s)
+    }
+  }
+
+  // Everything that was sent early goes again, in the normal way.
+  private var fn early_refused(self) -> ! {
+    match self.tls.settings.known {
+      some(k) -> if self.tls.protocol != "" and self.tls.protocol != k.protocol {
+        return broken(APPLICATION_ERROR, "the server speaks another protocol than the last time: connect again")
+      }
+      none -> {}
+    }
+    self.early = none
+    self.out_total = 0
+    self.out_most = 0
+    var s = self.spaces[2]
+    let gone = s.all()
+    self.path.forget(gone)
+    self.spaces[2] = s
+    for id in self.streams.keys() {
+      var one = self.stream(id)
+      one.out.restart()
+      one.ended = false
+      one.most = 0
+      self.queue(one)
+    }
+    self.events.push(connection.EarlyRefused)
+  }
+
+  private var fn shaken(self, now: Int) {
+    self.stage = connection.Open
+    self.events.push(connection.Ready)
+    if self.is_server {
+      self.confirm(now)
+      self.controls.push(frames.HandshakeDone)
+      self.early_until = now + 3 * self.patience()
+    }
+    self.give_ids()
+  }
+
+  // Both sides know that it's over: its keys aren't needed any more.
+  private var fn confirm(self, now: Int) {
+    if self.confirmed {
+      return
+    }
+    self.confirmed = true
+    self.path.proven = true
+    self.drop_space(0)
+    self.drop_space(1)
+    if self.settings.ask_ack_every > 0 and self.peer.least_ack_delay >= 0 {
+      let delay = self.settings.ack_delay * 1_000
+      let least = self.peer.least_ack_delay
+      self.controls.push(frames.AckFrequency(0, self.settings.ask_ack_every - 1, delay < least ? least : delay, 1))
+    }
+    match self.peer.preferred {
+      some(p) -> {
+        let to = self.preferred_address(p)
+        if self.settings.preferred and to.len() > 0 {
+          self.preferred_way = self.try_way(now, self.path.socket, to) catch _ { -1 }
+        }
+      }
+      none -> {}
+    }
+  }
+
+  // Lets go of a line of numbers, with its keys and all that was on its way.
+  var fn drop_space(self, space: Int) {
+    match self.mine[space] {
+      some(_) -> {}
+      none -> return
+    }
+    self.mine[space] = none
+    self.theirs[space] = none
+    var s = self.spaces[space]
+    let gone = s.all()
+    self.path.forget(gone)
+    s.got = Ranges()
+    s.ack_at = 0
+    s.unsaid = 0
+    s.is_open = false
+    self.spaces[space] = s
+    self.crypto_out[space].lost = Ranges()
+    self.crypto_out[space].next = self.crypto_out[space].end
+    self.timeouts = 0
+  }
+
+  // ---- before the first answer
+
+  // The server wants a proof of the address first (RFC 9000, 17.2.5).
+  private var fn got_retry(self, now: Int, datagram: Bytes, h: Head) {
+    let size = datagram.len()
+    let real = h.version == self.version.number() and size > 16
+    if self.is_server or self.heard_id or self.token_from_retry or not real {
+      self.counters.dropped += 1
+      return
+    }
+    let proof = keys.retry_seal(self.version, self.original, datagram.slice(h.at, size - 16))
+    if proof != datagram.slice(size - 16, size) or h.from == self.original {
+      self.counters.dropped += 1
+      return
+    }
+
+    self.token = h.token
+    self.token_from_retry = true
+    self.retry_source = h.from
+    self.their_ids[0].id = h.from
+    let pair = keys.first_keys(self.version, h.from)
+    self.mine[0] = pair.client
+    self.theirs[0] = pair.server
+
+    // Everything goes again, with the token; the numbers go on.
+    for space in [0, 2] {
+      var s = self.spaces[space]
+      let all = s.all()
+      self.path.forget(all)
+      self.spaces[space] = s
+      for one in all {
+        self.content_lost(one, now)
+      }
+    }
+    self.timeouts = 0
+    self.path.latest = 0
+  }
+
+  // The server doesn't speak this version.
+  private var fn got_versions(self, datagram: Bytes, h: Head) {
+    let offered = packets.offered(datagram, h) catch _ { [] }
+    let ours = self.version.number()
+    if self.is_server or self.heard_id or offered.len() == 0 or offered.contains(ours) or h.from != self.their_ids[0].id {
+      self.counters.dropped += 1
+      return
+    }
+    self.other_versions = offered
+    self.vanish(End(cause: connection.NoVersion, why: "the server speaks {offered.map(fn(v) => "{v}").join(", ")}"))
+  }
+
+  // The bit that turns once in each round trip, for who measures from outside.
+  private var fn see_spin(self, first: Int, number: Int) {
+    if self.settings.spin and number > self.spaces[2].got.highest() {
+      let bit = (first >> 5) & 1
+      self.spin = self.is_server ? bit : 1 - bit
+    }
+  }
+}
+
+let FOR_ALL = 0x3FFF_FFFF
+
+// Whether a side takes less of anything than it said before.
+private fn is_less(p: Parameters, before: Parameters) -> Bool {
+  let streams = p.streams_bidi < before.streams_bidi or p.streams_uni < before.streams_uni
+  let windows = p.max_bidi_local < before.max_bidi_local or p.max_bidi_remote < before.max_bidi_remote or p.max_uni < before.max_uni
+  streams or windows or p.max_data < before.max_data or p.datagram < before.datagram or p.ids < before.ids
+}
+
+// Where a packet came from, and the highest number before it.
+type Seen {
+  socket: Int
+  from: Bytes
+  largest: Int
+}

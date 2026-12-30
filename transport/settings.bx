@@ -1,0 +1,101 @@
+/*
+  transport/settings.bx: everything about a connection that can be changed. The defaults
+  are safe for a server that anybody can reach.
+*/
+
+import congestion.congestion.{Algorithm, Congestion}
+
+type Settings {
+  // ---- patience, in milliseconds
+
+  // A connection where nothing arrives for so long is over. The shorter one of the two
+  // sides counts; 0 waits for ever.
+  idle_timeout: Int = 30_000
+  // Sends something when nothing was for so long, so that neither side nor the routers
+  // between them give up; 0 doesn't.
+  keep_alive: Int = 0
+  // A handshake that takes longer is given up.
+  handshake_timeout: Int = 10_000
+
+  // ---- how much the other side may make this one keep
+
+  // Streams that it may have open at once: with two directions, and with one.
+  max_streams: Int = 100
+  max_one_way_streams: Int = 100
+  // Whether the other side may open one more as soon as one is over. Without it, only when
+  // the program calls `release`: after the work that the stream asked for.
+  release_streams: Bool = true
+  // Bytes that may wait here to be read, for a stream and for the whole connection. They
+  // begin with the first number, and grow up to the second while the program reads fast.
+  stream_window: Int = 524_288
+  max_stream_window: Int = 6_291_456
+  window: Int = 786_432
+  max_window: Int = 15_728_640
+  // Pieces of a stream that may wait for the ones before them.
+  max_holes: Int = 1_000
+  // Bytes of one message of the handshake: a chain of certificates has to fit.
+  max_handshake: Int = 65_536
+  // Addresses (ids) that the other side may have ready for this one.
+  max_ids: Int = 8
+
+  // ---- sending
+
+  // Bytes of a stream that `write` takes before it waits for the other side.
+  send_buffer: Int = 1_048_576
+  congestion: Algorithm = "cubic"
+  // A way of your own to decide how fast to send: it gets the size of a packet and how
+  // many to begin with.
+  own_congestion: (fn(Int, Int) -> Congestion)? = none
+  // Packets that may be on their way before anything is known about the line.
+  first_packets: Int = 10
+  // Streams of the same urgency take turns; without it, each is finished first.
+  fair: Bool = true
+  // How many packets later, or how many eighths of a round trip later, one counts as lost.
+  packet_threshold: Int = 3
+  time_threshold: Int = 9
+  // Milliseconds: what a round trip is thought to take before the first one.
+  first_rtt: Int = 333
+  // How many of these times in a row without any answer count as a closed line.
+  collapse_after: Int = 3
+
+  // ---- packets
+
+  // Bytes: every line carries 1200, and larger ones are tried up to `max_mtu`.
+  first_mtu: Int = 1_200
+  max_mtu: Int = 1_452
+  find_mtu: Bool = true
+  // Seconds until a larger one is tried again.
+  mtu_again: Int = 600
+  // Sends the packets of one round trip spread over it.
+  pacing: Bool = true
+  // Marks packets, for the network to say when it's full before it loses any.
+  ecn: Bool = true
+
+  // ---- answers
+
+  // An answer after so many packets, or so many milliseconds.
+  ack_every: Int = 2
+  ack_delay: Int = 25
+  // Asks the other side, when it can, to answer only after so many; 0 doesn't.
+  ask_ack_every: Int = 0
+
+  // ---- more
+
+  // Messages that may be lost, beside the streams (RFC 9221).
+  datagrams: Bool = false
+  // How many of them wait to be read, and to be sent; the oldest go first.
+  max_datagrams: Int = 256
+  // Whether the other side may go on from another address.
+  migration: Bool = true
+  // Whether a client goes to the address that a server prefers.
+  preferred: Bool = true
+  // New keys after so many packets; the algorithms' own limits hold anyway.
+  new_keys_after: Int = 1_000_000
+  // Lets the network measure how long round trips take, from outside.
+  spin: Bool = false
+  // Sends numbers now and then that mean nothing, so that nothing on the way comes to
+  // rely on what is usual.
+  grease: Bool = true
+  // Gets a line of JSON for everything that happens (qlog).
+  qlog: (fn(String))? = none
+}

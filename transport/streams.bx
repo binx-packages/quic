@@ -1,0 +1,556 @@
+/*
+  transport/streams.bx: the streams of a connection: opening and closing them, writing and
+  reading, and how much each side may send (RFC 9000, 2 to 4).
+*/
+
+import transport.connection.{Connection}
+import transport.incoming.{Incoming}
+import transport.outgoing.{Outgoing}
+import wire.codes.{FLOW_CONTROL_ERROR, STREAM_LIMIT_ERROR, STREAM_STATE_ERROR, broken}
+import wire.frames
+
+// Which part of a stream's life one direction is in.
+enum Course {
+  Going
+  // A reset is on its way, or the other side reset it.
+  Cut
+  // Nothing more to do.
+  Over
+}
+
+type Stream {
+  id: Int
+
+  // ---- what this side sends
+  out: Outgoing = Outgoing()
+  sending: Course = Going
+  // How much the other side takes.
+  most: Int = 0
+  // The end was written, was sent, and arrived; and so did a reset.
+  ending: Bool = false
+  ended: Bool = false
+  end_arrived: Bool = false
+  reset_arrived: Bool = false
+  // The bytes that still have to arrive after a reset, or -1.
+  keep: Int = -1
+  urgency: Int = 3
+  takes_turns: Bool = true
+  queued: Bool = false
+  blocked_at: Int = -1
+  // Whether somebody waits for room to write.
+  wants_room: Bool = false
+
+  // ---- what it gets
+  got: Incoming = Incoming()
+  getting: Course = Going
+  window: Int = 0
+  let_in: Int = 0
+  told_at: Int = 0
+  wants_data: Bool = false
+  // The code of the other side's reset, how much of it still counts, and whether the
+  // program knows.
+  cut: Int = -1
+  cut_at: Int = 0
+  // This side doesn't want the rest.
+  refused: Bool = false
+  // Whether any of it came as early data, which somebody could have recorded.
+  early: Bool = false
+}
+
+// What reading gives.
+enum Reading {
+  Got(data: Bytes)
+  // Nothing now: an event says when.
+  Wait
+  Done
+  // The other side gave up, with this code.
+  Broken(code: Int)
+  // There's no such stream any more.
+  Unknown
+}
+
+// 0 for a client's streams, 1 for a server's.
+fn owner(id: Int) -> Int {
+  id & 1
+}
+
+// 0 for two directions, 1 for one.
+fn way(id: Int) -> Int {
+  (id >> 1) & 1
+}
+
+extend Connection {
+  private fn is_mine(self, id: Int) -> Bool {
+    owner(id) == (self.is_server ? 1 : 0)
+  }
+
+  // Whether the third line's streams are there yet.
+  fn has_stream(self, id: Int) -> Bool {
+    self.streams.has(id)
+  }
+
+  // ================================================================ opening
+
+  // Opens a stream, `0` with two directions or `1` with one. `none` while the other side
+  // takes no more of them: the event `Room` says when.
+  var fn open(self, kind: Int) -> Int? {
+    if not self.is_alive() or self.opened[kind] >= self.allowed[kind] {
+      if self.allowed[kind] > 0 {
+        self.controls.push(frames.StreamsBlocked(kind == 0, self.allowed[kind]))
+      }
+      self.wants_room = true
+      return none
+    }
+    let id = self.opened[kind] * 4 + kind * 2 + (self.is_server ? 1 : 0)
+    self.opened[kind] = self.opened[kind] + 1
+    self.streams[id] = self.new_stream(id)
+    id
+  }
+
+  private fn new_stream(self, id: Int) -> Stream {
+    let mine = self.is_mine(id)
+    let one_way = way(id) == 1
+    var s = Stream(id)
+    s.most = one_way ? self.peer.max_uni : mine ? self.peer.max_bidi_remote : self.peer.max_bidi_local
+    s.window = self.settings.stream_window
+    s.let_in = s.window
+    s.takes_turns = self.settings.fair
+    if one_way and mine {
+      s.getting = Over
+    }
+    if one_way and not mine {
+      s.sending = Over
+    }
+    s
+  }
+
+  // The stream that a frame is about: the other side opens it by naming it, and all those
+  // before it. `false` when it's over already, and the frame says nothing new.
+  private var fn find_stream(self, id: Int, for_data: Bool) -> Bool! {
+    let kind = way(id)
+    let place = id >> 2
+    if self.is_mine(id) {
+      if place >= self.opened[kind] or (for_data and kind == 1) {
+        return broken(STREAM_STATE_ERROR, "a stream {id} that was never opened, or has no such direction")
+      }
+      return self.streams.has(id)
+    }
+    if not for_data and kind == 1 {
+      return broken(STREAM_STATE_ERROR, "stream {id} has only the other direction")
+    }
+    if place >= self.let_in[kind] {
+      return broken(STREAM_LIMIT_ERROR, "stream {id}: at most {self.let_in[kind]} may be opened")
+    }
+    while self.came[kind] <= place {
+      let next = self.came[kind] * 4 + (id & 3)
+      self.streams[next] = self.new_stream(next)
+      self.came[kind] = self.came[kind] + 1
+      self.events.push(connection.Came(next))
+    }
+    self.streams.has(id)
+  }
+
+  // A frame that only names a stream which brings data: it has to be one that can be.
+  var fn names_stream(self, id: Int) -> ! {
+    let _ = self.find_stream(id, true)
+  }
+
+  private fn stream(self, id: Int) -> Stream {
+    self.streams[id] ?? Stream(id)
+  }
+
+  // Puts a stream back, or lets go of it when both directions are over.
+  private var fn keep_stream(self, s: Stream) {
+    if s.sending != Over or s.getting != Over {
+      self.streams[s.id] = s
+      return
+    }
+    self.streams.remove(s.id)
+    if s.queued {
+      self.unqueue(s.id)
+    }
+    self.events.push(connection.Closed(s.id))
+    if not self.is_mine(s.id) and self.settings.release_streams {
+      self.release(way(s.id))
+    }
+  }
+
+  // The other side may open one more.
+  var fn release(self, kind: Int) {
+    self.let_in[kind] = self.let_in[kind] + 1
+    let frame = frames.MaxStreams(kind == 0, self.let_in[kind])
+    for i, f in self.controls {
+      match f {
+        MaxStreams(two_way, _) -> if two_way == (kind == 0) {
+          self.controls[i] = frame
+          return
+        }
+        _ -> {}
+      }
+    }
+    self.controls.push(frame)
+  }
+
+  // ================================================================ writing
+
+  // Takes bytes to send. `false` when there's more now than the setting `send_buffer`:
+  // the event `Writable` says when there's room again. NotFound when nobody takes them.
+  var fn write(self, id: Int, data: Bytes) -> Bool! {
+    var s = self.stream(id)
+    if not self.streams.has(id) or s.sending != Going {
+      return NotFound("nobody reads stream {id} any more")
+    }
+    if s.ending {
+      return Conflict("stream {id} was finished already")
+    }
+    s.out.write(data)
+    let has_room = s.out.held() < self.settings.send_buffer
+    s.wants_room = not has_room
+    self.queue(s)
+    has_room
+  }
+
+  // Nothing more will be written.
+  var fn finish_stream(self, id: Int) {
+    if self.streams.has(id) {
+      var s = self.stream(id)
+      if s.sending == Going and not s.ending {
+        s.ending = true
+        self.queue(s)
+      }
+    }
+  }
+
+  // Gives up what isn't sent yet. The first `keep` bytes still arrive, when the other side
+  // knows how to do that.
+  var fn reset(self, id: Int, code: Int, keep: Int) {
+    if not self.streams.has(id) {
+      return
+    }
+    var s = self.stream(id)
+    if s.sending != Going or s.ended and s.out.held() == 0 {
+      return
+    }
+    let kept = self.peer.reset_at ? (keep > s.out.end ? s.out.end : keep) : 0
+    let size = s.out.next > kept ? s.out.next : kept
+    s.sending = Cut
+    s.keep = kept
+    s.wants_room = false
+    self.controls.push(frames.ResetStream(id, code, size, kept))
+    if kept == 0 {
+      s.out = Outgoing(next: size, end: size, acked_to: size)
+    }
+    self.queue(s)
+  }
+
+  // How urgent a stream is, from 0 (first) to 7, and whether it takes turns with others
+  // that are as urgent.
+  var fn prioritize(self, id: Int, urgency: Int, takes_turns: Bool) {
+    if self.streams.has(id) {
+      var s = self.stream(id)
+      if s.queued {
+        self.unqueue(id)
+        s.queued = false
+      }
+      s.urgency = urgency
+      s.takes_turns = takes_turns
+      self.queue(s)
+    }
+  }
+
+  // Whether there's something of a stream that may be sent now.
+  private fn has_work(self, s: Stream) -> Bool {
+    if s.sending == Over {
+      return false
+    }
+    if s.out.lost.spans.len() > 0 {
+      return true
+    }
+    if s.sending == Cut {
+      return s.out.next < s.keep and s.out.next < s.most
+    }
+    (s.out.has_new() and s.out.next < s.most) or (s.ending and not s.ended and not s.out.has_new())
+  }
+
+  // Puts a stream back, and in the line of those that have something to send.
+  var fn queue(self, stream: Stream) {
+    var s = stream
+    if not s.queued and self.has_work(s) {
+      s.queued = true
+      self.enqueue(s)
+    } else if s.out.has_new() and s.out.next >= s.most and s.blocked_at != s.most {
+      s.blocked_at = s.most
+      self.controls.push(frames.StreamDataBlocked(s.id, s.most))
+    }
+    self.streams[s.id] = s
+  }
+
+  // Behind all that are as urgent.
+  private var fn enqueue(self, s: Stream) {
+    var i = self.ready.len()
+    while i > 0 and self.urgency_of(self.ready[i - 1]) > s.urgency {
+      i -= 1
+    }
+    self.ready.insert(i, s.id)
+  }
+
+  private fn urgency_of(self, id: Int) -> Int {
+    match self.streams[id] {
+      some(s) -> s.urgency
+      none -> 0
+    }
+  }
+
+  var fn unqueue(self, id: Int) {
+    match self.ready.find(id) {
+      some(i) -> self.ready.remove_at(i)
+      none -> {}
+    }
+  }
+
+  // ================================================================ reading
+
+  // The next bytes of a stream, at most `most`.
+  var fn read(self, id: Int, most: Int, now: Int) -> Reading {
+    if not self.streams.has(id) {
+      return Unknown
+    }
+    var s = self.stream(id)
+    if s.getting == Over {
+      return Unknown
+    }
+    let data = s.got.next(most)
+    if data.len() > 0 {
+      self.was_read(s, data.len(), now)
+      return Got(data)
+    }
+    if s.got.is_done() {
+      s.getting = Over
+      self.keep_stream(s)
+      return Done
+    }
+    if s.cut >= 0 and s.got.read >= s.cut_at {
+      let code = s.cut
+      let left = s.got.drop()
+      self.credit(left, now)
+      s.getting = Over
+      self.keep_stream(s)
+      return Broken(code)
+    }
+    s.wants_data = true
+    self.streams[id] = s
+    Wait
+  }
+
+  // Bytes of a stream were read: the other side may send as many more. While the program
+  // reads as fast as the window is told, the window grows.
+  private var fn was_read(self, stream: Stream, size: Int, now: Int) {
+    var s = stream
+    if s.got.size < 0 and s.let_in - s.got.read < s.window * 3 / 4 {
+      let round = 4 * self.path.smoothed
+      if s.told_at > 0 and now - s.told_at < round and s.window < self.settings.max_stream_window {
+        s.window = s.window * 2 > self.settings.max_stream_window ? self.settings.max_stream_window : s.window * 2
+        if self.in_window < s.window * 3 / 2 {
+          self.widen(s.window * 3 / 2)
+        }
+      }
+      s.told_at = now
+      s.let_in = s.got.read + s.window
+      self.controls.push(frames.MaxStreamData(s.id, s.let_in))
+    }
+    self.streams[s.id] = s
+    self.credit(size, now)
+  }
+
+  private var fn widen(self, size: Int) {
+    self.in_window = size > self.settings.max_window ? self.settings.max_window : size
+  }
+
+  // The same for the whole connection.
+  var fn credit(self, size: Int, now: Int) {
+    self.in_read += size
+    if self.in_most - self.in_read < self.in_window * 3 / 4 {
+      if self.in_told_at > 0 and now - self.in_told_at < 4 * self.path.smoothed {
+        self.widen(self.in_window * 2)
+      }
+      self.in_told_at = now
+      self.in_most = self.in_read + self.in_window
+      self.controls.push(frames.MaxData(self.in_most))
+    }
+  }
+
+  // The rest of a stream isn't wanted: the other side is told, and what still comes is
+  // let go of.
+  var fn stop(self, id: Int, code: Int, now: Int) {
+    if not self.streams.has(id) {
+      return
+    }
+    var s = self.stream(id)
+    if s.getting == Over {
+      return
+    }
+    let left = s.got.drop()
+    self.credit(left, now)
+    if s.got.size >= 0 {
+      // It's all here, or was cut: there's nobody to tell.
+      s.getting = Over
+      self.keep_stream(s)
+      return
+    }
+    s.refused = true
+    self.controls.push(frames.StopSending(id, code))
+    self.streams[id] = s
+  }
+
+  // ================================================================ what the other side says
+
+  var fn got_data(self, id: Int, at: Int, data: Bytes, last: Bool, early: Bool, now: Int) -> ! {
+    let known = self.find_stream(id, true)
+    if not known {
+      return
+    }
+    var s = self.stream(id)
+    if s.getting == Over {
+      return
+    }
+    let before = s.got.highest
+    if last {
+      s.got.ends(at + data.len())?
+    }
+    s.got.add(at, data, self.settings.max_holes)?
+    self.count_in(s.got.highest - before, s)?
+    s.early = s.early or early
+
+    if s.refused {
+      let left = s.got.drop()
+      self.credit(left, now)
+      if s.got.size >= 0 and s.got.highest == s.got.size {
+        s.getting = Over
+      }
+      self.keep_stream(s)
+      return
+    }
+    if s.wants_data and (s.got.available() > 0 or s.got.is_done()) {
+      s.wants_data = false
+      self.events.push(connection.Readable(id))
+    }
+    self.streams[id] = s
+  }
+
+  private var fn count_in(self, more: Int, s: Stream) -> ! {
+    if s.got.highest > s.let_in {
+      return broken(FLOW_CONTROL_ERROR, "stream {s.id}: more bytes than were let in")
+    }
+    self.in_total += more
+    if self.in_total > self.in_most {
+      return broken(FLOW_CONTROL_ERROR, "more bytes than were let in")
+    }
+  }
+
+  var fn got_reset(self, id: Int, code: Int, size: Int, kept: Int, now: Int) -> ! {
+    let known = self.find_stream(id, true)
+    if not known {
+      return
+    }
+    var s = self.stream(id)
+    if s.getting == Over {
+      return
+    }
+    let before = s.got.highest
+    s.got.ends(size)?
+    s.got.highest = size
+    self.count_in(size - before, s)?
+    if s.cut < 0 or kept < s.cut_at {
+      s.cut = code
+      s.cut_at = kept
+    }
+    if s.refused {
+      let left = s.got.drop()
+      self.credit(left, now)
+      s.getting = Over
+      self.keep_stream(s)
+      return
+    }
+    if s.wants_data {
+      s.wants_data = false
+      self.events.push(connection.Readable(id))
+    }
+    self.streams[id] = s
+  }
+
+  // The other side doesn't want the rest of what this side writes.
+  var fn got_stop(self, id: Int, code: Int) -> ! {
+    let known = self.find_stream(id, false)
+    if known {
+      self.reset(id, code, 0)
+      self.events.push(connection.Stopped(id, code))
+    }
+  }
+
+  var fn got_room(self, id: Int, most: Int) -> ! {
+    let known = self.find_stream(id, false)
+    if known {
+      var s = self.stream(id)
+      if most > s.most {
+        s.most = most
+        self.queue(s)
+      }
+    }
+  }
+
+  // ================================================================ what arrived there
+
+  // A piece of a stream arrived at the other side.
+  var fn piece_arrived(self, id: Int, from: Int, to: Int, last: Bool) {
+    if not self.streams.has(id) {
+      return
+    }
+    var s = self.stream(id)
+    if s.sending == Over {
+      return
+    }
+    s.out.acked(from, to)
+    if s.wants_room and s.out.held() < self.settings.send_buffer / 2 {
+      s.wants_room = false
+      self.events.push(connection.Writable(id))
+    }
+    if last {
+      s.end_arrived = true
+    }
+    if s.sending == Going and s.end_arrived and s.out.held() == 0 {
+      s.sending = Over
+    }
+    if s.sending == Cut and s.reset_arrived and s.out.acked_to >= s.keep {
+      s.sending = Over
+    }
+    self.keep_stream(s)
+  }
+
+  // A piece got lost.
+  var fn piece_lost(self, id: Int, from: Int, to: Int, last: Bool) {
+    if not self.streams.has(id) {
+      return
+    }
+    var s = self.stream(id)
+    if s.sending == Over or (s.sending == Cut and from >= s.keep) {
+      return
+    }
+    s.out.missed(from, s.sending == Cut and to > s.keep ? s.keep : to)
+    if last and s.sending == Going and not s.end_arrived {
+      s.ended = false
+    }
+    self.queue(s)
+  }
+
+  // A reset arrived.
+  var fn reset_arrived(self, id: Int) {
+    if self.streams.has(id) {
+      var s = self.stream(id)
+      s.reset_arrived = true
+      if s.out.acked_to >= s.keep {
+        s.sending = Over
+      }
+      self.keep_stream(s)
+    }
+  }
+}

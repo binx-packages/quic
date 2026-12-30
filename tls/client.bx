@@ -249,10 +249,6 @@ extend Tls {
       return self.no_protocol([e.protocol])
     }
     self.protocol = e.protocol
-    match e.parameters {
-      some(p) -> self.steps.push(handshake.Heard(p))
-      none -> return alert(MISSING_EXTENSION, "a server without transport parameters")
-    }
 
     let remembered = self.settings.known ?? unknown()
     if e.early {
@@ -263,6 +259,10 @@ extend Tls {
     } else if self.early {
       self.early = false
       self.steps.push(handshake.EarlyRefused)
+    }
+    match e.parameters {
+      some(p) -> self.steps.push(handshake.Heard(p))
+      none -> return alert(MISSING_EXTENSION, "a server without transport parameters")
     }
 
     if self.resumed {

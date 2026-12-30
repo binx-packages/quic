@@ -1,0 +1,150 @@
+/*
+  transport/ids.bx: the ids that packets carry instead of an address. Each side makes the
+  ones that it's reached by, and gives several, so that nobody who watches can tell that
+  a connection goes on from another network (RFC 9000, 5.1).
+*/
+
+import crypto
+import transport.connection.{Connection}
+import wire.codes.{CONNECTION_ID_LIMIT_ERROR, PROTOCOL_VIOLATION, broken}
+import wire.frames
+
+// One that reaches this side, with the 16 bytes that end the connection when nobody here
+// knows it any more.
+type MyId {
+  id: Bytes
+  #[Sensitive]
+  token: Bytes
+  number: Int = 0
+}
+
+type TheirId {
+  number: Int
+  id: Bytes
+  #[Sensitive]
+  token: Bytes = "".to_bytes()
+  // The way that uses it, or -1.
+  path: Int = -1
+}
+
+extend Connection {
+  // The id that packets on this way carry.
+  fn id_for(self, number: Int) -> Bytes {
+    for one in self.their_ids {
+      if one.number == number {
+        return one.id
+      }
+    }
+    "".to_bytes()
+  }
+
+  // Gives the other side as many as it takes, 4 at most.
+  var fn give_ids(self) {
+    let most = self.peer.ids < 4 ? self.peer.ids : 4
+    while self.my_ids.len() < most {
+      let make = self.make_id
+      var one = make()
+      if one.id.len() == 0 {
+        return
+      }
+      one.number = self.my_next
+      self.my_next += 1
+      self.my_ids.push(one)
+      self.events.push(connection.NewId(one.id))
+      self.controls.push(frames.NewConnectionId(one.number, 0, one.id, one.token))
+    }
+  }
+
+  var fn got_id(self, number: Int, retire: Int, id: Bytes, token: Bytes) -> ! {
+    if self.their_ids.len() > 0 and self.their_ids[0].id.len() == 0 {
+      return broken(PROTOCOL_VIOLATION, "another id from a side that uses none")
+    }
+    for one in self.their_ids {
+      if one.number == number or one.id == id {
+        if one.number != number or one.id != id or (one.token.len() > 0 and not crypto.equal(one.token, token)) {
+          return broken(PROTOCOL_VIOLATION, "an id that was given twice")
+        }
+        return
+      }
+    }
+
+    if number < self.their_retired {
+      self.controls.push(frames.RetireConnectionId(number))
+      return
+    }
+    self.their_ids.push(TheirId(number, id, token))
+    if retire > self.their_retired {
+      self.their_retired = retire
+      self.retire_below(retire)
+    }
+    if self.their_ids.len() > self.settings.max_ids {
+      return broken(CONNECTION_ID_LIMIT_ERROR, "more ids than were asked for")
+    }
+  }
+
+  // The other side wants the older ones back.
+  private var fn retire_below(self, number: Int) {
+    let old = self.their_ids.filter(fn(one) => one.number < number)
+    self.their_ids = self.their_ids.filter(fn(one) => one.number >= number)
+    for one in old {
+      self.controls.push(frames.RetireConnectionId(one.number))
+    }
+    if self.path.id < number {
+      self.path.id = self.free_id(self.path.number)
+    }
+    for i, way in self.others {
+      if way.id < number {
+        let id = self.free_id(way.number)
+        self.others[i].id = id
+      }
+    }
+  }
+
+  // The number of an id that no way uses yet, or -1. It's this way's from now on.
+  var fn free_id(self, path: Int) -> Int {
+    for i, one in self.their_ids {
+      if one.path < 0 {
+        self.their_ids[i].path = path
+        return one.number
+      }
+    }
+    -1
+  }
+
+  // A way isn't used any more, and its id is given back: used somewhere else, it would
+  // show that both are the same connection.
+  var fn return_id(self, number: Int) {
+    if number < 0 or (self.their_ids.len() > 0 and self.their_ids[0].id.len() == 0) {
+      return
+    }
+    self.their_ids = self.their_ids.filter(fn(one) => one.number != number)
+    self.controls.push(frames.RetireConnectionId(number))
+  }
+
+  var fn id_retired(self, number: Int, used: Bytes) -> ! {
+    if number >= self.my_next {
+      return broken(PROTOCOL_VIOLATION, "an id given back that never was")
+    }
+    for one in self.my_ids {
+      if one.number == number {
+        if one.id == used {
+          return broken(PROTOCOL_VIOLATION, "an id given back by a packet that uses it")
+        }
+        self.events.push(connection.OldId(one.id))
+      }
+    }
+    self.my_ids = self.my_ids.filter(fn(one) => one.number != number)
+    self.give_ids()
+  }
+
+  // Whether these 16 bytes say that the other side has forgotten this connection.
+  fn is_reset(self, token: Bytes) -> Bool {
+    var found = false
+    for one in self.their_ids {
+      if one.token.len() == 16 and crypto.equal(one.token, token) {
+        found = true
+      }
+    }
+    found
+  }
+}

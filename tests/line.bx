@@ -1,0 +1,246 @@
+/*
+  tests/line.bx: a line between two connections that exists only in memory, with its own
+  clock: it can take its time, lose packets, bring them in another order or twice, and
+  every run is the same.
+*/
+
+import crypto
+import tests.kit
+import tls.handshake
+import transport.connection.{Connection, Event, Start}
+import transport.ids.{MyId}
+import transport.settings.{Settings}
+import wire.hex.{unhex}
+import wire.packets.{Version}
+
+let CLIENT_AT = "1f90 7f000001"
+let SERVER_AT = "01bb 7f000001"
+
+// Something on its way.
+type Flying {
+  at: Int
+  to_server: Bool
+  data: Bytes
+  mark: Int
+  from: Bytes
+}
+
+type Line {
+  client: Connection
+  server: Connection
+  now: Int = 1_000_000
+  // Microseconds in one direction, and how much it varies.
+  delay: Int = 10_000
+  uneven: Int = 0
+  // Of 1000 datagrams, how many get lost, come twice, or are damaged.
+  lose: Int = 0
+  double: Int = 0
+  damage: Int = 0
+  // Larger ones don't get through.
+  widest: Int = 65_535
+  // Every so many are marked by the network, instead of being lost.
+  mark_every: Int = 0
+  flying: List[Flying] = []
+  luck: Int = 7
+  client_at: Bytes = "".to_bytes()
+  client_events: List[Event] = []
+  server_events: List[Event] = []
+  // Datagrams that left, both ways.
+  count: Int = 0
+  // Loses exactly these, by their number from the start.
+  gone: List[Int] = []
+  // Bytes a second that the line carries, 0 for any, and until when it's busy.
+  carries: Int = 0
+  private busy: Int = 0
+  // How long its queue may be, in microseconds.
+  queue: Int = 50_000
+
+  var fn chance(self, most: Int) -> Int {
+    self.luck = (self.luck * 1_103_515_245 + 12_345) & 0x7FFF_FFFF
+    (self.luck >> 8) % most
+  }
+
+  private var fn throw(self, to_server: Bool, from: Bytes, datagram: Bytes, mark: Int) {
+    self.count += 1
+    if self.gone.contains(self.count) or datagram.len() > self.widest {
+      return
+    }
+    let lost = self.chance(1000)
+    if lost < self.lose {
+      return
+    }
+    var data = datagram
+    let hurt = self.chance(1000)
+    if hurt < self.damage {
+      var bytes = data.to_list()
+      let i = self.chance(bytes.len())
+      bytes[i] = bytes[i] ^ 0x55
+      data = bytes.to_bytes()
+    }
+    var at = self.now + self.delay
+    if self.carries > 0 {
+      self.busy = (self.busy > self.now ? self.busy : self.now) + data.len() * 1_000_000 / self.carries
+      if self.busy - self.now > self.queue {
+        self.busy -= data.len() * 1_000_000 / self.carries
+        return
+      }
+      at = self.busy + self.delay
+    }
+    if self.uneven > 0 {
+      at += self.chance(self.uneven)
+    }
+    let marked = self.mark_every > 0 and mark > 0 and self.count % self.mark_every == 0 ? 3 : mark
+    self.flying.push(Flying(at, to_server, data, marked, from))
+    let twice = self.chance(1000)
+    if twice < self.double {
+      self.flying.push(Flying(at + 50, to_server, data, marked, from))
+    }
+  }
+
+  // Everything that both want to send now.
+  var fn send(self) {
+    for _ in 0..200 {
+      let batch = self.client.fill(self.now)
+      match batch {
+        some(b) -> {
+          var at = 0
+          while at < b.data.len() {
+            let end = at + b.size > b.data.len() ? b.data.len() : at + b.size
+            self.throw(true, b.socket == 0 ? self.client_at : unhex("1f9{b.socket} 0a000001"), b.data.slice(at, end), b.mark)
+            at = end
+          }
+        }
+        none -> break
+      }
+    }
+    for _ in 0..200 {
+      let batch = self.server.fill(self.now)
+      match batch {
+        some(b) -> {
+          var at = 0
+          while at < b.data.len() {
+            let end = at + b.size > b.data.len() ? b.data.len() : at + b.size
+            self.throw(false, b.to, b.data.slice(at, end), b.mark)
+            at = end
+          }
+        }
+        none -> break
+      }
+    }
+    let from_client = self.client.take()
+    self.client_events.append(from_client)
+    let from_server = self.server.take()
+    self.server_events.append(from_server)
+  }
+
+  // On to the next moment when something happens. False when nothing will.
+  var fn step(self) -> Bool {
+    self.send()
+    var next = self.client.wake_at()
+    next = self.server.wake_at() < next ? self.server.wake_at() : next
+    for f in self.flying {
+      next = f.at < next ? f.at : next
+    }
+    if next > self.now + 1_000_000_000_000 {
+      return false
+    }
+    self.now = next > self.now ? next : self.now + 1
+
+    let all = self.flying
+    self.flying = []
+    for f in all {
+      if f.at > self.now {
+        self.flying.push(f)
+      } else if f.to_server {
+        self.server.receive(self.now, 0, f.from, f.data, f.mark)
+      } else {
+        // The address that it goes to says which of the client's sockets gets it.
+        let socket = f.from == self.client_at or f.from.len() < 2 or f.from.byte(1) & 15 == 0 ? 0 : f.from.byte(1) & 15
+        self.client.receive(self.now, socket, unhex(SERVER_AT), f.data, f.mark)
+      }
+    }
+    if self.client.wake_at() <= self.now {
+      self.client.wake(self.now)
+    }
+    if self.server.wake_at() <= self.now {
+      self.server.wake(self.now)
+    }
+    true
+  }
+
+  // Goes on for so many milliseconds.
+  var fn run(self, ms: Int) {
+    let end = self.now + ms * 1_000
+    for _ in 0..1_000_000 {
+      if self.now >= end {
+        break
+      }
+      let more = self.step()
+      if not more {
+        break
+      }
+    }
+    self.send()
+  }
+}
+
+fn id_maker() -> fn() -> MyId {
+  fn() => MyId(crypto.random_bytes(8), crypto.random_bytes(16))
+}
+
+type Sides {
+  client: Settings = Settings()
+  server: Settings = Settings()
+  client_tls: handshake.Settings
+  server_tls: handshake.Settings
+  version: Version = "1"
+  proven: Bool = false
+}
+
+fn sides() -> Sides! {
+  let p = kit.papers()
+  Sides(client_tls: kit.client_settings(p), server_tls: kit.server_settings(p)?)
+}
+
+fn line(s: Sides) -> Line! {
+  let first = crypto.random_bytes(8)
+  let now = 1_000_000
+  let client = connection.connection(Start(
+    settings: s.client,
+    tls: s.client_tls,
+    is_server: false,
+    version: s.version,
+    socket: 0,
+    to: unhex(SERVER_AT),
+    proven: true,
+    first: first,
+    original: first,
+    theirs: first,
+    make_id: id_maker(),
+    luck: 1,
+  ), now)?
+  let server = connection.connection(Start(
+    settings: s.server,
+    tls: s.server_tls,
+    is_server: true,
+    version: s.version,
+    socket: 0,
+    to: unhex(CLIENT_AT),
+    proven: s.proven,
+    first: first,
+    original: first,
+    theirs: client.my_ids[0].id,
+    make_id: id_maker(),
+    luck: 2,
+  ), now)?
+  Line(client: client, server: server, client_at: unhex(CLIENT_AT))
+}
+
+// Two that are through with the handshake.
+fn open_line(s: Sides) -> Line! {
+  var l = line(s)
+  l.run(200)
+  assert_eq(l.client.stage, connection.Open)
+  assert_eq(l.server.stage, connection.Open)
+  l
+}

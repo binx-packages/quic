@@ -1,0 +1,226 @@
+/*
+  congestion/bbr.bx: measures how much the line carries and how long an empty line takes,
+  and keeps just that much on its way (BBR, draft-cardwell-iccrg-bbr-congestion-control,
+  its first version).
+*/
+
+import congestion.congestion.{Arrival, Congestion}
+
+enum Phase {
+  // Doubles until the line carries no more.
+  Startup
+  // Lets the queue go that this made.
+  Drain
+  // Sends at what the line carries, a little more now and then to see whether it changed.
+  Cruise
+  // Sends nearly nothing for a moment, to see how long an empty line takes.
+  Empty
+}
+
+// 2 / ln 2: the least that doubles in each round trip.
+let HIGH = 2.885
+
+// What a round of the cruise sends, as a part of what the line carries.
+let CYCLE = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+
+// How long the shortest round trip counts, and how long the line is kept empty for it.
+let FRESH = 10_000_000
+let EMPTY_FOR = 200_000
+
+type Best {
+  round: Int
+  rate: Int
+}
+
+type Bbr implements Congestion {
+  private mtu: Int
+  private first: Int
+  private size: Int
+  private phase: Phase = Startup
+  // The highest rates of the last 10 rounds, the best first, each newer than the one
+  // before.
+  private best: List[Best] = []
+  private round: Int = 0
+  private round_ends: Int = 0
+
+  private least: Int = 0
+  private least_at: Int = 0
+  private empty_until: Int = 0
+
+  // The startup is over when three rounds bring no quarter more.
+  private full_rate: Int = 0
+  private full_rounds: Int = 0
+  private filled: Bool = false
+
+  private step: Int = 0
+  private step_at: Int = 0
+  // Losses hold the window for one round.
+  private held_until: Int = -1
+  private held: Int = 0
+  private pace_gain: Float = 2.885
+  private window_gain: Float = 2.885
+
+  fn window(self) -> Int {
+    if self.phase == Empty {
+      return 4 * self.mtu
+    }
+    self.held > 0 and self.held < self.size ? self.held : self.size
+  }
+
+  fn pace(self) -> Int {
+    (self.carries().to_float() * self.pace_gain).to_int() ?? 0
+  }
+
+  fn mark(self) -> Int {
+    2
+  }
+
+  var fn sent(self, _now: Int, _bytes: Int, _in_flight: Int) {}
+
+  var fn acked(self, _now: Int, sent_at: Int, bytes: Int, _full: Bool) {
+    if self.held > 0 {
+      if sent_at > self.held_until {
+        self.held = 0
+      } else {
+        self.held += bytes
+      }
+    }
+    // Until the line was measured, as fast as what arrives.
+    if self.best.len() == 0 or not self.filled {
+      self.size += bytes
+    }
+  }
+
+  var fn told(self, a: Arrival) {
+    var new_round = false
+    if a.delivered_before >= self.round_ends {
+      self.round += 1
+      self.round_ends = a.delivered
+      new_round = true
+    }
+    self.measure(a)
+
+    match self.phase {
+      Startup -> {
+        if new_round and not a.idle {
+          self.check_full()
+        }
+        if self.filled {
+          self.go(Drain, 1.0 / HIGH, HIGH)
+        }
+      }
+      Drain -> if a.in_flight <= self.fills(1.0) {
+        self.cruise(a.now)
+      }
+      Cruise -> self.turn(a)
+      Empty -> if a.now >= self.empty_until {
+        self.least_at = a.now
+        if self.filled {
+          self.cruise(a.now)
+        } else {
+          self.go(Startup, HIGH, HIGH)
+        }
+      }
+    }
+    if a.now - self.least_at > FRESH and self.phase != Empty {
+      self.go(Empty, 1.0, 1.0)
+      self.empty_until = a.now + EMPTY_FOR + a.smoothed
+    }
+
+    if self.filled {
+      let goal = self.fills(self.window_gain) + 3 * self.mtu
+      self.size = goal < 4 * self.mtu ? 4 * self.mtu : goal
+    }
+  }
+
+  private var fn measure(self, a: Arrival) {
+    if self.least == 0 or a.rtt <= self.least {
+      self.least = a.rtt
+      self.least_at = a.now
+    }
+
+    // A rate that was only so low because there was nothing to send says nothing.
+    if a.rate > 0 and (not a.idle or a.rate >= self.carries()) {
+      while self.best.len() > 0 and self.best[self.best.len() - 1].rate <= a.rate {
+        let _ = self.best.pop()
+      }
+      self.best.push(Best(self.round, a.rate))
+    }
+    while self.best.len() > 1 and self.best[0].round < self.round - 10 {
+      self.best.remove_at(0)
+    }
+  }
+
+  // Bytes a second.
+  private fn carries(self) -> Int {
+    self.best.len() == 0 ? 0 : self.best[0].rate
+  }
+
+  // What fills the line, times `gain`.
+  private fn fills(self, gain: Float) -> Int {
+    if self.best.len() == 0 or self.least == 0 {
+      return self.first
+    }
+    (self.carries().to_float() * self.least.to_float() / 1_000_000.0 * gain).to_int() ?? 0
+  }
+
+  private var fn check_full(self) {
+    let now = self.carries()
+    if now * 4 >= self.full_rate * 5 {
+      self.full_rate = now
+      self.full_rounds = 0
+      return
+    }
+    self.full_rounds += 1
+    self.filled = self.full_rounds >= 3
+  }
+
+  private var fn go(self, phase: Phase, pace_gain: Float, window_gain: Float) {
+    self.phase = phase
+    self.pace_gain = pace_gain
+    self.window_gain = window_gain
+  }
+
+  private var fn cruise(self, now: Int) {
+    self.step = 2
+    self.step_at = now
+    self.go(Cruise, CYCLE[2], 2.0)
+  }
+
+  // The next part of the cycle, after a round trip in this one.
+  private var fn turn(self, a: Arrival) {
+    let long = a.now - self.step_at > self.least
+    let emptied = self.step == 1 and a.in_flight <= self.fills(1.0)
+    if long or emptied {
+      self.step = (self.step + 1) % CYCLE.len()
+      self.step_at = a.now
+      self.pace_gain = CYCLE[self.step]
+    }
+  }
+
+  var fn lost(self, now: Int, sent_at: Int, bytes: Int, in_flight: Int) {
+    if sent_at > self.held_until {
+      self.held_until = now
+      self.held = in_flight
+    } else {
+      self.held -= bytes
+    }
+    self.held = self.held < 4 * self.mtu ? 4 * self.mtu : self.held
+  }
+
+  // It looks at the rate, not at marks.
+  var fn marked(self, _now: Int, _sent_at: Int, _marks: Int, _packets: Int) {}
+
+  var fn collapsed(self) {
+    self.held = 4 * self.mtu
+    self.held_until = -1
+  }
+
+  var fn resized(self, mtu: Int) {
+    self.mtu = mtu
+  }
+}
+
+fn bbr(mtu: Int, packets: Int) -> Bbr {
+  Bbr(mtu, mtu * packets, mtu * packets)
+}

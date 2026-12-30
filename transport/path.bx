@@ -1,0 +1,399 @@
+/*
+  transport/path.bx: one way between the two sides, from an address to an address: whether
+  it was proven, how long it takes, how much it carries and how large its packets can be.
+
+  Times are in microseconds.
+*/
+
+import congestion.congestion.{Arrival, Congestion, start}
+import crypto
+import transport.settings.{Settings}
+import transport.space.{Sent}
+import wire.reading.{nothing}
+
+let LEAST_MTU = 1_200
+let GRANULARITY = 1_000
+let FAR = 0x3FFF_FFFF_FFFF_FFFF
+
+// Looks for the largest packet that gets through (RFC 8899), by halves.
+type Search {
+  // What is known to get through, and what is known not to, or was never tried.
+  low: Int
+  high: Int
+  tries: Int = 0
+  // The packet that is trying a size now, or -1.
+  number: Int = -1
+  size: Int = 0
+  next_at: Int = 0
+}
+
+type Path {
+  number: Int
+  // Which of this side's sockets, and the other side's address.
+  socket: Int
+  to: Bytes
+  // The other side's id that packets carry on this path, by its number.
+  id: Int = 0
+
+  // ---- is it really there?
+  proven: Bool
+  // Until it's proven, three times what came may be sent.
+  came: Int = 0
+  went: Int = 0
+  challenge: Bytes = "".to_bytes()
+  challenge_at: Int = 0
+  challenges: Int = 0
+  asked: Bool = false
+  // What it asked, to be answered.
+  answer: Bytes = "".to_bytes()
+
+  // ---- how long does it take?
+  latest: Int = 0
+  smoothed: Int
+  variance: Int
+  least: Int = 0
+
+  // ---- how much does it carry?
+  congestion: Congestion
+  in_flight: Int = 0
+  delivered: Int = 0
+  delivered_at: Int = 0
+  idle_until: Int = 0
+  // How much may leave right now, and since when that is counted.
+  private tokens: Int = 0
+  private tokens_at: Int = 0
+  paced: Bool = true
+
+  // ---- how large can packets be?
+  mtu: Int
+  search: Search
+  // Times that large packets were lost with none that arrived between them.
+  private holes: Int = 0
+
+  // ---- does it carry the network's marks?
+  marks: Bool
+  private marked: Int = 0
+  private marked_arrived: Int = 0
+  private ect: Int = 0
+  private ce: Int = 0
+
+  // Whether `size` more bytes may be sent before the address was proven: otherwise
+  // somebody could have this side flood another one (RFC 9000, 8).
+  fn may(self, size: Int) -> Bool {
+    self.proven or self.went + size <= self.came * 3
+  }
+
+  // How large the next datagram may be.
+  fn allowed(self) -> Int {
+    let left = self.came * 3 - self.went
+    self.proven or left > self.mtu ? self.mtu : left
+  }
+
+  // ================================================================ time
+
+  var fn measured(self, rtt: Int, delay: Int) {
+    let time = rtt < 1 ? 1 : rtt
+    self.latest = time
+    if self.least == 0 {
+      self.least = time
+      self.smoothed = time
+      self.variance = time / 2
+      return
+    }
+    self.least = time < self.least ? time : self.least
+    let without = time - delay >= self.least ? time - delay : time
+    let away = self.smoothed > without ? self.smoothed - without : without - self.smoothed
+    self.variance = (3 * self.variance + away) / 4
+    self.smoothed = (7 * self.smoothed + without) / 8
+  }
+
+  // How long to wait for an answer before asking again, without the other side's delay.
+  fn patience(self) -> Int {
+    let spread = 4 * self.variance
+    self.smoothed + (spread < GRANULARITY ? GRANULARITY : spread)
+  }
+
+  // How much longer than usual a packet may take before it counts as lost.
+  fn late(self, eighths: Int) -> Int {
+    let usual = self.latest > self.smoothed ? self.latest : self.smoothed
+    let delay = usual * eighths / 8
+    delay < GRANULARITY ? GRANULARITY : delay
+  }
+
+  // ================================================================ sending
+
+  // Bytes that the window lets out now.
+  fn room(self) -> Int {
+    self.congestion.window() - self.in_flight
+  }
+
+  // Bytes a second, or 0 for all at once.
+  private fn pace(self) -> Int {
+    let own = self.congestion.pace()
+    if own > 0 or self.least == 0 {
+      return own
+    }
+    self.congestion.window() * 1_250_000 / self.smoothed
+  }
+
+  // What may leave at once: what would leave in 2 ms, because no clock wakes a process
+  // more finely than that, and never less than 10 packets.
+  private fn burst(self, pace: Int) -> Int {
+    let most = pace / 500
+    most < 10 * self.mtu ? 10 * self.mtu : most
+  }
+
+  // The moment when a packet may leave: `now`, or later.
+  var fn turn(self, now: Int) -> Int {
+    let pace = self.paced ? self.pace() : 0
+    if pace == 0 {
+      return now
+    }
+    let burst = self.burst(pace)
+    let passed = now - self.tokens_at
+    if passed > 1_000_000 {
+      self.tokens = burst
+    } else {
+      self.tokens += passed * pace / 1_000_000
+      self.tokens = self.tokens > burst ? burst : self.tokens
+    }
+    self.tokens_at = now
+    if self.tokens >= self.mtu {
+      return now
+    }
+    now + (self.mtu - self.tokens) * 1_000_000 / pace + 1
+  }
+
+  var fn left(self, now: Int, size: Int) {
+    if self.in_flight == 0 {
+      self.delivered_at = now
+    }
+    self.in_flight += size
+    self.tokens -= size
+    self.congestion.sent(now, size, self.in_flight)
+  }
+
+  // Packets of this path arrived; `last` is the newest. `full` is whether the window was
+  // what held the sending up.
+  var fn arrived(self, now: Int, packets: List[Sent], last: Sent) {
+    let full = self.in_flight * 2 >= self.congestion.window()
+    for one in packets {
+      if one.path == self.number and one.size > 0 {
+        self.in_flight -= one.size
+        self.delivered += one.size
+        self.congestion.acked(now, one.at, one.size, full)
+        if one.size > LEAST_MTU {
+          self.holes = 0
+        }
+      }
+    }
+    self.settle()
+    if last.path != self.number {
+      return
+    }
+
+    let time = now - last.delivered_at
+    self.congestion.told(Arrival(
+      now: now,
+      sent_at: last.at,
+      delivered_before: last.delivered,
+      delivered: self.delivered,
+      in_flight: self.in_flight,
+      rate: time > 0 ? (self.delivered - last.delivered) * 1_000_000 / time : 0,
+      idle: last.idle,
+      rtt: self.latest,
+      smoothed: self.smoothed,
+      least: self.least,
+    ))
+    self.delivered_at = now
+  }
+
+  var fn lost(self, now: Int, packets: List[Sent], collapsed: Bool) {
+    var bytes = 0
+    var last = -1
+    var large = false
+    for one in packets {
+      if one.path != self.number {
+        continue
+      }
+      self.in_flight -= one.size
+      if one.tries_size {
+        // It says something about sizes, and nothing about how full the line is.
+        self.refused(now)
+        continue
+      }
+      bytes += one.size
+      last = one.at > last ? one.at : last
+      large = large or one.size > LEAST_MTU
+    }
+    self.settle()
+    if last >= 0 {
+      self.congestion.lost(now, last, bytes, self.in_flight)
+    }
+    if collapsed {
+      self.congestion.collapsed()
+    }
+
+    // Large packets that never arrive while small ones may: the line changed.
+    if large {
+      self.holes += 1
+      if self.holes >= 3 {
+        self.shrink(now)
+      }
+    }
+  }
+
+  // Takes packets out that nobody will answer any more: their keys are gone.
+  var fn forget(self, packets: List[Sent]) {
+    for one in packets {
+      if one.path == self.number {
+        self.in_flight -= one.size
+      }
+    }
+    self.settle()
+  }
+
+  // Packets from before a move may be counted out twice.
+  private var fn settle(self) {
+    self.in_flight = self.in_flight < 0 ? 0 : self.in_flight
+  }
+
+  // The same line as `old`, seen from another port: what is known about it stays.
+  var fn goes_on(self, old: Path) {
+    self.latest = old.latest
+    self.smoothed = old.smoothed
+    self.variance = old.variance
+    self.least = old.least
+    self.congestion = old.congestion
+    self.mtu = old.mtu
+    self.search = old.search
+    self.search.number = -1
+    self.marks = old.marks
+  }
+
+  // ================================================================ size
+
+  // Whether a packet should try a larger size now.
+  fn wants_size(self, now: Int) -> Bool {
+    self.proven and self.search.number < 0 and self.search.high - self.search.low > 20 and now >= self.search.next_at
+  }
+
+  // Which one.
+  var fn size_to_try(self) -> Int {
+    // The largest first: it nearly always fits.
+    let s = self.search
+    self.search.size = s.tries == 0 and s.low == self.mtu and s.size == 0 ? s.high : (s.low + s.high + 1) / 2
+    self.search.size
+  }
+
+  // The size that was tried got through.
+  var fn fits(self, now: Int, again: Int, most: Int) {
+    self.mtu = self.search.size > self.mtu ? self.search.size : self.mtu
+    self.search.low = self.mtu
+    self.search.number = -1
+    self.search.tries = 0
+    self.congestion.resized(self.mtu)
+    self.rest(now, again, most)
+  }
+
+  private var fn refused(self, now: Int) {
+    self.search.number = -1
+    self.search.tries += 1
+    self.search.next_at = now + self.smoothed
+    if self.search.tries >= 3 {
+      self.search.high = self.search.size - 1
+      self.search.tries = 0
+    }
+  }
+
+  // Once it's found, it's looked for again after a while.
+  var fn rest(self, now: Int, again: Int, most: Int) {
+    if self.search.high - self.search.low <= 20 {
+      self.search = Search(low: self.mtu, high: most, next_at: now + again)
+    }
+  }
+
+  // Back to what every line carries.
+  var fn shrink(self, now: Int) {
+    self.holes = 0
+    if self.mtu > LEAST_MTU {
+      self.mtu = LEAST_MTU
+      self.search = Search(low: LEAST_MTU, high: self.search.high, next_at: now + 60_000_000)
+      self.congestion.resized(LEAST_MTU)
+    }
+  }
+
+  // ================================================================ marks
+
+  // The mark for the next packet (ECN).
+  fn mark(self) -> Int {
+    self.marks ? self.congestion.mark() : 0
+  }
+
+  // What the other side says about the marks that arrived there. Somebody on the way who
+  // takes them off, or a side that doesn't tell the truth, ends their use (RFC 9000,
+  // 13.4.2).
+  var fn told_marks(self, now: Int, packets: List[Sent], ect0: Int, ect1: Int, ce: Int) {
+    var fresh = 0
+    var at = 0
+    for one in packets {
+      if one.path == self.number and one.mark > 0 {
+        fresh += 1
+        at = one.at
+      }
+    }
+    if fresh == 0 or not self.marks {
+      return
+    }
+    let ect = self.congestion.mark() == 2 ? ect0 : ect1
+    let other = self.congestion.mark() == 2 ? ect1 : ect0
+    let more_ce = ce - self.ce
+    if ce < 0 or other > 0 or more_ce < 0 or ect - self.ect + more_ce < fresh {
+      self.marks = false
+      return
+    }
+    self.ect = ect
+    self.ce = ce
+    if self.congestion.mark() == 1 or more_ce > 0 {
+      self.congestion.marked(now, at, more_ce, fresh)
+    }
+  }
+
+  // ================================================================ proof
+
+  // Asks the other side to send this back: only who really is there can.
+  var fn ask(self, now: Int) {
+    self.challenge = crypto.random_bytes(8)
+    self.challenge_at = now
+    self.asked = false
+    self.challenges += 1
+  }
+
+  var fn prove(self) {
+    self.proven = true
+    self.challenge = nothing()
+    self.challenges = 0
+  }
+}
+
+fn path(number: Int, socket: Int, to: Bytes, proven: Bool, s: Settings, peer_mtu: Int) -> Path {
+  let first = s.first_mtu > peer_mtu ? peer_mtu : s.first_mtu
+  let most = s.max_mtu > peer_mtu ? peer_mtu : s.max_mtu
+  let way = match s.own_congestion {
+    some(f) -> f(first, s.first_packets)
+    none -> start(s.congestion, first, s.first_packets)
+  }
+  Path(
+    number: number,
+    socket: socket,
+    to: to,
+    proven: proven,
+    smoothed: s.first_rtt * 1_000,
+    variance: s.first_rtt * 500,
+    congestion: way,
+    paced: s.pacing,
+    mtu: first,
+    search: Search(low: first, high: s.find_mtu and most > first ? most : first),
+    marks: s.ecn,
+  )
+}

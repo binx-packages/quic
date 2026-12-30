@@ -1,0 +1,74 @@
+/*
+  congestion/prague.bx: for networks that mark packets as soon as a queue begins (L4S,
+  RFC 9331): the window shrinks as much as there are marks, and not by half each time.
+  With a loss it does what NewReno does.
+*/
+
+import congestion.congestion.{Arrival, Congestion}
+import congestion.newreno.{NewReno, newreno}
+
+type Prague implements Congestion {
+  private inner: NewReno
+  // The part of the packets that carry a mark, over the last rounds: 0 to 1.
+  private share: Float = 1.0
+  private marks: Int = 0
+  private packets: Int = 0
+  private round_ends: Int = 0
+  private reduced_at: Int = -1
+
+  fn window(self) -> Int {
+    self.inner.window()
+  }
+
+  fn pace(self) -> Int {
+    0
+  }
+
+  fn mark(self) -> Int {
+    1
+  }
+
+  var fn sent(self, _now: Int, _bytes: Int, _in_flight: Int) {}
+
+  var fn acked(self, now: Int, sent_at: Int, bytes: Int, full: Bool) {
+    self.inner.acked(now, sent_at, bytes, full)
+  }
+
+  var fn told(self, a: Arrival) {
+    self.inner.told(a)
+    if a.delivered >= self.round_ends {
+      self.round_ends = a.delivered + a.in_flight
+      if self.packets > 0 {
+        let now = self.marks.to_float() / self.packets.to_float()
+        self.share = self.share + (now - self.share) / 16.0
+      }
+      self.marks = 0
+      self.packets = 0
+    }
+  }
+
+  var fn lost(self, now: Int, sent_at: Int, bytes: Int, in_flight: Int) {
+    self.inner.lost(now, sent_at, bytes, in_flight)
+  }
+
+  var fn marked(self, now: Int, sent_at: Int, marks: Int, packets: Int) {
+    self.marks += marks
+    self.packets += packets
+    if marks > 0 and sent_at > self.reduced_at {
+      self.reduced_at = now
+      self.inner.shrink(1.0 - self.share / 2.0)
+    }
+  }
+
+  var fn collapsed(self) {
+    self.inner.collapsed()
+  }
+
+  var fn resized(self, mtu: Int) {
+    self.inner.resized(mtu)
+  }
+}
+
+fn prague(mtu: Int, packets: Int) -> Prague {
+  Prague(newreno(mtu, packets))
+}

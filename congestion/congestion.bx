@@ -1,0 +1,84 @@
+/*
+  congestion/congestion.bx: how fast to send, so that the network between the two sides
+  isn't flooded (RFC 9002, 7). Each way to decide it is a file of this folder. A program
+  can bring its own: a type that implements `Congestion`, in the setting
+  `own_congestion`.
+
+  Times are in microseconds, sizes in bytes.
+*/
+
+import congestion.bbr
+import congestion.cubic
+import congestion.newreno
+import congestion.prague
+
+// What arrived, told once for each message that says so.
+type Arrival {
+  now: Int
+  // The newest packet of them: when it was sent, and how much had arrived by then.
+  sent_at: Int
+  delivered_before: Int
+  // All that ever arrived, and what is still on its way.
+  delivered: Int
+  in_flight: Int
+  // Bytes a second, measured with that packet; 0 when it can't be said.
+  rate: Int
+  // Whether the program didn't have enough to send, so that `rate` says little.
+  idle: Bool
+  rtt: Int
+  smoothed: Int
+  least: Int
+}
+
+interface Congestion {
+  // How many bytes may be on their way.
+  fn window(self) -> Int
+
+  // Bytes a second to send at, or 0 to spread the window over the time of a round trip.
+  fn pace(self) -> Int
+
+  // What packets are marked with, for the network to answer before it has to drop them
+  // (ECN): 2 is ECT(0), 1 is ECT(1).
+  fn mark(self) -> Int
+
+  var fn sent(self, now: Int, bytes: Int, in_flight: Int)
+
+  // One packet arrived. `full` says whether the window was what held the sending up.
+  var fn acked(self, now: Int, sent_at: Int, bytes: Int, full: Bool)
+
+  // After all the packets of one message.
+  var fn told(self, a: Arrival)
+
+  // Packets were lost, the last of them sent at `sent_at`.
+  var fn lost(self, now: Int, sent_at: Int, bytes: Int, in_flight: Int)
+
+  // The network marked `marks` of `packets`.
+  var fn marked(self, now: Int, sent_at: Int, marks: Int, packets: Int)
+
+  // Nothing at all arrived for a long time.
+  var fn collapsed(self)
+
+  // The largest packet changed.
+  var fn resized(self, mtu: Int)
+}
+
+enum Algorithm {
+  // RFC 9438: grows with the time since the last loss, so that it also fills long and
+  // fast lines.
+  Cubic = "cubic"
+  // RFC 9002, 7: one packet more in each round trip, half after a loss.
+  NewReno = "newreno"
+  // Measures the line instead of waiting for losses: for lines that lose packets anyway.
+  Bbr = "bbr"
+  // Answers to a network that marks early and often (L4S, RFC 9331).
+  Prague = "prague"
+}
+
+fn start(algorithm: Algorithm, mtu: Int, packets: Int) -> Congestion {
+  match algorithm {
+    Cubic -> cubic.cubic(mtu, packets)
+    NewReno -> newreno.newreno(mtu, packets)
+    Bbr -> bbr.bbr(mtu, packets)
+    Prague -> prague.prague(mtu, packets)
+  }
+}

@@ -1,0 +1,205 @@
+/*
+  transport/incoming.bx: bytes that arrive in any order, put in the right one. How much a
+  stranger can make this side keep is bounded twice: by the window, and by how many pieces
+  with gaps between them are kept.
+*/
+
+import wire.codes.{FINAL_SIZE_ERROR, INTERNAL_ERROR, broken}
+import wire.reading.{nothing}
+
+// Bytes that arrived before the ones in front of them.
+type Island {
+  from: Int
+  bytes: List[Byte]
+
+  fn to(self) -> Int {
+    self.from + self.bytes.len()
+  }
+}
+
+type Incoming {
+  // In order and not read yet; the first `taken` of them were.
+  private ready: List[Byte] = []
+  private taken: Int = 0
+  // Everything before `edge` arrived, and everything before `read` was read.
+  edge: Int = 0
+  read: Int = 0
+  // The highest byte that was seen, for the flow control.
+  highest: Int = 0
+  // How long the stream is, or -1 while it isn't known.
+  size: Int = -1
+  islands: List[Island] = []
+
+  fn available(self) -> Int {
+    self.edge - self.read
+  }
+
+  // Whether everything arrived.
+  fn is_whole(self) -> Bool {
+    self.edge == self.size
+  }
+
+  // Whether everything was read.
+  fn is_done(self) -> Bool {
+    self.read == self.size
+  }
+
+  // The stream ends at `size`: nothing can be after it, and it can't change its mind.
+  var fn ends(self, size: Int) -> ! {
+    if (self.size >= 0 and self.size != size) or size < self.highest {
+      return broken(FINAL_SIZE_ERROR, "a stream that ends in two places")
+    }
+    self.size = size
+  }
+
+  // Takes a piece. At most `most` pieces with gaps before them are kept: more is an
+  // attack, or a network that nothing works on.
+  var fn add(self, at: Int, data: Bytes, most: Int) -> ! {
+    let to = at + data.len()
+    if self.size >= 0 and to > self.size {
+      return broken(FINAL_SIZE_ERROR, "bytes after the end of a stream")
+    }
+    if to > self.highest {
+      self.highest = to
+    }
+    if to <= self.edge {
+      return
+    }
+
+    // Nearly always the next bytes, with nothing waiting behind them.
+    if at <= self.edge {
+      self.ready.append(at == self.edge ? data : data.slice(self.edge - at, data.len()))
+      self.edge = to
+      if self.islands.len() > 0 {
+        self.join()
+      }
+      return
+    }
+    self.keep(at, data)
+    if self.islands.len() > most {
+      return broken(INTERNAL_ERROR, "a stream with {self.islands.len()} holes")
+    }
+  }
+
+  // The islands that aren't apart any more.
+  private var fn join(self) {
+    var gone = 0
+    while gone < self.islands.len() and self.islands[gone].from <= self.edge {
+      let one = self.islands[gone]
+      if one.to() > self.edge {
+        self.ready.append(one.bytes.to_bytes().slice(self.edge - one.from, one.bytes.len()))
+        self.edge = one.to()
+      }
+      gone += 1
+    }
+    if gone > 0 {
+      self.islands = self.islands.slice(gone, self.islands.len())
+    }
+  }
+
+  // Puts a piece among the islands, only what they don't have yet.
+  private var fn keep(self, at: Int, data: Bytes) {
+    // Nearly always the last one goes on.
+    let last = self.islands.len() - 1
+    if last >= 0 and self.islands[last].to() == at {
+      self.islands[last].bytes.append(data)
+      return
+    }
+
+    var low = 0
+    var high = self.islands.len()
+    while low < high {
+      let middle = (low + high) / 2
+      if self.islands[middle].to() < at {
+        low = middle + 1
+      } else {
+        high = middle
+      }
+    }
+
+    // `low` is the first island that touches it or lies behind it.
+    var from = at
+    var rest = data
+    var i = low
+    while i < self.islands.len() and rest.len() > 0 {
+      let one_from = self.islands[i].from
+      let one_to = self.islands[i].to()
+      if from + rest.len() < one_from {
+        break
+      }
+      if from < one_from {
+        // What is in front of it: an island for itself for now.
+        self.put(i, from, rest.slice(0, one_from - from))
+        i += 1
+      }
+      let seen = one_to - from
+      rest = seen >= rest.len() ? nothing() : rest.slice(seen, rest.len())
+      from = one_to
+      i += 1
+    }
+    if rest.len() > 0 {
+      self.put(i, from, rest)
+      i += 1
+    }
+    self.touch(low, i)
+  }
+
+  private var fn put(self, i: Int, from: Int, data: Bytes) {
+    let bytes = data.to_list()
+    self.islands.insert(i, Island(from, bytes))
+  }
+
+  // Joins the islands from `low` to `high` that touch.
+  private var fn touch(self, low: Int, high: Int) {
+    var i = low
+    var left = high - low
+    while left > 0 and i + 1 < self.islands.len() {
+      if self.islands[i].to() == self.islands[i + 1].from {
+        let more = self.islands[i + 1].bytes.to_bytes()
+        self.islands[i].bytes.append(more)
+        self.islands.remove_at(i + 1)
+      } else {
+        i += 1
+      }
+      left -= 1
+    }
+  }
+
+  // The next bytes in order, at most `most`; empty when there are none now.
+  var fn next(self, most: Int) -> Bytes {
+    let left = self.edge - self.read
+    if left == 0 or most <= 0 {
+      return nothing()
+    }
+    if left <= most and self.taken == 0 {
+      let all = self.ready.to_bytes()
+      self.ready = []
+      self.read = self.edge
+      return all
+    }
+
+    let size = left <= most ? left : most
+    let out = self.ready.slice(self.taken, self.taken + size).to_bytes()
+    self.taken += size
+    self.read += size
+    if self.taken == self.ready.len() {
+      self.ready = []
+      self.taken = 0
+    } else if self.taken > 65_536 and self.taken * 2 > self.ready.len() {
+      self.ready = self.ready.slice(self.taken, self.ready.len())
+      self.taken = 0
+    }
+    out
+  }
+
+  // Nobody will read it any more. How many bytes that lets go of.
+  var fn drop(self) -> Int {
+    let left = self.highest - self.read
+    self.ready = []
+    self.taken = 0
+    self.islands = []
+    self.read = self.highest
+    self.edge = self.highest
+    left
+  }
+}

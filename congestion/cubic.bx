@@ -1,0 +1,147 @@
+/*
+  congestion/cubic.bx: the window as a cubic function of the time since the last loss
+  (RFC 9438): quickly back to where it was, carefully around it, then faster again.
+*/
+
+import congestion.congestion.{Arrival, Congestion}
+import congestion.slowstart.{FOR_EVER, SlowStart}
+
+// How fast it grows, and what is left of the window after a loss.
+let C = 0.4
+let BETA = 0.7
+
+type Cubic implements Congestion {
+  private mtu: Int
+  private size: Int
+  private threshold: Int = 0x3FFF_FFFF_FFFF
+  private recovery: Int = -1
+  // The window at the last loss, in packets, and how many seconds it takes to get there.
+  private top: Float = 0.0
+  private climb: Float = 0.0
+  // When the climb began, or -1.
+  private began: Int = -1
+  // What NewReno would have, in packets: it's never less than that.
+  private friendly: Float = 0.0
+  private part: Float = 0.0
+  private smoothed: Int = 100_000
+  private slow: SlowStart = SlowStart()
+
+  fn window(self) -> Int {
+    self.size
+  }
+
+  fn pace(self) -> Int {
+    0
+  }
+
+  fn mark(self) -> Int {
+    2
+  }
+
+  // A pause isn't a time to grow in: the climb goes on where it was.
+  var fn sent(self, now: Int, bytes: Int, in_flight: Int) {
+    if in_flight == bytes and self.began >= 0 and now - self.began > self.smoothed {
+      self.began = -1
+    }
+  }
+
+  var fn acked(self, now: Int, sent_at: Int, bytes: Int, full: Bool) {
+    if not full or sent_at <= self.recovery {
+      return
+    }
+    if self.size < self.threshold {
+      self.size += self.slow.growth(bytes)
+      return
+    }
+
+    let packets = self.size.to_float() / self.mtu.to_float()
+    if self.began < 0 {
+      self.began = now
+      self.friendly = packets
+      if self.top <= packets {
+        self.top = packets
+        self.climb = 0.0
+      } else {
+        self.climb = cube_root((self.top - packets) / C)
+      }
+    }
+
+    // Where it should be one round trip from now.
+    let t = (now - self.began + self.smoothed).to_float() / 1_000_000.0 - self.climb
+    var target = C * t * t * t + self.top
+    target = target > packets * 1.5 ? packets * 1.5 : target
+
+    let arrived = bytes.to_float() / self.mtu.to_float()
+    let more = self.friendly < self.top ? 3.0 * (1.0 - BETA) / (1.0 + BETA) : 1.0
+    self.friendly += more * arrived / packets
+    target = target < self.friendly ? self.friendly : target
+    if target > packets {
+      self.part += (target - packets) / packets * bytes.to_float()
+      let whole = self.part.to_int() ?? 0
+      self.size += whole
+      self.part -= whole.to_float()
+    }
+  }
+
+  var fn told(self, a: Arrival) {
+    self.smoothed = a.smoothed
+    if self.size < self.threshold {
+      let over = self.slow.told(a.rtt, a.delivered, a.in_flight)
+      if over {
+        self.threshold = self.size
+      }
+    }
+  }
+
+  var fn lost(self, now: Int, sent_at: Int, _bytes: Int, _in_flight: Int) {
+    if sent_at <= self.recovery {
+      return
+    }
+    self.recovery = now
+    let packets = self.size.to_float() / self.mtu.to_float()
+
+    // Lost before it was back where it had been: somebody else needs room too.
+    self.top = packets < self.top ? packets * (1.0 + BETA) / 2.0 : packets
+    let left = (self.size.to_float() * BETA).to_int() ?? 0
+    self.size = left < 2 * self.mtu ? 2 * self.mtu : left
+    self.threshold = self.size
+    self.began = -1
+    self.part = 0.0
+  }
+
+  var fn marked(self, now: Int, sent_at: Int, _marks: Int, _packets: Int) {
+    self.lost(now, sent_at, 0, 0)
+  }
+
+  var fn collapsed(self) {
+    self.threshold = (self.size.to_float() * BETA).to_int() ?? 0
+    self.size = 2 * self.mtu
+    self.recovery = -1
+    self.began = -1
+  }
+
+  var fn resized(self, mtu: Int) {
+    let change = self.mtu.to_float() / mtu.to_float()
+    self.top = self.top * change
+    self.friendly = self.friendly * change
+    self.mtu = mtu
+    self.size = self.size < 2 * mtu ? 2 * mtu : self.size
+  }
+}
+
+// By halves of the distance: `n` isn't negative.
+private fn cube_root(n: Float) -> Float {
+  var x = n > 1.0 ? n : 1.0
+  for _ in 0..60 {
+    let next = (2.0 * x + n / (x * x)) / 3.0
+    if (next - x).abs() < 0.000_1 {
+      return next
+    }
+    x = next
+  }
+  x
+}
+
+fn cubic(mtu: Int, packets: Int) -> Cubic {
+  Cubic(mtu, mtu * packets, FOR_EVER)
+}

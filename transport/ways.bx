@@ -1,0 +1,234 @@
+/*
+  transport/ways.bx: a connection isn't tied to an address. The other side may go on from
+  another one, a client may try a second network and move to it, and a server may prefer
+  another address of its own (RFC 9000, 9).
+*/
+
+import transport.connection.{Connection}
+import transport.path.{Path}
+import wire.parameters.{Preferred}
+import wire.reading.{nothing}
+
+// Ways that are looked at, at the same time.
+let MOST_WAYS = 4
+
+// How often a question is asked before the way counts as closed.
+let MOST_QUESTIONS = 4
+
+extend Connection {
+  // A packet came from another address than usual. `false`: it isn't taken.
+  var fn came_from_elsewhere(self, now: Int, socket: Int, from: Bytes, size: Int) -> Bool {
+    for i, way in self.others {
+      if way.to == from and way.socket == socket {
+        self.others[i].came += size
+        return true
+      }
+    }
+
+    // A server stays where it is, except where its client asked it to be.
+    if not self.is_server or not self.settings.migration or not self.confirmed or self.others.len() >= MOST_WAYS {
+      return false
+    }
+    var way = path.path(self.next_path, socket, from, false, self.settings, self.peer.max_udp)
+    way.id = self.free_id(way.number)
+    if way.id < 0 {
+      // Without a new id everybody on both networks would see that it's the same one.
+      way.id = self.path.id
+    }
+    self.next_path += 1
+    way.came = size
+    way.ask(now)
+    self.others.push(way)
+    true
+  }
+
+  // The newest packet that isn't only a question came on this way: the other side moved.
+  var fn moved(self, now: Int, socket: Int, from: Bytes) {
+    for i, way in self.others {
+      if way.to == from and way.socket == socket {
+        var next = way
+        self.others.remove_at(i)
+
+        // The same machine behind another port is on the same line.
+        if same_host(from, self.path.to) {
+          next.goes_on(self.path)
+        }
+        self.leave_for(now, next)
+        self.events.push(connection.Moved(from))
+        return
+      }
+    }
+  }
+
+  // From now on everything goes this way. The old one is asked too: somebody else could
+  // have sent the packet from there, to draw the connection away.
+  private var fn leave_for(self, now: Int, next: Path) {
+    var old = self.path
+    self.path = next
+    if self.is_server and old.proven and self.others.len() < MOST_WAYS {
+      old.ask(now)
+      self.others.push(old)
+    } else {
+      self.return_id(old.id)
+    }
+
+    // What is on its way belongs to the old line, whose losses say nothing about this one.
+    self.timeouts = 0
+  }
+
+  // The answer to a question: that way is there.
+  var fn answered(self, data: Bytes) {
+    if self.path.challenge.len() > 0 and self.path.challenge == data {
+      self.path.prove()
+      // The old one isn't needed as a way back any more.
+      let old = self.others
+      self.others = []
+      for way in old {
+        if way.challenge.len() > 0 {
+          self.return_id(way.id)
+        } else {
+          self.others.push(way)
+        }
+      }
+      return
+    }
+    for i, way in self.others {
+      if way.challenge.len() > 0 and way.challenge == data {
+        var next = way
+        next.prove()
+        self.others[i] = next
+        self.events.push(connection.Tried(way.number, true))
+      }
+    }
+  }
+
+  // Asks again, or gives a way up.
+  var fn check_ways(self, now: Int) {
+    let wait = 3 * self.path.patience()
+    if self.path.challenge.len() > 0 and now >= self.path.challenge_at + wait {
+      if self.path.challenges < MOST_QUESTIONS {
+        self.path.ask(now)
+      } else {
+        // Back to where it worked.
+        self.path.challenge = nothing()
+        for i, way in self.others {
+          if way.proven {
+            let lost = self.path
+            self.others.remove_at(i)
+            self.path = way
+            self.path.challenge = nothing()
+            self.path.in_flight = 0
+            self.return_id(lost.id)
+            self.events.push(connection.Moved(way.to))
+            break
+          }
+        }
+      }
+    }
+
+    let ways = self.others
+    self.others = []
+    for way in ways {
+      if way.challenge.len() == 0 or now < way.challenge_at + wait {
+        self.others.push(way)
+      } else if way.challenges < MOST_QUESTIONS {
+        var next = way
+        next.ask(now)
+        self.others.push(next)
+      } else {
+        self.return_id(way.id)
+        self.events.push(connection.Tried(way.number, false))
+      }
+    }
+  }
+
+  // The next moment that `check_ways` has something to do, or 0.
+  fn ways_at(self) -> Int {
+    var at = self.path.challenge.len() > 0 ? self.path.challenge_at : 0
+    for way in self.others {
+      if way.challenge.len() > 0 and (at == 0 or way.challenge_at < at) {
+        at = way.challenge_at
+      }
+    }
+    at == 0 ? 0 : at + 3 * self.path.patience()
+  }
+
+  // ================================================================ a client's own moves
+
+  // Tries another way: another of this side's sockets, or another address of the server.
+  // Its number, or Unavailable when that can't be now.
+  var fn try_way(self, now: Int, socket: Int, to: Bytes) -> Int! {
+    if self.is_server or not self.confirmed {
+      return Unavailable("only a client can move, once the handshake is over")
+    }
+    if self.peer.no_migration and to == self.path.to {
+      return Forbidden("the server doesn't take clients that move")
+    }
+    if self.others.len() >= MOST_WAYS {
+      return Unavailable("{MOST_WAYS} ways are being tried already")
+    }
+    let number = self.next_path
+    let id = self.free_id(number)
+    if id < 0 {
+      return Unavailable("the server gave no more ids")
+    }
+    self.next_path += 1
+    var way = path.path(number, socket, to, true, self.settings, self.peer.max_udp)
+    way.id = id
+    way.proven = false
+    way.ask(now)
+
+    // A client may ask as much as it wants: it's the server that waits for a proof.
+    way.came = 0x1_0000_0000
+    self.others.push(way)
+    number
+  }
+
+  // Moves to a way that was tried and works.
+  var fn use_way(self, now: Int, number: Int) -> ! {
+    for i, way in self.others {
+      if way.number == number {
+        if not way.proven {
+          return Unavailable("that way wasn't proven yet")
+        }
+        self.others.remove_at(i)
+        self.leave_for(now, way)
+        self.ping = true
+        return
+      }
+    }
+    return NotFound("no way with the number {number}")
+  }
+
+  var fn forget_way(self, number: Int) {
+    for i, way in self.others {
+      if way.number == number {
+        self.others.remove_at(i)
+        self.return_id(way.id)
+        return
+      }
+    }
+  }
+
+  // The address that the server prefers, as the packed bytes of a way.
+  fn preferred_address(self, p: Preferred) -> Bytes {
+    let v4 = self.path.to.len() < 16
+    let port = v4 ? p.v4_port : p.v6_port
+    if port == 0 {
+      return nothing()
+    }
+    pack(port, v4 ? p.v4 : p.v6)
+  }
+}
+
+// An address: two bytes of port, and 4 or 16 of host.
+fn pack(port: Int, host: Bytes) -> Bytes {
+  var out: List[Byte] = []
+  out.push_int16_be(port)
+  out.append(host)
+  out.to_bytes()
+}
+
+fn same_host(a: Bytes, b: Bytes) -> Bool {
+  a.len() == b.len() and a.slice(2, a.len()) == b.slice(2, b.len())
+}

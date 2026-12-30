@@ -1,0 +1,91 @@
+/*
+  congestion/newreno.bx: the way that RFC 9002 describes (7.3 and appendix B).
+*/
+
+import congestion.congestion.{Arrival, Congestion}
+import congestion.slowstart.{FOR_EVER, SlowStart}
+
+type NewReno implements Congestion {
+  private mtu: Int
+  private size: Int
+  // Below this, the window doubles in each round trip.
+  private threshold: Int = 0x3FFF_FFFF_FFFF
+  // Losses of packets that were sent before this moment were answered already.
+  private recovery: Int = -1
+  // Bytes that arrived and don't make a whole packet more yet.
+  private part: Int = 0
+  private slow: SlowStart = SlowStart()
+
+  fn window(self) -> Int {
+    self.size
+  }
+
+  fn pace(self) -> Int {
+    0
+  }
+
+  fn mark(self) -> Int {
+    2
+  }
+
+  var fn sent(self, _now: Int, _bytes: Int, _in_flight: Int) {}
+
+  var fn acked(self, _now: Int, sent_at: Int, bytes: Int, full: Bool) {
+    if not full or sent_at <= self.recovery {
+      return
+    }
+    if self.size < self.threshold {
+      self.size += self.slow.growth(bytes)
+      return
+    }
+    self.part += bytes
+    if self.part >= self.size {
+      self.part -= self.size
+      self.size += self.mtu
+    }
+  }
+
+  var fn told(self, a: Arrival) {
+    if self.size < self.threshold {
+      let over = self.slow.told(a.rtt, a.delivered, a.in_flight)
+      if over {
+        self.threshold = self.size
+      }
+    }
+  }
+
+  var fn lost(self, now: Int, sent_at: Int, _bytes: Int, _in_flight: Int) {
+    if sent_at <= self.recovery {
+      return
+    }
+    self.recovery = now
+    self.shrink(0.5)
+    self.part = 0
+  }
+
+  // Keeps this part of the window, and grows slowly from there.
+  var fn shrink(self, part: Float) {
+    let left = (self.size.to_float() * part).to_int() ?? 0
+    self.size = left < 2 * self.mtu ? 2 * self.mtu : left
+    self.threshold = self.size
+  }
+
+  // A mark is a loss that didn't happen.
+  var fn marked(self, now: Int, sent_at: Int, _marks: Int, _packets: Int) {
+    self.lost(now, sent_at, 0, 0)
+  }
+
+  var fn collapsed(self) {
+    self.size = 2 * self.mtu
+    self.recovery = -1
+  }
+
+  var fn resized(self, mtu: Int) {
+    self.mtu = mtu
+    self.size = self.size < 2 * mtu ? 2 * mtu : self.size
+  }
+}
+
+fn newreno(mtu: Int, packets: Int) -> NewReno {
+  NewReno(mtu, mtu * packets, FOR_EVER)
+}

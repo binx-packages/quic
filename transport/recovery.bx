@@ -1,0 +1,352 @@
+/*
+  transport/recovery.bx: what arrived at the other side, what got lost, and when to ask
+  again (RFC 9002).
+*/
+
+import transport.connection.{Connection, End}
+import transport.space.{Carried, Sent}
+import transport.streams
+import wire.frames.{Acked, Frame}
+
+extend Connection {
+  // How long this side waits for an answer, with the other side's own delay in it.
+  fn patience(self) -> Int {
+    self.path.patience() + self.peer.ack_delay * 1_000
+  }
+
+  var fn got_ack(self, space: Int, a: Acked, now: Int) -> ! {
+    var s = self.spaces[space]
+    let packets = s.acked(a) catch e {
+      self.spaces[space] = s
+      return e
+    }
+    self.spaces[space] = s
+    if packets.len() == 0 {
+      return
+    }
+
+    let last = packets[packets.len() - 1]
+    var eliciting = false
+    for one in packets {
+      eliciting = eliciting or one.eliciting
+    }
+    if last.number == a.largest and eliciting and last.path == self.path.number {
+      let said = space == 2 ? a.delay << self.peer.ack_exponent : 0
+      let most = self.peer.ack_delay * 1_000
+      self.path.measured(now - last.at, self.confirmed and said > most ? most : said)
+    }
+    self.path.told_marks(now, packets, a.ect0, a.ect1, a.ce)
+    self.path.arrived(now, packets, last)
+    self.contents_arrived(packets, now)
+
+    if space == 2 and a.largest >= self.phase_sent {
+      self.phase_known = true
+    }
+    // A client that the server may not answer yet goes on asking less and less often.
+    if self.is_server or self.confirmed or space > 0 {
+      self.timeouts = 0
+    }
+    self.look_for_losses(space, now)
+    if self.is_logged() {
+      self.log_metrics()
+    }
+  }
+
+  private var fn contents_arrived(self, packets: List[Sent], now: Int) {
+    // Pieces of one stream that follow each other count as one.
+    var id = -1
+    var from = 0
+    var to = 0
+    var last = false
+    for one in packets {
+      if one.stream >= 0 {
+        if one.stream == id and one.from == to {
+          to = one.to
+          last = last or one.last
+        } else {
+          if id >= 0 {
+            self.piece_arrived(id, from, to, last)
+          }
+          id = one.stream
+          from = one.from
+          to = one.to
+          last = one.last
+        }
+      }
+      for thing in one.more {
+        self.thing_arrived(thing)
+      }
+      if one.told >= 0 {
+        self.knows(one)
+      }
+      if one.tries_size and one.path == self.path.number {
+        self.path.fits(now, self.settings.mtu_again * 1_000_000, self.largest_packet())
+        self.log("recovery:mtu_updated", "\"new\":{self.path.mtu}")
+      }
+    }
+    if id >= 0 {
+      self.piece_arrived(id, from, to, last)
+    }
+  }
+
+  fn largest_packet(self) -> Int {
+    let most = self.settings.max_mtu
+    most > self.peer.max_udp ? self.peer.max_udp : most
+  }
+
+  // The other side read an ACK: what it said needn't be said again.
+  private var fn knows(self, one: Sent) {
+    var s = self.spaces[2]
+    if self.confirmed {
+      s.known(one.told)
+      self.spaces[2] = s
+    }
+  }
+
+  private var fn thing_arrived(self, thing: Carried) {
+    match thing {
+      Part(id, from, to, last) -> self.piece_arrived(id, from, to, last)
+      Hello(space, from, to) -> self.hello_arrived(space, from, to)
+      Control(f) -> match f {
+        ResetStream(id, _, _, _) -> self.reset_arrived(id)
+        _ -> {}
+      }
+    }
+  }
+
+  private var fn hello_arrived(self, space: Int, from: Int, to: Int) {
+    var c = self.crypto_out[space]
+    c.acked(from, to)
+    self.crypto_out[space] = c
+  }
+
+  private var fn hello_lost(self, space: Int, from: Int, to: Int) {
+    var c = self.crypto_out[space]
+    c.missed(from, to)
+    self.crypto_out[space] = c
+  }
+
+  // Finds the packets that must be lost by now.
+  var fn look_for_losses(self, space: Int, now: Int) {
+    var s = self.spaces[space]
+    let late = self.path.late(self.settings.time_threshold)
+    let long = self.patience() * self.settings.collapse_after
+    let found = s.find_lost(now, self.settings.packet_threshold, late, long)
+    self.spaces[space] = s
+    if found.packets.len() == 0 {
+      return
+    }
+
+    self.path.lost(now, found.packets, found.collapsed)
+    for one in found.packets {
+      if one.tries_size {
+        self.path.rest(now, self.settings.mtu_again * 1_000_000, self.largest_packet())
+      } else {
+        self.counters.packets_lost += 1
+        self.counters.bytes_lost += one.size
+        self.log("recovery:packet_lost", "\"header\":\{\"packet_number\":{one.number}\}")
+      }
+      self.content_lost(one, now)
+    }
+  }
+
+  // Sends again what still matters of a packet.
+  var fn content_lost(self, one: Sent, now: Int) {
+    if one.stream >= 0 {
+      self.piece_lost(one.stream, one.from, one.to, one.last)
+    }
+    for thing in one.more {
+      match thing {
+        Part(id, from, to, last) -> self.piece_lost(id, from, to, last)
+        Hello(space, from, to) -> if self.spaces[space].is_open {
+          self.hello_lost(space, from, to)
+        }
+        Control(f) -> self.control_lost(f, now)
+      }
+    }
+  }
+
+  // Says it again, with what is true now.
+  private var fn control_lost(self, f: Frame, _now: Int) {
+    match f {
+      MaxData(_) -> self.controls.push(frames.MaxData(self.in_most))
+      MaxStreams(two_way, _) -> self.controls.push(frames.MaxStreams(two_way, self.let_in[two_way ? 0 : 1]))
+      MaxStreamData(id, _) -> match self.streams[id] {
+        some(s) -> if s.getting != streams.Over and s.got.size < 0 {
+          self.controls.push(frames.MaxStreamData(id, s.let_in))
+        }
+        none -> {}
+      }
+      ResetStream(id, _, _, _) -> if self.streams.has(id) {
+        self.controls.push(f)
+      }
+      StopSending(id, _) -> if self.streams.has(id) {
+        self.controls.push(f)
+      }
+      DataBlocked(at) -> if at == self.out_most {
+        self.controls.push(f)
+      }
+      StreamDataBlocked(id, at) -> match self.streams[id] {
+        some(s) -> if s.most == at and s.sending == streams.Going {
+          self.controls.push(f)
+        }
+        none -> {}
+      }
+      NewConnectionId(_, _, _, _), RetireConnectionId(_), HandshakeDone, NewToken(_), AckFrequency(_, _, _, _) -> self.controls.push(f)
+      _ -> {}
+    }
+  }
+
+  // ================================================================ the clock
+
+  // How long silence lasts before it's the end, in microseconds; 0 for ever.
+  fn idle_time(self) -> Int {
+    let mine = self.settings.idle_timeout
+    let theirs = self.peer.idle
+    let least = mine == 0 ? theirs : theirs == 0 or mine < theirs ? mine : theirs
+    if least == 0 {
+      return FOR_EVER
+    }
+    let long = 3 * self.patience()
+    least * 1_000 > long ? least * 1_000 : long
+  }
+
+  // When to ask again because no answer came, or 0.
+  private fn ask_at(self) -> Int {
+    if not self.path.may(self.path.mtu) {
+      // Nothing may be sent: the other side has to speak first.
+      return 0
+    }
+    var at = 0
+    let wait = self.path.patience()
+    for space in 0..3 {
+      if self.spaces[space].waiting == 0 or (space == 2 and not self.confirmed) {
+        continue
+      }
+      let delay = space == 2 ? self.peer.ack_delay * 1_000 : 0
+      let one = self.spaces[space].last_at + ((wait + delay) << self.timeouts_shift())
+      at = at == 0 or one < at ? one : at
+    }
+
+    // A server that may not send more waits for its client, which has to say something.
+    if at == 0 and not self.is_server and not self.confirmed {
+      at = self.sent_at + (wait << self.timeouts_shift())
+    }
+    at
+  }
+
+  private fn timeouts_shift(self) -> Int {
+    self.timeouts > 12 ? 12 : self.timeouts
+  }
+
+  // The next moment that `wake` has something to do.
+  fn wake_at(self) -> Int {
+    if self.stage == connection.Closing or self.stage == connection.Draining {
+      return self.close_at
+    }
+    if self.stage == connection.Gone {
+      return FOR_EVER
+    }
+    var at = self.idle_at
+    if self.stage == connection.Shaking {
+      at = sooner(at, self.started + self.settings.handshake_timeout * 1_000)
+    }
+    for s in self.spaces {
+      at = sooner(at, s.ack_at)
+      at = sooner(at, s.loss_at)
+    }
+    at = sooner(at, self.ask_at())
+    at = sooner(at, self.send_at)
+    at = sooner(at, self.ways_at())
+    if self.settings.keep_alive > 0 and self.confirmed {
+      at = sooner(at, self.keep_at())
+    }
+    at
+  }
+
+  private fn keep_at(self) -> Int {
+    let since = self.heard_at > self.sent_at ? self.heard_at : self.sent_at
+    since + self.settings.keep_alive * 1_000
+  }
+
+  // It's time for something: `fill` has to be called after it.
+  var fn wake(self, now: Int) {
+    if not self.is_alive() {
+      if self.stage != connection.Gone and now >= self.close_at {
+        self.vanish(self.end ?? End(connection.ClosedHere))
+      }
+      return
+    }
+    if now >= self.idle_at {
+      self.vanish(End(connection.TimedOut))
+      return
+    }
+    if self.stage == connection.Shaking and now >= self.started + self.settings.handshake_timeout * 1_000 {
+      self.vanish(End(connection.HandshakeTimedOut))
+      return
+    }
+
+    self.send_at = 0
+    var any_lost = false
+    for space in 0..3 {
+      let at = self.spaces[space].loss_at
+      if at > 0 and now >= at {
+        self.look_for_losses(space, now)
+        any_lost = true
+      }
+    }
+    let at = self.ask_at()
+    if not any_lost and at > 0 and now >= at {
+      self.ask_again(now)
+    }
+    if self.settings.keep_alive > 0 and self.confirmed and now >= self.keep_at() {
+      self.ping = true
+    }
+    if self.ways_at() > 0 and now >= self.ways_at() {
+      self.check_ways(now)
+    }
+    if self.old_until > 0 and now >= self.old_until {
+      self.old_theirs = none
+      self.old_until = 0
+    }
+    if self.early_until > 0 and now >= self.early_until {
+      self.early = none
+      self.early_until = 0
+    }
+  }
+
+  // No answer for too long: two packets that ask for one, whatever the window says, with
+  // the oldest things that weren't answered.
+  private var fn ask_again(self, now: Int) {
+    self.timeouts += 1
+    if self.timeouts >= 3 {
+      self.path.shrink(now)
+    }
+    var asked = false
+    for space in 0..3 {
+      if self.spaces[space].waiting == 0 or (space == 2 and not self.confirmed) {
+        continue
+      }
+      asked = true
+      self.spaces[space].probes = 2
+      match self.spaces[space].oldest() {
+        some(one) -> self.content_lost(one, now)
+        none -> {}
+      }
+    }
+    if not asked {
+      let space = match self.mine[1] {
+        some(_) -> 1
+        none -> 0
+      }
+      self.spaces[space].probes = 1
+    }
+  }
+}
+
+let FOR_EVER = 0x3FFF_FFFF_FFFF_FFFF
+
+// The earlier of two moments, of which 0 is none.
+fn sooner(a: Int, b: Int) -> Int {
+  b > 0 and b < a ? b : a
+}

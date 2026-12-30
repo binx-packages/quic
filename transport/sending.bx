@@ -1,0 +1,661 @@
+/*
+  transport/sending.bx: what leaves next. Several datagrams of one size go out together,
+  because the system takes them faster that way.
+*/
+
+import protection.keys.{Keys, SEAL}
+import transport.connection.{Connection}
+import transport.outgoing.{Piece}
+import transport.path.{LEAST_MTU}
+import transport.space.{Carried, Sent}
+import transport.streams
+import wire.frames.{Acked}
+import wire.packets.{Kind, long_head, long_size, number_size}
+import wire.reading.{nothing}
+import wire.writing.{Writer, varint_size}
+
+// Bytes that leave together at most, and datagrams.
+let MOST_TOGETHER = 60_000
+let MOST_DATAGRAMS = 40
+
+// So many packets in a row that ask for no answer, and one is asked for.
+let MOST_SILENT = 32
+
+// Datagrams for one address, each `size` bytes but the last.
+type Batch {
+  socket: Int
+  to: Bytes
+  data: Bytes
+  size: Int
+  mark: Int = 0
+}
+
+// What goes into a packet.
+private type Load {
+  w: Writer = Writer()
+  eliciting: Bool = false
+  stream: Int = -1
+  from: Int = 0
+  to: Int = 0
+  last: Bool = false
+  more: List[Carried] = []
+  told: Int = -1
+  // Whether it has to fill its datagram: a question about a way asks about its size too.
+  whole: Bool = false
+}
+
+extend Connection {
+  // The next datagrams to send, or `none` when there's nothing to say now: `wake_at`
+  // tells when to ask again.
+  var fn fill(self, now: Int) -> Batch? {
+    match self.stage {
+      Closing -> return self.farewell()
+      Draining, Gone -> return none
+      _ -> {}
+    }
+    if self.others.len() > 0 {
+      match self.other_ways(now) {
+        some(b) -> return b
+        none -> {}
+      }
+    }
+    if not self.confirmed {
+      return self.first_datagram(now)
+    }
+    self.main_datagrams(now)
+  }
+
+  // ================================================================ after the handshake
+
+  private var fn main_datagrams(self, now: Int) -> Batch? {
+    let k = match self.mine[2] {
+      some(one) -> one
+      none -> return none
+    }
+    if self.path.wants_size(now) and self.path.room() > self.path.mtu {
+      return self.try_size(now, k)
+    }
+
+    self.out = Writer()
+    let size = self.path.allowed()
+    let mark = self.path.mark()
+    let most = MOST_TOGETHER / size < MOST_DATAGRAMS ? MOST_TOGETHER / size : MOST_DATAGRAMS
+    for _ in 0..most {
+      let sent = size < 60 ? 0 : self.main_packet(now, k, size, mark)
+      if sent < size {
+        break
+      }
+    }
+    self.gone(size, mark)
+  }
+
+  // The bytes of `out`, on their way.
+  private var fn gone(self, size: Int, mark: Int) -> Batch? {
+    let total = self.out.len()
+    if total == 0 {
+      return none
+    }
+    self.counters.datagrams_sent += (total + size - 1) / size
+    self.counters.bytes_sent += total
+    self.path.went += total
+    let data = self.out.done()
+    self.out = Writer()
+    Batch(self.path.socket, self.path.to, data, size, mark)
+  }
+
+  // One packet of the third line at the end of `out`. How many bytes it has, 0 for none.
+  private var fn main_packet(self, now: Int, k: Keys, size: Int, mark: Int) -> Int {
+    let id = self.id_for(self.path.id)
+    let number = self.number_for(2)
+    let digits = number_size(number, self.spaces[2].largest_acked)
+    let room = size - 1 - id.len() - digits - SEAL
+
+    let free = self.may_go(now, 2)
+    var load = self.gather(now, 2, room, free)
+    if load.w.len() == 0 {
+      return 0
+    }
+    // A little more, and the next one can leave together with this one.
+    let left = room - load.w.len()
+    if load.whole or (left < 64 and self.ready.len() > 0) {
+      load.w.padding(left)
+    } else if load.w.len() < 4 {
+      load.w.padding(4 - load.w.len())
+    }
+
+    if self.phase_count >= self.key_limit(k) and self.phase_known {
+      self.turn_keys(now, false)
+      return self.seal_main(now, self.mine[2] ?? k, Numbered(number, digits, mark), id, load)
+    }
+    self.seal_main(now, k, Numbered(number, digits, mark), id, load)
+  }
+
+  private fn key_limit(self, k: Keys) -> Int {
+    let own = self.settings.new_keys_after
+    let most = k.suite.most_sealed() / 2
+    own < most ? own : most
+  }
+
+  private var fn seal_main(self, now: Int, k: Keys, n: Numbered, id: Bytes, load: Load) -> Int {
+    var head = Writer()
+    head.byte(0x40 | (self.spin << 5) | (self.phase << 2) | (n.digits - 1) & (self.peer.grease_bit and self.settings.grease and n.number & 7 == 5 ? 0xBF : 0xFF))
+    head.raw(id)
+    head.number(n.number & ((1 << (n.digits * 8)) - 1), n.digits)
+    let before = self.out.len()
+    self.out.seal(k, n.number, n.digits, head.done(), load.w.done())
+    self.phase_count += 1
+    let size = self.out.len() - before
+    self.note_sent(now, 2, n, size, load)
+    size
+  }
+
+  // Whether a packet with data may leave now: the window, the pace and the proof of the
+  // address say so. Those that ask for an answer always may.
+  private var fn may_go(self, now: Int, space: Int) -> Bool {
+    if self.spaces[space].probes > 0 {
+      return true
+    }
+    if self.path.room() < self.path.mtu {
+      return false
+    }
+    let at = self.path.turn(now)
+    if at > now {
+      if self.has_news() {
+        self.send_at = at
+      }
+      return false
+    }
+    true
+  }
+
+  // Whether there's anything to send but answers.
+  private fn has_news(self) -> Bool {
+    self.controls.len() > 0 or self.ready.len() > 0 or self.messages_out.len() > 0 or self.ping
+  }
+
+  // The next number of a line. Now and then one is left out, so that nobody can say that
+  // packets arrived without having seen them.
+  private var fn number_for(self, space: Int) -> Int {
+    let next = self.spaces[space].next
+    if space == 2 and next >= self.skip_next {
+      if self.skip_next > 0 {
+        var s = self.spaces[2]
+        s.skip()
+        self.spaces[2] = s
+      }
+      let wait = next < 128 ? 128 : next > 100_000 ? 100_000 : next
+      let more = self.chance(wait)
+      self.skip_next = next + wait / 2 + more
+    }
+    self.spaces[space].next
+  }
+
+  // Remembers a packet that is leaving.
+  private var fn note_sent(self, now: Int, space: Int, n: Numbered, size: Int, load: Load) {
+    let counted = load.eliciting ? size : 0
+    var one = Sent(
+      at: now,
+      number: n.number,
+      size: counted,
+      eliciting: load.eliciting,
+      path: self.path.number,
+      mark: n.mark,
+      stream: load.stream,
+    )
+    one.from = load.from
+    one.to = load.to
+    one.last = load.last
+    one.more = load.more
+    one.told = load.told
+    if load.eliciting {
+      if self.path.in_flight == 0 {
+        self.path.delivered_at = now
+      }
+      one.delivered = self.path.delivered
+      one.delivered_at = self.path.delivered_at
+      one.idle = self.path.delivered < self.path.idle_until
+      self.path.left(now, size)
+      if self.heard_at >= self.sent_at {
+        // The first one after something came starts the clock again.
+        self.idle_at = now + self.idle_time()
+      }
+      self.sent_at = now
+      self.silent = 0
+    } else {
+      self.silent += 1
+    }
+
+    var s = self.spaces[space]
+    s.left(one)
+    if s.probes > 0 and load.eliciting {
+      s.probes -= 1
+    }
+    self.spaces[space] = s
+    self.counters.packets_sent += 1
+    if self.is_logged() {
+      self.log_sent(space, one, size)
+    }
+  }
+
+  // ================================================================ what goes in
+
+  // Fills a packet of a line with what there is, `room` bytes at most. Without `free` only
+  // answers go.
+  private var fn gather(self, now: Int, space: Int, room: Int, free: Bool) -> Load {
+    var load = Load()
+    let s_unsaid = self.spaces[space].unsaid
+    let s_at = self.spaces[space].ack_at
+    let probe = self.spaces[space].probes > 0
+    let news = free and (probe or (space == 2 and self.has_news()) or self.has_hello(space))
+    if s_at > 0 and (s_at <= now or (s_unsaid > 0 and news)) {
+      let a = self.answer_for(now, space, room)
+      load.w.ack(a)
+      load.told = self.spaces[space].got.highest()
+    }
+    if self.path.answer.len() > 0 and space == 2 and room - load.w.len() >= 9 {
+      load.w.frame(frames.PathResponse(self.path.answer))
+      load.eliciting = true
+      self.path.answer = nothing()
+    }
+    if self.path.challenge.len() > 0 and space == 2 and not self.path.asked and room - load.w.len() >= 9 {
+      load.w.frame(frames.PathChallenge(self.path.challenge))
+      load.eliciting = true
+      self.path.asked = true
+      load.whole = true
+    }
+    if not free {
+      return load
+    }
+
+    load = self.put_hello(load, space, room)
+    if space == 2 {
+      load = self.put_controls(load, room)
+      load = self.put_messages(load, room)
+      load = self.put_streams(load, room)
+    }
+    let quiet = self.silent >= MOST_SILENT and load.w.len() > 0
+    if not load.eliciting and (probe or (space == 2 and self.ping) or quiet) and room > load.w.len() {
+      load.w.byte(frames.PING)
+      load.eliciting = true
+    }
+    if load.eliciting and space == 2 {
+      self.ping = false
+      if not self.has_news() {
+        self.path.idle_until = self.path.delivered + self.path.in_flight + room
+      }
+    }
+    load
+  }
+
+  private fn has_hello(self, space: Int) -> Bool {
+    let c = self.crypto_out[space]
+    c.has_new() or c.lost.spans.len() > 0
+  }
+
+  private var fn answer_for(self, now: Int, space: Int, room: Int) -> Acked {
+    var s = self.spaces[space]
+    let unit = space == 2 ? 8 : 1
+    var a = s.answer(now, unit)
+    self.spaces[space] = s
+    if space < 2 {
+      a.delay = 0
+    }
+    // Each span takes 2 to 16 bytes: the oldest are left out when they don't fit.
+    let most = (room - 60) / 8
+    if a.spans.len() > most {
+      a.spans.truncate(most < 1 ? 1 : most)
+    }
+    a
+  }
+
+  private var fn put_hello(self, before: Load, space: Int, room: Int) -> Load {
+    var load = before
+    if not self.has_hello(space) {
+      return load
+    }
+    var c = self.crypto_out[space]
+    while (c.lost.spans.len() > 0 or c.has_new()) and room - load.w.len() > 32 {
+      var piece = Piece(0, nothing())
+      let most = room - load.w.len() - 12
+      if c.lost.spans.len() > 0 {
+        piece = c.again(most)
+      } else {
+        piece = c.fresh(most)
+      }
+      load.w.frame(frames.Crypto(piece.at, piece.data))
+      load.more.push(space_hello(space, piece))
+      load.eliciting = true
+    }
+    self.crypto_out[space] = c
+    load
+  }
+
+  private var fn put_controls(self, before: Load, room: Int) -> Load {
+    var load = before
+    if self.controls.len() == 0 {
+      return load
+    }
+    var gone = 0
+    while gone < self.controls.len() and room - load.w.len() >= 64 {
+      let f = self.controls[gone]
+      load.w.frame(f)
+      load.more.push(space.Control(f))
+      load.eliciting = true
+      gone += 1
+    }
+    self.controls = self.controls.slice(gone, self.controls.len())
+    load
+  }
+
+  private var fn put_messages(self, before: Load, room: Int) -> Load {
+    var load = before
+    while self.messages_out.len() > 0 {
+      let next = self.messages_out[0]
+      let size = 1 + varint_size(next.len()) + next.len()
+      if size > room - load.w.len() {
+        if load.w.len() < 200 {
+          // It would fit into no packet any more: the line got narrower.
+          self.messages_out.remove_at(0)
+          self.counters.messages_dropped += 1
+          continue
+        }
+        break
+      }
+      self.messages_out.remove_at(0)
+      load.w.frame(frames.Datagram(next))
+      load.eliciting = true
+    }
+    load
+  }
+
+  private var fn put_streams(self, before: Load, room: Int) -> Load {
+    var load = before
+    while self.ready.len() > 0 and room - load.w.len() > 24 {
+      let id = self.ready[0]
+      var s = self.streams[id] ?? streams.Stream(id)
+      let most = room - load.w.len() - 1 - varint_size(id) - varint_size(s.out.next) - 2
+
+      var piece = Piece(0, nothing())
+      if s.out.lost.spans.len() > 0 {
+        piece = s.out.again(most)
+      } else {
+        let by_stream = (s.sending == streams.Cut ? s.keep : s.most) - s.out.next
+        let by_all = self.out_most - self.out_total
+        let let_out = by_stream < by_all ? by_stream : by_all
+        if let_out <= 0 and s.out.has_new() {
+          if by_all <= 0 {
+            // Every stream waits for the same: more room for the whole connection.
+            self.tell_blocked()
+            self.streams[id] = s
+            return load
+          }
+          self.leave_line(s)
+          continue
+        }
+        piece = s.out.fresh(most < let_out ? most : let_out)
+        self.out_total += piece.data.len()
+      }
+
+      let to = piece.at + piece.data.len()
+      let last = s.ending and s.sending == streams.Going and to == s.out.end
+      if last {
+        s.ended = true
+      }
+      load.w.stream(id, piece.at, piece.data.len(), last)
+      load.w.raw(piece.data)
+      load.eliciting = true
+      if load.stream < 0 {
+        load.stream = id
+        load.from = piece.at
+        load.to = to
+        load.last = last
+      } else {
+        load.more.push(space.Part(id, piece.at, to, last))
+      }
+      self.next_in_line(s)
+    }
+    load
+  }
+
+  // After a piece of a stream: it goes behind the others, stays in front, or leaves.
+  private var fn next_in_line(self, stream: streams.Stream) {
+    var s = stream
+    if not self.has_work(s) {
+      self.leave_line(s)
+      return
+    }
+    self.streams[s.id] = s
+    if s.takes_turns and self.ready.len() > 1 and self.urgency_of(self.ready[1]) == s.urgency {
+      self.ready.remove_at(0)
+      self.enqueue(s)
+    }
+  }
+
+  // Out of the line, and in again as soon as there's something to do.
+  private var fn leave_line(self, stream: streams.Stream) {
+    var s = stream
+    self.ready.remove_at(0)
+    s.queued = false
+    self.queue(s)
+  }
+
+  private var fn tell_blocked(self) {
+    if self.out_told != self.out_most {
+      self.out_told = self.out_most
+      self.controls.push(frames.DataBlocked(self.out_most))
+    }
+  }
+
+  // ================================================================ sizes
+
+  // A packet of a new size, that does nothing else.
+  private var fn try_size(self, now: Int, k: Keys) -> Batch? {
+    let size = self.path.size_to_try()
+    let number = self.number_for(2)
+    let id = self.id_for(self.path.id)
+    let digits = number_size(number, self.spaces[2].largest_acked)
+    var load = Load(eliciting: true)
+    load.w.byte(frames.PING)
+    load.w.padding(size - 1 - id.len() - digits - SEAL - 1)
+    self.out = Writer()
+    let sent = self.seal_main(now, k, Numbered(number, digits, 0, true), id, load)
+    self.path.search.number = number
+    self.gone(sent, 0)
+  }
+
+  // ================================================================ the handshake
+
+  // One datagram with a packet of each line that has something to say.
+  private var fn first_datagram(self, now: Int) -> Batch? {
+    let allowed = self.path.allowed()
+    if allowed < 200 {
+      return none
+    }
+    self.out = Writer()
+    let mark = self.path.mark()
+
+    var packets_: List[Waiting] = []
+    var used = 0
+    for space in 0..3 {
+      let k = match self.keys_for(space) {
+        some(one) -> one
+        none -> continue
+      }
+      let kind = self.kind_for(space)
+      let number = self.number_for(space)
+      let digits = number_size(number, self.spaces[space].largest_acked)
+      let around = self.around(kind, digits)
+      let room = allowed - used - around
+      if room < 64 {
+        break
+      }
+      let free = self.may_go(now, space)
+      let load = self.gather(now, space, room, free)
+      if load.w.len() > 0 {
+        packets_.push(Waiting(kind, space, k, Numbered(number, digits, mark), load))
+        used += around + load.w.len()
+      }
+    }
+    if packets_.len() == 0 {
+      return none
+    }
+
+    // The first packets are large, so that who sends them can't have a small question
+    // answered by a large answer, and to see that the line carries them (14.1).
+    let large = packets_[0].space == 0 and (not self.is_server or packets_[0].load.eliciting)
+    let last = packets_.len() - 1
+    if large and used < LEAST_MTU and allowed >= LEAST_MTU {
+      var one = packets_[last]
+      one.load.w.padding(LEAST_MTU - used)
+      packets_[last] = one
+    }
+    for one in packets_ {
+      var load = one.load
+      if load.w.len() < 4 {
+        load.w.padding(4 - load.w.len())
+      }
+      let before = self.out.len()
+      let packet = self.wrap_as(one.kind, one.n, one.k, load.w.done())
+      self.out.raw(packet)
+      self.note_sent(now, one.space, one.n, self.out.len() - before, load)
+      if one.space == 1 and not self.is_server {
+        // The server has this client's Initial packets for sure.
+        self.drop_space(0)
+      }
+    }
+    self.gone(self.out.len(), mark)
+  }
+
+  private fn keys_for(self, space: Int) -> Keys? {
+    match self.mine[space] {
+      some(k) -> k
+      none -> space == 2 and not self.is_server ? self.early : none
+    }
+  }
+
+  private fn kind_for(self, space: Int) -> Kind {
+    if space == 0 {
+      return packets.Initial
+    }
+    if space == 1 {
+      return packets.Handshake
+    }
+    match self.mine[2] {
+      some(_) -> packets.OneRtt
+      none -> packets.EarlyData
+    }
+  }
+
+  // The bytes of a packet that aren't its frames.
+  private fn around(self, kind: Kind, digits: Int) -> Int {
+    let to = self.id_for(self.path.id)
+    if kind == packets.OneRtt {
+      return 1 + to.len() + digits + SEAL
+    }
+    long_size(kind, to, self.my_ids[0].id, self.token, digits) + SEAL
+  }
+
+  // A whole packet around `plain`, with the next number of its line.
+  var fn wrap(self, kind: Kind, space: Int, k: Keys, plain: Bytes) -> Bytes {
+    let number = self.spaces[space].next
+    self.spaces[space].next = number + 1
+    self.wrap_as(kind, Numbered(number, 4, 0), k, plain)
+  }
+
+  private fn wrap_as(self, kind: Kind, n: Numbered, k: Keys, plain: Bytes) -> Bytes {
+    let to = self.id_for(self.path.id)
+    var head = Writer()
+    if kind == packets.OneRtt {
+      head.byte(0x40 | (self.phase << 2) | (n.digits - 1))
+      head.raw(to)
+      head.number(n.number & ((1 << (n.digits * 8)) - 1), n.digits)
+    } else {
+      head = long_head(kind, self.version, to, self.my_ids[0].id, self.token, n.number, n.digits, n.digits + plain.len() + SEAL)
+    }
+    var w = Writer()
+    w.seal(k, n.number, n.digits, head.done(), plain)
+    w.done()
+  }
+
+  // ================================================================ other ways, and the end
+
+  // Questions and answers for the ways that aren't in use: a datagram each.
+  private var fn other_ways(self, now: Int) -> Batch? {
+    let k = match self.mine[2] {
+      some(one) -> one
+      none -> return none
+    }
+    for i, one in self.others {
+      var way = one
+      let asks = way.challenge.len() > 0 and not way.asked
+      let size = way.allowed() < LEAST_MTU ? way.allowed() : LEAST_MTU
+      if (not asks and way.answer.len() == 0) or size < 60 {
+        continue
+      }
+      var load = Load(eliciting: true)
+      if way.answer.len() > 0 {
+        load.w.frame(frames.PathResponse(way.answer))
+      }
+      if asks {
+        load.w.frame(frames.PathChallenge(way.challenge))
+      }
+      way.answer = nothing()
+      way.asked = true
+      way.went += size
+      self.others[i] = way
+
+      // It leaves as if it were on that way, and its loss says nothing about the usual one.
+      let usual = self.path
+      self.path = way
+      let number = self.number_for(2)
+      let id = self.id_for(way.id)
+      let digits = number_size(number, self.spaces[2].largest_acked)
+      load.w.padding(size - 1 - id.len() - digits - SEAL - load.w.len())
+      self.out = Writer()
+      let sent = self.seal_main(now, k, Numbered(number, digits, 0), id, load)
+      let batch = self.gone(sent, 0)
+      self.path = usual
+      return batch
+    }
+    none
+  }
+
+  // The goodbye: a datagram or two, once for now.
+  private var fn farewell(self) -> Batch? {
+    if self.goodbye_at >= self.goodbye.len() {
+      return none
+    }
+    let data = self.goodbye[self.goodbye_at]
+    self.goodbye_at += 1
+    Batch(self.path.socket, self.path.to, data, data.len())
+  }
+
+  // Something still comes: it's said again, less and less often.
+  var fn goodbye_again(self) {
+    self.goodbyes += 1
+    if self.goodbyes & (self.goodbyes - 1) == 0 {
+      self.goodbye_at = 0
+    }
+  }
+}
+
+private fn space_hello(line: Int, p: Piece) -> Carried {
+  space.Hello(line, p.at, p.at + p.data.len())
+}
+
+// The number of a packet, in how many bytes it's written, and the packet's mark.
+private type Numbered {
+  number: Int
+  digits: Int
+  mark: Int
+  tries_size: Bool = false
+}
+
+// A packet of the handshake that isn't sealed yet.
+private type Waiting {
+  kind: Kind
+  space: Int
+  k: Keys
+  n: Numbered
+  load: Load
+}

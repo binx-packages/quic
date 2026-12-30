@@ -1,0 +1,119 @@
+/*
+  transport/ranges.bx: a set of numbers kept as spans: the packets that arrived, the bytes
+  of a stream that did.
+*/
+
+import wire.frames.{Span}
+
+type Ranges {
+  // The lowest first; they never touch each other.
+  spans: List[Span] = []
+
+  fn is_empty(self) -> Bool {
+    self.spans.len() == 0
+  }
+
+  // The highest number, or -1.
+  fn highest(self) -> Int {
+    self.spans.len() == 0 ? -1 : self.spans[self.spans.len() - 1].to - 1
+  }
+
+  // The place of the first span that ends after `n`.
+  private fn place(self, n: Int) -> Int {
+    var low = 0
+    var high = self.spans.len()
+    while low < high {
+      let middle = (low + high) / 2
+      if self.spans[middle].to <= n {
+        low = middle + 1
+      } else {
+        high = middle
+      }
+    }
+    low
+  }
+
+  fn contains(self, n: Int) -> Bool {
+    let i = self.place(n)
+    i < self.spans.len() and self.spans[i].from <= n
+  }
+
+  // Adds the numbers from `from` up to, not including, `to`.
+  var fn add(self, from: Int, to: Int) {
+    if from >= to {
+      return
+    }
+
+    // Nearly always the next ones.
+    let last = self.spans.len() - 1
+    if last < 0 or from > self.spans[last].to {
+      self.spans.push(Span(from, to))
+      return
+    }
+    if from == self.spans[last].to {
+      self.spans[last].to = to
+      return
+    }
+
+    // One that touches from below counts as well.
+    var i = self.place(from - 1)
+    var low = from
+    var high = to
+    while i < self.spans.len() and self.spans[i].from <= high {
+      let one = self.spans[i]
+      low = one.from < low ? one.from : low
+      high = one.to > high ? one.to : high
+      self.spans.remove_at(i)
+    }
+    self.spans.insert(i, Span(low, high))
+  }
+
+  // Forgets every number below `n`.
+  var fn drop_below(self, n: Int) {
+    while self.spans.len() > 0 and self.spans[0].from < n {
+      if self.spans[0].to > n {
+        self.spans[0].from = n
+        return
+      }
+      self.spans.remove_at(0)
+    }
+  }
+
+  // Takes out the lowest numbers, at most `most` of them.
+  var fn take(self, most: Int) -> Span? {
+    if self.spans.len() == 0 {
+      return none
+    }
+    let one = self.spans[0]
+    if one.len() <= most {
+      self.spans.remove_at(0)
+      return one
+    }
+    self.spans[0].from = one.from + most
+    Span(one.from, one.from + most)
+  }
+
+  // Takes out all of `from` up to `to`.
+  var fn remove(self, from: Int, to: Int) {
+    var i = self.place(from)
+    while i < self.spans.len() and self.spans[i].from < to {
+      let one = self.spans[i]
+      self.spans.remove_at(i)
+      if one.from < from {
+        self.spans.insert(i, Span(one.from, from))
+        i += 1
+      }
+      if one.to > to {
+        self.spans.insert(i, Span(to, one.to))
+        return
+      }
+    }
+  }
+
+  // Keeps only the highest `most` spans.
+  var fn limit(self, most: Int) {
+    while self.spans.len() > most {
+      self.spans.remove_at(0)
+    }
+  }
+}

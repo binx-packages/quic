@@ -1,0 +1,405 @@
+/*
+  transport/connection.bx: one connection, without any network or clock: it's given what
+  arrived and what time it is, and gives what has to be sent and when to wake it.
+
+    c.receive(now, socket, from, datagram, mark)
+    while true { match c.fill(now) { some(batch) -> ...  none -> break } }
+    c.wake_at()     then, at that moment,    c.wake(now)
+    c.take()        what happened
+
+  Its parts are in the files beside this one: `receiving`, `sending`, `recovery`,
+  `streams`, `ids`, `ways` and `closing`. Times are in microseconds.
+*/
+
+import protection.keys.{Keys, first_keys}
+import tls.handshake
+import tls.tickets.{Remembered}
+import transport.closing
+import transport.ids.{MyId, TheirId}
+import transport.incoming.{Incoming}
+import transport.outgoing.{Outgoing}
+import transport.path.{Path}
+import transport.qlog
+import transport.receiving
+import transport.recovery
+import transport.sending
+import transport.settings.{Settings}
+import transport.space.{Space}
+import transport.streams.{Stream}
+import transport.ways
+import wire.frames.{Frame}
+import wire.packets.{Version}
+import wire.parameters.{Parameters, Preferred, numbers, parameters}
+import wire.writing.{Writer}
+
+enum Stage {
+  // The handshake isn't over: a client can already send early data.
+  Shaking
+  Open
+  // This side said goodbye, and says it again to whoever still talks to it.
+  Closing
+  // The other side did: silence.
+  Draining
+  Gone
+}
+
+enum Cause {
+  // `close` was called here, or something was wrong with what the other side said.
+  ClosedHere = "closed here"
+  ClosedThere = "closed by the other side"
+  TimedOut = "nothing arrived for too long"
+  HandshakeTimedOut = "the handshake took too long"
+  // The other side has forgotten the connection: it was started again, for example.
+  Forgotten = "forgotten by the other side"
+  NoVersion = "no version in common"
+}
+
+// How a connection ended.
+type End {
+  cause: Cause
+  // Whether `code` is the program's own, or one of QUIC's.
+  by_app: Bool = false
+  code: Int = 0
+  why: String = ""
+}
+
+// What happened.
+enum Event {
+  // The handshake is over, and the other side is who it says.
+  Ready
+  // Early data was refused: it was sent again as normal data.
+  EarlyRefused
+  // The other side opened a stream.
+  Came(id: Int)
+  // What somebody waited for: something to read, room to write, a stream to open.
+  Readable(id: Int)
+  Writable(id: Int)
+  Room
+  // The other side doesn't want what is written, or a stream was cut.
+  Stopped(id: Int, code: Int)
+  // Everything of a stream arrived, or it's over in another way.
+  Closed(id: Int)
+  Message
+  // For the next connection.
+  Learned(what: Remembered)
+  Token(token: Bytes)
+  // An id that packets for this connection may carry now, and one that they don't.
+  NewId(id: Bytes)
+  OldId(id: Bytes)
+  // The other side goes on from another address.
+  Moved(to: Bytes)
+  // Whether a way that was tried works.
+  Tried(number: Int, works: Bool)
+  Ended(how: End)
+}
+
+// What was counted since the beginning.
+type Counters {
+  packets_sent: Int = 0
+  packets_received: Int = 0
+  packets_lost: Int = 0
+  bytes_sent: Int = 0
+  bytes_received: Int = 0
+  bytes_lost: Int = 0
+  datagrams_sent: Int = 0
+  datagrams_received: Int = 0
+  // Packets that couldn't be opened, that came twice, or that made no sense.
+  dropped: Int = 0
+  key_updates: Int = 0
+  // Messages that nobody read or that weren't sent in time.
+  messages_dropped: Int = 0
+}
+
+// A packet that came before its keys.
+type Kept {
+  data: Bytes
+  mark: Int
+}
+
+type Connection {
+  settings: Settings
+  is_server: Bool
+  version: Version
+  stage: Stage = Shaking
+  tls: handshake.Tls
+  events: List[Event] = []
+  counters: Counters = Counters()
+
+  // ---- the three lines of numbers
+  spaces: List[Space]
+  crypto_out: List[Outgoing]
+  crypto_in: List[Incoming]
+  #[Sensitive]
+  mine: List[Keys?]
+  #[Sensitive]
+  theirs: List[Keys?]
+  // For early data: a client's to send with, a server's to open.
+  #[Sensitive]
+  early: Keys? = none
+  early_until: Int = 0
+  kept: List[Kept] = []
+
+  // ---- the keys of the third one, which change
+  #[Sensitive]
+  next_theirs: Keys? = none
+  #[Sensitive]
+  old_theirs: Keys? = none
+  old_until: Int = 0
+  phase: Int = 0
+  // The first numbers sent and got with these keys, how many were sent, and whether one
+  // of them was answered.
+  phase_sent: Int = 0
+  phase_got: Int = 0x3FFF_FFFF_FFFF_FFFF
+  phase_count: Int = 0
+  phase_known: Bool = false
+  forged: Int = 0
+
+  // ---- both sides' ids
+  original: Bytes
+  retry_source: Bytes? = none
+  my_ids: List[MyId]
+  my_next: Int = 1
+  make_id: fn() -> MyId
+  their_ids: List[TheirId]
+  their_retired: Int = 0
+  // A client's answer to a Retry, or what proves its address.
+  token: Bytes = "".to_bytes()
+  token_from_retry: Bool = false
+  // Whether the server's own id is known.
+  heard_id: Bool = false
+  // The versions that a server named which doesn't speak this one.
+  other_versions: List[Int] = []
+
+  // ---- ways
+  path: Path
+  others: List[Path] = []
+  next_path: Int = 1
+  // The way to the address that the server prefers, or -1.
+  preferred_way: Int = -1
+
+  // ---- the other side
+  peer: Parameters = Parameters()
+  // The same as it was written, for the next time.
+  peer_said: Bytes = "".to_bytes()
+  heard: Bool = false
+  early_taken: Bool = false
+  // Whether both sides know that the handshake is over.
+  confirmed: Bool = false
+
+  // ---- streams
+  streams: Map[Int, Stream] = {}
+  // Those that have something to send, the most urgent first.
+  ready: List[Int] = []
+  // How many were opened by each side, two-way and one-way, and how many may be.
+  opened: List[Int] = [0, 0]
+  allowed: List[Int] = [0, 0]
+  came: List[Int] = [0, 0]
+  let_in: List[Int]
+  wants_room: Bool = false
+
+  // ---- how much may be sent and taken, over all streams
+  out_total: Int = 0
+  out_most: Int = 0
+  out_told: Int = -1
+  in_total: Int = 0
+  in_read: Int = 0
+  in_most: Int
+  in_window: Int
+  in_told_at: Int = 0
+
+  // ---- what else has to be sent
+  controls: List[Frame] = []
+  messages_out: List[Bytes] = []
+  messages_in: List[Bytes] = []
+  ping: Bool = false
+  // Packets in a row that asked for no answer.
+  silent: Int = 0
+  out: Writer = Writer()
+
+  // ---- how often the other side wants answers (the ACK frequency extension)
+  ack_every: Int
+  ack_delay: Int
+  ack_reordered: Int = 1
+  ack_asked: Int = -1
+
+  // ---- moments
+  started: Int
+  heard_at: Int
+  idle_at: Int
+  timeouts: Int = 0
+  sent_at: Int = 0
+  send_at: Int = 0
+  close_at: Int = 0
+  // The last goodbye, and when it's said again.
+  goodbye: List[Bytes] = []
+  goodbye_at: Int = 0
+  goodbyes: Int = 0
+  end: End? = none
+  // The bit that turns once in each round trip, and what it was last seen as.
+  spin: Int = 0
+  // Luck that is cheap: for what only has to be uneven.
+  luck: Int
+  skip_next: Int = 0
+
+  // Everything that happened since the last time.
+  var fn take(self) -> List[Event] {
+    let all = self.events
+    self.events = []
+    all
+  }
+
+  // A number that is hard to guess from outside, below `most`.
+  var fn chance(self, most: Int) -> Int {
+    self.luck = (self.luck * 6_364_136_223 + 1_442_695_041) & 0x3FFF_FFFF_FFFF
+    (self.luck >> 16) % most
+  }
+
+  fn is_alive(self) -> Bool {
+    self.stage == Shaking or self.stage == Open
+  }
+
+  // Whether data can be sent already, in packets of the handshake or after it.
+  fn can_send(self) -> Bool {
+    match self.mine[2] {
+      some(_) -> true
+      none -> not self.is_server and match self.early {
+        some(_) -> true
+        none -> false
+      }
+    }
+  }
+}
+
+// What a connection begins with.
+type Start {
+  settings: Settings
+  tls: handshake.Settings
+  is_server: Bool
+  version: Version
+  socket: Int
+  to: Bytes
+  // Whether the other side is known to be at this address.
+  proven: Bool
+  // The id that the client chose for the server, or the one of the Retry after it, and
+  // the one that it chose at first.
+  first: Bytes
+  original: Bytes
+  retry_source: Bytes? = none
+  // The other side's own id: a client doesn't know it yet.
+  theirs: Bytes
+  token: Bytes = "".to_bytes()
+  // Makes ids for this side.
+  make_id: fn() -> MyId
+  // Another address for clients to go to, for the id given.
+  preferred: (fn(MyId) -> Preferred)? = none
+  luck: Int
+}
+
+// What this side says about itself.
+private fn my_parameters(s: Start, mine: MyId, other: MyId?) -> Parameters {
+  let t = s.settings
+  var p = Parameters(
+    idle: t.idle_timeout,
+    max_data: t.window,
+    max_bidi_local: t.stream_window,
+    max_bidi_remote: t.stream_window,
+    max_uni: t.stream_window,
+    streams_bidi: t.max_streams,
+    streams_uni: t.max_one_way_streams,
+    ack_delay: t.ack_delay,
+    no_migration: not t.migration,
+    ids: t.max_ids,
+    datagram: t.datagrams ? 65_535 : 0,
+    grease_bit: t.grease,
+    reset_at: true,
+    least_ack_delay: 1_000,
+    source: mine.id,
+    version: s.version.number(),
+    versions: numbers([packets.Version1, packets.Version2]),
+  )
+  if s.is_server {
+    p.original = s.original
+    p.retry_source = s.retry_source
+    p.reset_token = mine.token
+    match s.preferred {
+      some(f) -> match other {
+        some(id) -> p.preferred = f(id)
+        none -> {}
+      }
+      none -> {}
+    }
+  }
+  p
+}
+
+// A connection at its beginning. A client's can be asked at once for what to send.
+fn connection(s: Start, now: Int) -> Connection! {
+  let t = s.settings
+  let make = s.make_id
+  let mine = make()
+  var ids = [mine]
+  var other: MyId? = none
+  match s.preferred {
+    some(_) -> {
+      var one = make()
+      one.number = 1
+      ids.push(one)
+      other = one
+    }
+    none -> {}
+  }
+
+  let pair = first_keys(s.version, s.first)
+  let empty: Keys? = none
+  let out: Keys? = s.is_server ? pair.server : pair.client
+  let in_: Keys? = s.is_server ? pair.client : pair.server
+  let said = my_parameters(s, mine, other).encode(s.luck)
+  var c = Connection(
+    settings: t,
+    is_server: s.is_server,
+    version: s.version,
+    tls: handshake.new(s.tls, s.is_server, said, now / 1_000),
+    spaces: [Space(), Space(), Space()],
+    crypto_out: [Outgoing(), Outgoing(), Outgoing()],
+    crypto_in: [Incoming(), Incoming(), Incoming()],
+    mine: [out, empty, empty],
+    theirs: [in_, empty, empty],
+    original: s.original,
+    retry_source: s.retry_source,
+    my_ids: ids,
+    my_next: ids.len(),
+    make_id: s.make_id,
+    their_ids: [TheirId(number: 0, id: s.theirs, path: 0)],
+    token: s.token,
+    path: path.path(0, s.socket, s.to, s.proven, t, 65_527),
+    let_in: [t.max_streams, t.max_one_way_streams],
+    in_most: t.window,
+    in_window: t.window,
+    ack_every: t.ack_every,
+    ack_delay: t.ack_delay * 1_000,
+    started: now,
+    heard_at: now,
+    idle_at: now + t.idle_timeout * 1_000,
+    sent_at: now,
+    luck: s.luck,
+  )
+  for one in ids {
+    c.events.push(NewId(one.id))
+  }
+  c.idle_at = now + c.idle_time()
+  if s.is_server {
+    return c
+  }
+
+  // What the server said the last time holds for early data.
+  match s.tls.known {
+    some(k) -> if s.tls.early and k.early {
+      c.peer = parameters(k.parameters, false)?
+      c.use_limits()
+    }
+    none -> {}
+  }
+  c.tls.begin()?
+  c.steps(now)?
+  c
+}

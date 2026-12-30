@@ -1,0 +1,105 @@
+/*
+  transport/closing.bx: how a connection ends (RFC 9000, 10): with a goodbye, by silence,
+  or because the other side has forgotten it.
+*/
+
+import transport.connection.{Connection, End}
+import wire.codes.{APPLICATION_ERROR, INTERNAL_ERROR, NO_ERROR, code_of}
+import wire.frames
+import wire.packets
+import wire.writing.{Writer}
+
+extend Connection {
+  // Ends the connection. `by_app` says whether the code is the program's own.
+  var fn close(self, now: Int, code: Int, why: String, by_app: Bool) {
+    if not self.is_alive() {
+      return
+    }
+    self.goodbye = self.say_goodbye(code, why, by_app)
+    self.goodbye_at = 0
+    self.stage = connection.Closing
+    self.over(now, End(connection.ClosedHere, by_app, code, why))
+  }
+
+  // What the other side sent can't be: it's told why.
+  var fn fail(self, now: Int, e: Error) {
+    let code = code_of(e)
+    self.close(now, code == NO_ERROR ? INTERNAL_ERROR : code, e.message, false)
+  }
+
+  // Remembers how it ended, and stays a while for what is still on its way.
+  private var fn over(self, now: Int, how: End) {
+    self.close_at = now + 3 * self.patience()
+    self.finish(how)
+  }
+
+  private var fn finish(self, how: End) {
+    self.end = how
+    self.events.push(connection.Ended(how))
+    self.streams = {}
+    self.ready = []
+    self.controls = []
+    self.messages_out = []
+    self.kept = []
+    self.log_end(how)
+  }
+
+  // The other side said goodbye.
+  var fn told_goodbye(self, now: Int, by_app: Bool, code: Int, why: String) {
+    if self.is_alive() {
+      self.stage = connection.Draining
+      self.over(now, End(connection.ClosedThere, by_app, code, why))
+    } else {
+      self.stage = connection.Draining
+    }
+  }
+
+  // Nothing more to say, and nobody to say it to.
+  var fn vanish(self, how: End) {
+    if self.is_alive() {
+      self.finish(how)
+    }
+    self.stage = connection.Gone
+    for one in self.my_ids {
+      self.events.push(connection.OldId(one.id))
+    }
+    self.my_ids = []
+  }
+
+  // The goodbye in every kind of packet that the other side may be able to read.
+  private var fn say_goodbye(self, code: Int, why: String, by_app: Bool) -> List[Bytes] {
+    var text = why.to_bytes()
+    if text.len() > 200 {
+      text = text.slice(0, 200)
+    }
+    var out: List[Bytes] = []
+    var all = Writer()
+    for space in 0..3 {
+      let k = match self.mine[space] {
+        some(one) -> one
+        none -> continue
+      }
+      var w = Writer()
+      if space < 2 and by_app {
+        // Whoever watches may read these: they don't say what the program meant.
+        w.frame(frames.ConnectionClose(false, APPLICATION_ERROR, "".to_bytes()))
+      } else {
+        w.frame(frames.ConnectionClose(by_app, code, text))
+      }
+      if space == 0 {
+        w.padding(1_100 - w.len())
+      }
+      let kind = space == 0 ? packets.Initial : space == 1 ? packets.Handshake : packets.OneRtt
+      let packet = self.wrap(kind, space, k, w.done())
+      if space == 0 {
+        out.push(packet)
+      } else {
+        all.raw(packet)
+      }
+    }
+    if all.len() > 0 {
+      out.push(all.done())
+    }
+    out
+  }
+}

@@ -1,0 +1,153 @@
+/*
+  transport/outgoing.bx: bytes on their way to the other side: written by the program, sent
+  once or again, and kept until they are known to have arrived.
+*/
+
+import transport.ranges.{Ranges}
+import wire.frames.{Span}
+import wire.reading.{nothing}
+
+// Small writes are put together until they are this many bytes.
+let SMALL = 4_096
+
+// A piece of a stream.
+type Piece {
+  at: Int
+  data: Bytes
+}
+
+type Outgoing {
+  // What isn't known to have arrived whole: the first is `chunks[head]`, which begins at
+  // `start`. Those before it are done with, and go away together.
+  private chunks: List[Bytes] = []
+  private head: Int = 0
+  start: Int = 0
+  // The chunk that is being sent, and where it begins.
+  private cursor: Int = 0
+  private cursor_at: Int = 0
+  // Everything before `next` was sent at least once; `end` is all that was written.
+  next: Int = 0
+  end: Int = 0
+
+  // Everything before `acked_to` arrived, and these pieces after it.
+  acked_to: Int = 0
+  private arrived: Ranges = Ranges()
+  // What has to be sent again.
+  lost: Ranges = Ranges()
+
+  var fn write(self, data: Bytes) {
+    if data.len() == 0 {
+      return
+    }
+    let last = self.chunks.len() - 1
+    let untouched = last > self.cursor or (last == self.cursor and self.next <= self.cursor_at)
+    if untouched and self.chunks[last].len() + data.len() <= SMALL {
+      self.chunks[last] = self.chunks[last] + data
+    } else {
+      self.chunks.push(data)
+    }
+    self.end += data.len()
+  }
+
+  // Bytes that were written and aren't known to have arrived.
+  fn held(self) -> Int {
+    self.end - self.acked_to
+  }
+
+  fn has_new(self) -> Bool {
+    self.next < self.end
+  }
+
+  // New bytes to send, at most `most`: they count as sent. Never more than the rest of
+  // one chunk, so that nothing has to be joined.
+  var fn fresh(self, most: Int) -> Piece {
+    let at = self.next
+    if at >= self.end or most <= 0 {
+      return Piece(at, nothing())
+    }
+    if at >= self.cursor_at + self.chunks[self.cursor].len() {
+      self.cursor_at += self.chunks[self.cursor].len()
+      self.cursor += 1
+    }
+    let chunk = self.chunks[self.cursor]
+    let from = at - self.cursor_at
+    let to = from + most > chunk.len() ? chunk.len() : from + most
+    self.next += to - from
+    Piece(at, from == 0 and to == chunk.len() ? chunk : chunk.slice(from, to))
+  }
+
+  // Bytes to send again, at most `most`.
+  var fn again(self, most: Int) -> Piece {
+    let one = self.lost.take(most) ?? Span(0, 0)
+    var place = self.start
+    var i = self.head
+    while i < self.chunks.len() {
+      let size = self.chunks[i].len()
+      if one.from < place + size {
+        let to = one.to > place + size ? place + size : one.to
+        self.lost.add(to, one.to)
+        return Piece(one.from, self.chunks[i].slice(one.from - place, to - place))
+      }
+      place += size
+      i += 1
+    }
+    Piece(one.from, nothing())
+  }
+
+  // These bytes didn't arrive. What did meanwhile isn't sent again.
+  var fn missed(self, from: Int, to: Int) {
+    self.lost.add(from < self.acked_to ? self.acked_to : from, to)
+    for s in self.arrived.spans {
+      self.lost.remove(s.from, s.to)
+    }
+  }
+
+  // Everything that was sent goes again: a Retry, or early data that was refused.
+  var fn restart(self) {
+    self.lost = Ranges()
+    self.next = 0
+    self.cursor = 0
+    self.cursor_at = 0
+  }
+
+  // These bytes arrived.
+  var fn acked(self, from: Int, to: Int) {
+    if self.lost.spans.len() > 0 {
+      self.lost.remove(from, to)
+    }
+    if from > self.acked_to {
+      self.arrived.add(from, to)
+      return
+    }
+    if to <= self.acked_to {
+      return
+    }
+    self.acked_to = to
+    while self.arrived.spans.len() > 0 and self.arrived.spans[0].from <= self.acked_to {
+      let one = self.arrived.spans[0]
+      self.acked_to = one.to > self.acked_to ? one.to : self.acked_to
+      self.arrived.spans.remove_at(0)
+    }
+
+    // The chunks that arrived whole can go.
+    while self.head < self.chunks.len() and self.start + self.chunks[self.head].len() <= self.acked_to {
+      self.start += self.chunks[self.head].len()
+      self.chunks[self.head] = nothing()
+      self.head += 1
+      if self.cursor < self.head and self.head < self.chunks.len() {
+        self.cursor = self.head
+        self.cursor_at = self.start
+      }
+    }
+    if self.head == self.chunks.len() {
+      self.chunks = []
+      self.head = 0
+      self.cursor = 0
+      self.cursor_at = self.start
+    } else if self.head > 64 and self.head * 2 > self.chunks.len() {
+      self.chunks = self.chunks.slice(self.head, self.chunks.len())
+      self.cursor -= self.head
+      self.head = 0
+    }
+  }
+}

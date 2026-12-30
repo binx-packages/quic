@@ -1,0 +1,275 @@
+/*
+  transport/space.bx: one line of packet numbers. QUIC has three, one for each step of the
+  handshake and one for everything after it: what was sent on each, and what came.
+
+  Times are in microseconds.
+*/
+
+import transport.ranges.{Ranges}
+import wire.codes.{PROTOCOL_VIOLATION, broken}
+import wire.frames.{Acked, Frame, Span}
+
+// Packets that arrived with so many gaps between them aren't all told: the oldest are
+// forgotten, and what is older than them counts as a copy.
+let MOST_GAPS = 64
+
+// What a packet carried, to send it again, or to let go of it.
+enum Carried {
+  Part(id: Int, from: Int, to: Int, last: Bool)
+  Hello(space: Int, from: Int, to: Int)
+  Control(frame: Frame)
+}
+
+// The states of a sent packet that has no time any more.
+let ARRIVED = -1
+let LOST = -2
+
+type Sent {
+  // When, or one of the states above.
+  at: Int
+  number: Int
+  size: Int
+  eliciting: Bool
+  // On which path, by its number, and with which mark of the network.
+  path: Int
+  mark: Int = 0
+  // How much had arrived until then, and when: for measuring the rate.
+  delivered: Int = 0
+  delivered_at: Int = 0
+  idle: Bool = false
+  // The bytes of a stream in it: most packets carry just that.
+  stream: Int = -1
+  from: Int = 0
+  to: Int = 0
+  last: Bool = false
+  more: List[Carried] = []
+  // The highest packet that an ACK in it was about, or -1.
+  told: Int = -1
+  // Whether it only tried a size.
+  tries_size: Bool = false
+}
+
+// What became of packets.
+type Outcome {
+  packets: List[Sent] = []
+  // Whether they are so many in a row that the line has to be thought of as closed.
+  collapsed: Bool = false
+}
+
+type Space {
+  // ---- what was sent
+  next: Int = 0
+  private sent: List[Sent] = []
+  // The number of `sent[0]`, and the first that is still waited for.
+  private base: Int = 0
+  private head: Int = 0
+  largest_acked: Int = -1
+  // How many wait for an answer that want one, and when the last of them left.
+  waiting: Int = 0
+  last_at: Int = 0
+  // When the next one counts as lost, or 0.
+  loss_at: Int = 0
+  // A number that was left out on purpose: who says that it arrived is lying.
+  private skipped: Int = -1
+  // Packets to send without looking at the window, to get an answer.
+  probes: Int = 0
+  // Its keys are there, or will be.
+  is_open: Bool = true
+
+  // ---- what came
+  got: Ranges = Ranges()
+  // Everything below it counts as a copy.
+  floor: Int = 0
+  largest_at: Int = 0
+  // How many came since the last ACK that want one, and until when it has to leave (0:
+  // nothing to say).
+  unsaid: Int = 0
+  ack_at: Int = 0
+  marks: List[Int] = [0, 0, 0, 0]
+
+  // ================================================================ what came
+
+  fn is_copy(self, number: Int) -> Bool {
+    number < self.floor or self.got.contains(number)
+  }
+
+  // Notes a packet, and when it has to be answered: at once when every `every`th came,
+  // when one is out of its order, or when the network marked it.
+  var fn came(self, number: Int, now: Int, eliciting: Bool, mark: Int, every: Int, delay: Int, reordered: Int) {
+    let before = self.got.highest()
+    self.got.add(number, number + 1)
+    if self.got.spans.len() > MOST_GAPS {
+      self.got.limit(MOST_GAPS)
+      self.floor = self.got.spans[0].from
+    }
+    if number > before {
+      self.largest_at = now
+    }
+    self.marks[mark] = self.marks[mark] + 1
+    if not eliciting {
+      return
+    }
+
+    self.unsaid += 1
+    let odd = reordered > 0 and (number < before or number > before + reordered)
+    if self.unsaid >= every or odd or mark == 3 {
+      self.ack_at = now
+    } else if self.ack_at == 0 {
+      self.ack_at = now + delay
+    }
+  }
+
+  // What to tell the other side. `unit` is what its delays are counted in.
+  var fn answer(self, now: Int, unit: Int) -> Acked {
+    self.unsaid = 0
+    self.ack_at = 0
+    var spans: List[Span] = []
+    let count = self.got.spans.len()
+    for i in 0..count {
+      spans.push(self.got.spans[count - 1 - i])
+    }
+    let delay = now > self.largest_at ? (now - self.largest_at) / unit : 0
+    var a = Acked(self.got.highest(), delay, spans)
+    if self.marks[1] + self.marks[2] + self.marks[3] > 0 {
+      a.ect0 = self.marks[2]
+      a.ect1 = self.marks[1]
+      a.ce = self.marks[3]
+    }
+    a
+  }
+
+  // The other side knows that these arrived: they needn't be told again.
+  var fn known(self, up_to: Int) {
+    if up_to >= self.floor {
+      self.got.drop_below(up_to)
+      self.floor = up_to
+    }
+  }
+
+  // ================================================================ what was sent
+
+  // Leaves out a number.
+  var fn skip(self) {
+    self.skipped = self.next
+    self.sent.push(Sent(at: ARRIVED, number: self.next, size: 0, eliciting: false, path: -1))
+    self.next += 1
+  }
+
+  var fn left(self, one: Sent) {
+    self.sent.push(one)
+    self.next = one.number + 1
+    if one.eliciting {
+      self.waiting += 1
+      self.last_at = one.at
+    }
+  }
+
+  // The packets that arrived just now, the oldest first.
+  var fn acked(self, a: Acked) -> List[Sent]! {
+    if a.largest >= self.next {
+      return broken(PROTOCOL_VIOLATION, "an ACK of a packet that was never sent")
+    }
+    self.largest_acked = a.largest > self.largest_acked ? a.largest : self.largest_acked
+
+    var out: List[Sent] = []
+    var i = a.spans.len() - 1
+    while i >= 0 {
+      let span = a.spans[i]
+      if span.from <= self.skipped and self.skipped < span.to {
+        return broken(PROTOCOL_VIOLATION, "an ACK of a packet that was left out")
+      }
+      let first = self.base + self.head
+      var n = (span.from > first ? span.from : first) - self.base
+      while n < span.to - self.base {
+        if self.sent[n].at >= 0 {
+          out.push(self.sent[n])
+          self.gone(n, ARRIVED)
+        }
+        n += 1
+      }
+      i -= 1
+    }
+    self.trim()
+    out
+  }
+
+  // The packets that have to be thought of as lost: `most` later ones arrived, or one
+  // that left `delay` after them. `long` is how long everything has to be lost for the
+  // line to count as closed.
+  var fn find_lost(self, now: Int, most: Int, delay: Int, long: Int) -> Outcome {
+    var out = Outcome()
+    self.loss_at = 0
+    var run_from = -1
+    var i = self.head
+    while i < self.sent.len() and self.base + i <= self.largest_acked {
+      let at = self.sent[i].at
+      if at == ARRIVED {
+        run_from = -1
+      } else if at >= 0 {
+        if self.base + i <= self.largest_acked - most or at + delay <= now {
+          if self.sent[i].eliciting {
+            run_from = run_from < 0 ? at : run_from
+            out.collapsed = out.collapsed or at - run_from > long
+          }
+          out.packets.push(self.sent[i])
+          self.gone(i, LOST)
+        } else if self.loss_at == 0 or at + delay < self.loss_at {
+          self.loss_at = at + delay
+        }
+      }
+      i += 1
+    }
+    self.trim()
+    out
+  }
+
+  // The oldest packet that wants an answer and has none.
+  fn oldest(self) -> Sent? {
+    var i = self.head
+    while i < self.sent.len() {
+      if self.sent[i].at >= 0 and self.sent[i].eliciting {
+        return self.sent[i]
+      }
+      i += 1
+    }
+    none
+  }
+
+  // Takes out everything that was waited for: the keys are gone, or it all goes again.
+  var fn all(self) -> List[Sent] {
+    var out: List[Sent] = []
+    for i in self.head..self.sent.len() {
+      if self.sent[i].at >= 0 {
+        out.push(self.sent[i])
+        self.gone(i, LOST)
+      }
+    }
+    self.trim()
+    self.loss_at = 0
+    self.probes = 0
+    out
+  }
+
+  private var fn gone(self, i: Int, how: Int) {
+    if self.sent[i].eliciting {
+      self.waiting -= 1
+    }
+    self.sent[i].at = how
+    self.sent[i].more = []
+  }
+
+  private var fn trim(self) {
+    while self.head < self.sent.len() and self.sent[self.head].at < 0 {
+      self.head += 1
+    }
+    if self.head == self.sent.len() {
+      self.base += self.head
+      self.sent.truncate(0)
+      self.head = 0
+    } else if self.head > 256 and self.head * 2 > self.sent.len() {
+      self.sent = self.sent.slice(self.head, self.sent.len())
+      self.base += self.head
+      self.head = 0
+    }
+  }
+}

@@ -1,0 +1,72 @@
+/*
+  Two connections that talk over a line in memory: streams, windows, losses, keys, ways
+  and goodbyes.
+*/
+
+import tests.line
+import transport.connection.{Connection}
+
+// What a side has to say, and what it heard, over several streams.
+fn letters(size: Int, from: Int) -> Bytes {
+  var out: List[Byte] = []
+  for i in 0..size {
+    out.push((i * 7 + from) & 255)
+  }
+  out.to_bytes()
+}
+
+// Everything that can be read of a stream now.
+fn drain(before: Connection, id: Int, now: Int) -> Drained {
+  var c = before
+  var out: List[Byte] = []
+  while true {
+    let next = c.read(id, 100_000, now)
+    match next {
+      Got(data) -> out.append(data)
+      Done -> return Drained(c, out.to_bytes(), true, -1)
+      Broken(code) -> return Drained(c, out.to_bytes(), false, code)
+      _ -> break
+    }
+  }
+  Drained(c, out.to_bytes(), false, -1)
+}
+
+type Drained {
+  c: Connection
+  data: Bytes
+  done: Bool
+  code: Int
+}
+
+fn test_a_handshake() -> ! {
+  var l = line.line(line.sides()?)
+  l.run(100)
+  assert_eq(l.client.stage, connection.Open)
+  assert_eq(l.server.stage, connection.Open)
+  assert(l.client.confirmed and l.server.confirmed, "both know")
+  assert(l.client_events.contains(connection.Ready), "it was said")
+}
+
+fn test_a_stream_there_and_back() -> ! {
+  var l = line.open_line(line.sides()?)
+  let id = l.client.open(0) ?? -1
+  assert_eq(id, 0)
+  let sent = letters(100_000, 1)
+  let _ = l.client.write(id, sent)?
+  l.client.finish_stream(id)
+  l.run(300)
+  assert(l.server_events.contains(connection.Came(0)), "a stream came")
+  let got = drain(l.server, 0, l.now)
+  assert_eq(got.data.len(), 100_000)
+  assert(got.data == sent and got.done, "all of it")
+  l.server = got.c
+  let _ = l.server.write(0, "merci".to_bytes())?
+  l.server.finish_stream(0)
+  l.run(100)
+  let back = drain(l.client, 0, l.now)
+  l.client = back.c
+  assert_eq(back.data, "merci".to_bytes())
+  l.run(200)
+  assert_eq(l.client.streams.len(), 0)
+  assert_eq(l.server.streams.len(), 0)
+}

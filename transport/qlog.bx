@@ -1,0 +1,106 @@
+/*
+  transport/qlog.bx: tells what happens inside a connection, as lines of JSON that tools
+  like qvis draw (qlog, draft-ietf-quic-qlog-main-schema and -quic-events). Only when the
+  setting `qlog` is there: otherwise it costs nothing.
+*/
+
+import json
+import time
+import transport.connection.{Connection, End}
+import transport.space.{Sent}
+import wire.frames.{Frame}
+import wire.packets.{Kind}
+
+extend Connection {
+  fn is_logged(self) -> Bool {
+    match self.settings.qlog {
+      some(_) -> true
+      none -> false
+    }
+  }
+
+  // One event. `data` is the inside of a JSON object.
+  fn log(self, name: String, data: String) {
+    match self.settings.qlog {
+      some(f) -> f("\{\"time\":{time.now_ms()},\"name\":\"{name}\",\"group_id\":\"{self.original.hex()}\",\"data\":\{{data}\}\}")
+      none -> {}
+    }
+  }
+
+  fn log_packet(self, name: String, kind: Kind, number: Int, size: Int, all: List[String]) {
+    self.log(name, "\"header\":\{\"packet_type\":\"{kind}\",\"packet_number\":{number}\},\"raw\":\{\"length\":{size}\},\"frames\":[{all.join(",")}]")
+  }
+
+  fn log_sent(self, space: Int, one: Sent, size: Int) {
+    var all: List[String] = []
+    if one.told >= 0 {
+      all.push(framed("ack", "\"largest\":{one.told}"))
+    }
+    if one.stream >= 0 {
+      all.push(streamed(one.stream, one.from, one.to, one.last))
+    }
+    for thing in one.more {
+      all.push(match thing {
+        Part(id, from, to, last) -> streamed(id, from, to, last)
+        Hello(_, from, to) -> framed("crypto", "\"offset\":{from},\"length\":{to - from}")
+        Control(f) -> self.describe(f)
+      })
+    }
+    let kind = space == 0 ? packets.Initial : space == 1 ? packets.Handshake : packets.OneRtt
+    self.log_packet("transport:packet_sent", kind, one.number, size, all)
+  }
+
+  fn log_metrics(self) {
+    let p = self.path
+    self.log("recovery:metrics_updated", "\"smoothed_rtt\":{milliseconds(p.smoothed)},\"min_rtt\":{milliseconds(p.least)},\"latest_rtt\":{milliseconds(p.latest)},\"congestion_window\":{p.congestion.window()},\"bytes_in_flight\":{p.in_flight}")
+  }
+
+  fn log_end(self, how: End) {
+    self.log("transport:connection_closed", "\"trigger\":\"{how.cause}\",\"{how.by_app ? "application_code" : "connection_code"}\":{how.code},\"reason\":{json.encode(how.why)}")
+  }
+
+  // A frame as JSON, without what it carries.
+  fn describe(self, f: Frame) -> String {
+    match f {
+      Padding(size) -> framed("padding", "\"length\":{size}")
+      Ping -> framed("ping", "\"length\":1")
+      Ack(a) -> framed("ack", "\"largest\":{a.largest},\"ack_delay\":{a.delay},\"ranges\":{a.spans.len()}")
+      ResetStream(id, code, size, kept) -> framed("reset_stream", "\"stream_id\":{id},\"error_code\":{code},\"final_size\":{size},\"reliable_size\":{kept}")
+      StopSending(id, code) -> framed("stop_sending", "\"stream_id\":{id},\"error_code\":{code}")
+      Crypto(at, data) -> framed("crypto", "\"offset\":{at},\"length\":{data.len()}")
+      NewToken(token) -> framed("new_token", "\"length\":{token.len()}")
+      StreamData(id, at, data, last) -> streamed(id, at, at + data.len(), last)
+      MaxData(most) -> framed("max_data", "\"maximum\":{most}")
+      MaxStreamData(id, most) -> framed("max_stream_data", "\"stream_id\":{id},\"maximum\":{most}")
+      MaxStreams(two_way, most) -> framed("max_streams", "\"stream_type\":\"{direction(two_way)}\",\"maximum\":{most}")
+      DataBlocked(at) -> framed("data_blocked", "\"limit\":{at}")
+      StreamDataBlocked(id, at) -> framed("stream_data_blocked", "\"stream_id\":{id},\"limit\":{at}")
+      StreamsBlocked(two_way, at) -> framed("streams_blocked", "\"stream_type\":\"{direction(two_way)}\",\"limit\":{at}")
+      NewConnectionId(number, retire, _, _) -> framed("new_connection_id", "\"sequence_number\":{number},\"retire_prior_to\":{retire}")
+      RetireConnectionId(number) -> framed("retire_connection_id", "\"sequence_number\":{number}")
+      PathChallenge(_) -> framed("path_challenge", "\"length\":8")
+      PathResponse(_) -> framed("path_response", "\"length\":8")
+      ConnectionClose(by_app, code, _) -> framed("connection_close", "\"error_space\":\"{by_app ? "application" : "transport"}\",\"error_code\":{code}")
+      HandshakeDone -> framed("handshake_done", "\"length\":1")
+      Datagram(data) -> framed("datagram", "\"length\":{data.len()}")
+      AckFrequency(number, every, delay, _) -> framed("ack_frequency", "\"sequence_number\":{number},\"ack_eliciting_threshold\":{every},\"request_max_ack_delay\":{delay}")
+      ImmediateAck -> framed("immediate_ack", "\"length\":1")
+    }
+  }
+}
+
+private fn framed(kind: String, data: String) -> String {
+  "\{\"frame_type\":\"{kind}\",{data}\}"
+}
+
+private fn streamed(id: Int, from: Int, to: Int, last: Bool) -> String {
+  framed("stream", "\"stream_id\":{id},\"offset\":{from},\"length\":{to - from},\"fin\":{last}")
+}
+
+private fn direction(two_way: Bool) -> String {
+  two_way ? "bidirectional" : "unidirectional"
+}
+
+private fn milliseconds(us: Int) -> String {
+  "{us / 1_000}.{"{us % 1_000}".pad_left(3, "0")}"
+}
