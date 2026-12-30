@@ -419,7 +419,10 @@ extend Connection {
         }
         UseKeys(space, early, mine, suite, secret) -> self.use_keys(space, early, mine, keys.keys(suite, self.version, secret))
         Heard(data) -> self.hear(data)?
-        EarlyTaken -> self.early_taken = true
+        EarlyTaken -> {
+          self.early_taken = true
+          self.events.push(connection.Early)
+        }
         EarlyRefused -> self.early_refused()?
         Finished -> self.shaken(now)
         Learned(what) -> {
@@ -463,10 +466,28 @@ extend Connection {
       if (p.original ?? nothing()) != self.original or (p.retry_source ?? nothing()) != (self.retry_source ?? nothing()) {
         return broken(TRANSPORT_PARAMETER_ERROR, "somebody answered in the server's place")
       }
-      self.their_ids[0].token = p.reset_token ?? nothing()
+      match p.reset_token {
+        some(token) -> {
+          self.their_ids[0].token = token
+          self.events.push(connection.NewReset(token))
+        }
+        none -> {}
+      }
     }
     if p.version != 0 and p.version != self.version.number() {
       return broken(VERSION_NEGOTIATION_ERROR, "the other side thinks that it's another version")
+    }
+    if self.chosen_again and p.version != 0 {
+      // The list that sent this client here came without any proof: now the server says it
+      // itself (RFC 9368, 4).
+      for v in self.versions {
+        if p.versions.contains(v.number()) {
+          if v != self.version {
+            return broken(VERSION_NEGOTIATION_ERROR, "somebody changed the server's list of versions")
+          }
+          break
+        }
+      }
     }
 
     // With early data, nothing may be less than what the client counted on.
@@ -623,8 +644,7 @@ extend Connection {
       self.counters.dropped += 1
       return
     }
-    self.other_versions = offered
-    self.vanish(End(cause: connection.NoVersion, why: "the server speaks {offered.map(fn(v) => "{v}").join(", ")}"))
+    self.vanish(End(cause: connection.NoVersion, versions: offered, why: "the server speaks {offered.map(fn(v) => "{v}").join(", ")}"))
   }
 
   // The bit that turns once in each round trip, for who measures from outside.

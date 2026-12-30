@@ -21,6 +21,13 @@ extend Connection {
     self.over(now, End(connection.ClosedHere, by_app, code, why))
   }
 
+  // Something that proves the client's address the next time.
+  var fn give_token(self, token: Bytes) {
+    if token.len() > 0 {
+      self.controls.push(frames.NewToken(token))
+    }
+  }
+
   // What the other side sent can't be: it's told why.
   var fn fail(self, now: Int, e: Error) {
     let code = code_of(e)
@@ -62,6 +69,11 @@ extend Connection {
     self.stage = connection.Gone
     for one in self.my_ids {
       self.events.push(connection.OldId(one.id))
+    }
+    for one in self.their_ids {
+      if one.token.len() > 0 {
+        self.events.push(connection.OldReset(one.token))
+      }
     }
     self.my_ids = []
   }

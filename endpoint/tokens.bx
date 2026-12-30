@@ -1,0 +1,76 @@
+/*
+  endpoint/tokens.bx: how a client proves that it's at its address, before the server does
+  any work for it (RFC 9000, 8.1). The server seals a token that only it can open, and
+  keeps nothing.
+*/
+
+import crypto
+import endpoint.socket.{remote}
+import tls.tickets.{Sealer}
+import wire.reading.{Reader}
+import wire.writing.{Writer}
+
+// What the sealed bytes are for: tickets of TLS are 1.
+let RETRY = 2
+let LATER = 3
+
+// What a client brought back from a Retry.
+type Proof {
+  // The id that it chose at first, and the one of the Retry.
+  original: Bytes
+  source: Bytes
+}
+
+// For the next packet of the same handshake, from the same address and port.
+fn retry_token(s: Sealer, to: Bytes, p: Proof, now: Int) -> Bytes {
+  var w = Writer()
+  w.varint(now)
+  w.vector(1, remote(to))
+  w.vector(1, p.original)
+  w.vector(1, p.source)
+  s.seal(RETRY, w.done(), now)
+}
+
+// `none` for one that isn't this server's, that came from elsewhere or took too long.
+fn open_retry(s: Sealer, token: Bytes, from: Bytes, now: Int, life: Int) -> Proof? {
+  match s.open(RETRY, token, now) {
+    some(plain) -> match read_retry(plain, from, now, life) {
+      ok(p) -> p
+      err(_) -> none
+    }
+    none -> none
+  }
+}
+
+private fn read_retry(plain: Bytes, from: Bytes, now: Int, life: Int) -> Proof! {
+  var r = Reader(plain)
+  let given = r.varint()
+  let to = r.vector(1)
+  let original = r.vector(1)
+  let source = r.vector(1)
+  if to != remote(from) or now - given > life {
+    return Invalid("a token of somebody else, or an old one")
+  }
+  Proof(original, source)
+}
+
+// For a later connection, which comes from another port.
+fn later_token(s: Sealer, to: Bytes, now: Int) -> Bytes {
+  var w = Writer()
+  w.varint(now)
+  w.raw(crypto.random_bytes(8))
+  w.raw(remote(to).slice(2, remote(to).len()))
+  s.seal(LATER, w.done(), now)
+}
+
+fn is_good_later(s: Sealer, token: Bytes, from: Bytes, now: Int, life: Int) -> Bool {
+  match s.open(LATER, token, now) {
+    some(plain) -> {
+      var r = Reader(plain)
+      let given = r.varint() catch _ { return false }
+      let host = remote(from).slice(2, remote(from).len())
+      now - given <= life and plain.slice(r.at + 8, plain.len()) == host
+    }
+    none -> false
+  }
+}

@@ -1,0 +1,73 @@
+/*
+  endpoint/memory.bx: what a client remembers about servers, to come back faster: tickets
+  of TLS, and tokens that prove its address.
+*/
+
+import shared
+import tls.tickets.{Remembered}
+
+// Tickets of one server that are kept: each is used once, so that nobody who watches can
+// tell that two connections come from the same client.
+let MOST_TICKETS = 4
+
+/*
+  Give the same one to every connection that may use what another learned:
+
+    let memory = quic.memory(1_000)
+    let shop = quic.connect("shop.example", 4433, quic.Client(protocols: ["cafe"], memory: memory))
+*/
+type Memory {
+  private tickets: shared.Table[String, List[Remembered]]
+  private tokens: shared.Table[String, List[Bytes]]
+
+  fn keep_ticket(self, server: String, what: Remembered) {
+    self.tickets.update(server, fn(all) {
+      var list = all ?? []
+      list.push(what)
+      list.slice(list.len() > MOST_TICKETS ? list.len() - MOST_TICKETS : 0, list.len())
+    })
+  }
+
+  // The newest that is still good for one of these protocols. It's gone from here then.
+  fn take_ticket(self, server: String, protocols: List[String], now: Int) -> Remembered? {
+    var all = self.tickets.pull(server) ?? []
+    all = all.filter(fn(one) => one.is_good(now) and protocols.contains(one.protocol))
+    let best = all.pop()
+    if all.len() > 0 {
+      self.tickets.put(server, all)
+    }
+    best
+  }
+
+  fn keep_token(self, server: String, token: Bytes) {
+    self.tokens.update(server, fn(all) {
+      var list = all ?? []
+      list.push(token)
+      list.slice(list.len() > MOST_TICKETS ? list.len() - MOST_TICKETS : 0, list.len())
+    })
+  }
+
+  fn take_token(self, server: String) -> Bytes {
+    var all = self.tokens.pull(server) ?? []
+    let best = all.pop() ?? "".to_bytes()
+    if all.len() > 0 {
+      self.tokens.put(server, all)
+    }
+    best
+  }
+
+  // Forgets everything.
+  fn clear(self) {
+    self.tickets.clear()
+    self.tokens.clear()
+  }
+}
+
+// Remembers at most so many servers; the one that wasn't needed for the longest leaves.
+fn memory(servers: Int) -> Memory {
+  let tickets: shared.Table[String, List[Remembered]] = shared.table()
+  let tokens: shared.Table[String, List[Bytes]] = shared.table()
+  tickets.limit(servers, 10)
+  tokens.limit(servers, 10)
+  Memory(tickets, tokens)
+}

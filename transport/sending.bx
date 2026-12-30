@@ -131,6 +131,11 @@ extend Connection {
     self.seal_main(now, k, Numbered(number, digits, mark), id, load)
   }
 
+  // The program wants new keys: with the next packet for which that's possible.
+  var fn want_new_keys(self) {
+    self.phase_count = 1 << 62
+  }
+
   private fn key_limit(self, k: Keys) -> Int {
     let own = self.settings.new_keys_after
     let most = k.suite.most_sealed() / 2

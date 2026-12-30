@@ -1,0 +1,729 @@
+/*
+  endpoint/keeper.bx: the process that keeps one connection. It alone touches it: the
+  network and the program send it messages, it answers, and sends what has to leave. A
+  crash in it ends one connection and no other.
+*/
+
+import endpoint.conn.{conn_of}
+import endpoint.errors.{cut, ended, too_late}
+import endpoint.hub.{Hub, Route}
+import endpoint.mail.{Fate, Mail, Piece, Report}
+import endpoint.memory.{Memory}
+import endpoint.socket.{Socket, address_text}
+import os
+import time
+import transport.connection.{Connection, End, Event}
+import transport.path.{FAR}
+import transport.streams
+import wire.codes.{CONNECTION_REFUSED}
+import wire.reading.{Reader}
+
+// Messages that are taken before it looks at what has to be sent.
+let AT_ONCE = 64
+
+// How long a process sleeps at most, in milliseconds.
+let LONG = 3_600_000
+
+type Waiting[T] {
+  reply: Channel[T!]
+  // A moment, 0 for as long as it takes.
+  until: Int
+
+  fn is_late(self, now: Int) -> Bool {
+    self.until > 0 and self.until <= now
+  }
+}
+
+type Reading {
+  wait: Waiting[Piece]
+  most: Int
+}
+
+type Keeper {
+  core: Connection
+  hub: Hub
+  // Where its packets go, and its number.
+  route: Route
+  inbox: Channel[Mail]
+  fate: Fate
+  sockets: List[Socket]
+  // For a client: where what it learns goes, and under which name.
+  memory: Memory? = none
+  server: String = ""
+  // For a server: the id that the client chose at first, which is used until it has another.
+  first_id: Bytes = "".to_bytes()
+
+  // Who waits, and for which stream.
+  private reads: Map[Int, Reading] = {}
+  private writes: Map[Int, Waiting[Int]] = {}
+  private arrivals: Map[Int, List[Waiting[Int]]] = {}
+  private opens: List[List[Waiting[Int]]] = [[], []]
+  private nexts: List[List[Waiting[Int?]]] = [[], []]
+  private messages: List[Waiting[Bytes?]] = []
+  private readies: List[Waiting[Int]] = []
+  private ways: Map[Int, Waiting[Int]] = {}
+  // Streams of the other side that nobody took yet.
+  private came: List[List[Int]] = [[], []]
+  // Why a stream can't be written any more.
+  private stopped: Map[Int, Int] = {}
+  // The first moment that somebody doesn't want to wait any longer, or `FAR`.
+  private patience: Int = 0x3FFF_FFFF_FFFF_FFFF
+  private is_ready: Bool = false
+  // Whether who accepts connections has it, and whether its visitor's place is counted.
+  private is_offered: Bool = false
+  private counted: Bool = false
+  private outbox: List[Outbox] = []
+
+  // Until the connection is gone.
+  var fn run(self) {
+    self.after()
+    while self.core.stage != connection.Gone {
+      let now = time.now_ns() / 1_000
+      var at = self.core.wake_at()
+      at = self.patience < at ? self.patience : at
+      let wait = at <= now ? 0 : (at - now + 999) / 1_000
+      match self.inbox.receive_within(wait > LONG ? LONG : wait) {
+        Message(m) -> self.take(m)
+        _ -> {}
+      }
+      self.take_more(AT_ONCE)
+      self.after()
+    }
+  }
+
+  private var fn take_more(self, most: Int) {
+    for _ in 0..most {
+      match self.inbox.receive_within(0) {
+        Message(m) -> self.take(m)
+        _ -> return
+      }
+    }
+  }
+
+  // What follows from the messages: the clock, news for who waits, and what to send.
+  private var fn after(self) {
+    let now = time.now_ns() / 1_000
+    if self.core.wake_at() <= now {
+      self.core.wake(now)
+    }
+    if self.patience <= now {
+      self.give_up(now)
+    }
+    self.news()
+    self.send()
+    self.news()
+  }
+
+  // Sends all there is to send now, and listens in between: answers let more go.
+  private var fn send(self) {
+    while true {
+      let batch = self.core.fill(time.now_ns() / 1_000)
+      match batch {
+        some(b) -> {
+          let socket = self.sockets[b.socket]
+          var at = 0
+          while at < b.data.len() {
+            let sent = socket.send(b.to, at == 0 ? b.data : b.data.slice(at, b.data.len()), b.size, b.mark)
+            at += sent < 0 ? b.data.len() : sent
+            if at < b.data.len() {
+              // The system has no room: it will in a moment.
+              time.sleep(1)
+            }
+          }
+          self.take_more(4)
+        }
+        none -> return
+      }
+    }
+  }
+
+  // ================================================================ messages
+
+  private var fn take(self, m: Mail) {
+    let now = time.now_ns() / 1_000
+    match m {
+      Arrived(socket, records) -> self.arrived(now, socket, records)
+      Read(id, most, until, reply) -> self.read(id, Reading(Waiting(reply, until), most), now)
+      Write(id, data, last, until, reply) -> self.write(id, data, last, Waiting(reply, until))
+      OpenStream(kind, until, reply) -> self.open(kind, Waiting(reply, until))
+      NextStream(kind, until, reply) -> {
+        var nexts = self.nexts[kind]
+        nexts.push(Waiting(reply, until))
+        self.nexts[kind] = nexts
+        self.be_patient(until)
+        self.give_streams(kind)
+      }
+      Arrival(id, until, reply) -> self.arrival(id, Waiting(reply, until))
+      FinishStream(id) -> self.core.finish_stream(id)
+      ResetStream(id, code, keep) -> self.core.reset(id, code, keep)
+      StopStream(id, code) -> self.core.stop(id, code, now)
+      Prioritize(id, urgency, takes_turns) -> self.core.prioritize(id, urgency, takes_turns)
+      Release(kind) -> self.core.release(kind)
+      SendMessage(data, wait, reply) -> self.message(data, wait, reply)
+      NextMessage(until, reply) -> {
+        self.messages.push(Waiting(reply, until))
+        self.be_patient(until)
+        self.give_messages()
+      }
+      WhenReady(until, reply) -> {
+        if self.is_ready {
+          reply.send(0)
+        } else {
+          self.readies.push(Waiting(reply, until))
+          self.be_patient(until)
+        }
+      }
+      Ask(reply) -> reply.send(self.report())
+      Export(label, context, size, reply) -> reply.send(self.core.tls.exported(label, context, size))
+      NewKeys -> self.core.want_new_keys()
+      Ping -> self.core.ping = true
+      LetIn(streams, one_way) -> self.core.let_more(streams, one_way)
+      Widen(window) -> self.core.widen_to(window, now)
+      TryWay(socket, address, until, reply) -> self.try_way(now, socket, address, Waiting(reply, until))
+      UseWay(number, reply) -> {
+        let done = self.use_way(now, number)
+        reply.send(done)
+      }
+      Close(code, why, by_app) -> self.core.close(now, code, why, by_app)
+    }
+  }
+
+  private var fn arrived(self, now: Int, socket: Int, records: Bytes) {
+    var r = Reader(records)
+    while not r.is_done() {
+      let c = r.record() catch _ { return }
+      var at = 0
+      while at < c.data.len() {
+        let end = at + c.size > c.data.len() ? c.data.len() : at + c.size
+        self.core.receive(now, socket, c.from, at == 0 and end == c.data.len() ? c.data : c.data.slice(at, end), c.mark)
+        at = end
+      }
+    }
+  }
+
+  private var fn be_patient(self, until: Int) {
+    if until > 0 and until < self.patience {
+      self.patience = until
+    }
+  }
+
+  // ---- streams
+
+  private var fn read(self, id: Int, r: Reading, now: Int) {
+    let early = match self.core.streams[id] {
+      some(s) -> s.early
+      none -> false
+    }
+    let got = self.core.read(id, r.most, now)
+    match got {
+      Got(data) -> r.wait.reply.send(Piece(data, early))
+      Done -> r.wait.reply.send(Piece(none, early))
+      Broken(code) -> r.wait.reply.send(cut(id, code))
+      Unknown -> r.wait.reply.send(self.no_stream(id))
+      Wait -> {
+        if self.reads.has(id) {
+          r.wait.reply.send(Conflict("stream {id} is being read already"))
+          return
+        }
+        self.reads[id] = r
+        self.be_patient(r.wait.until)
+      }
+    }
+  }
+
+  // Why nothing comes from a stream that isn't there.
+  private fn no_stream(self, id: Int) -> Error {
+    match self.core.end {
+      some(how) -> ended(how)
+      none -> NotFound("stream {id} is over")
+    }
+  }
+
+  private var fn write(self, id: Int, data: Bytes, last: Bool, w: Waiting[Int]) {
+    let has_room = self.core.write(id, data) catch e {
+      w.reply.send(self.why_not(id, e))
+      return
+    }
+    if last {
+      self.core.finish_stream(id)
+    }
+    if has_room or last {
+      w.reply.send(data.len())
+      return
+    }
+    self.writes[id] = w
+    self.be_patient(w.until)
+  }
+
+  private fn why_not(self, id: Int, e: Error) -> Error {
+    match self.stopped[id] {
+      some(code) -> cut(id, code)
+      none -> match self.core.end {
+        some(how) -> ended(how)
+        none -> e
+      }
+    }
+  }
+
+  private var fn arrival(self, id: Int, w: Waiting[Int]) {
+    match self.core.streams[id] {
+      some(s) -> if s.sending != streams.Over {
+        var all = self.arrivals[id] ?? []
+        all.push(w)
+        self.arrivals[id] = all
+        self.be_patient(w.until)
+        return
+      }
+      none -> {}
+    }
+    match self.stopped[id] {
+      some(code) -> w.reply.send(cut(id, code))
+      none -> match self.core.end {
+        some(how) -> w.reply.send(ended(how))
+        none -> w.reply.send(0)
+      }
+    }
+  }
+
+  private var fn open(self, kind: Int, w: Waiting[Int]) {
+    if self.opens[kind].len() == 0 {
+      match self.core.open(kind) {
+        some(id) -> {
+          w.reply.send(id)
+          return
+        }
+        none -> {}
+      }
+    }
+    match self.core.end {
+      some(how) -> w.reply.send(ended(how))
+      none -> {
+        var all = self.opens[kind]
+        all.push(w)
+        self.opens[kind] = all
+        self.be_patient(w.until)
+      }
+    }
+  }
+
+  // Streams for those who wait to open one, as far as the other side lets.
+  private var fn give_room(self) {
+    for kind in 0..2 {
+      while self.opens[kind].len() > 0 {
+        let next = self.core.open(kind)
+        match next {
+          some(id) -> {
+            self.opens[kind][0].reply.send(id)
+            self.opens[kind] = self.opens[kind].slice(1, self.opens[kind].len())
+          }
+          none -> break
+        }
+      }
+    }
+  }
+
+  // Streams that came, for those who wait for one.
+  private var fn give_streams(self, kind: Int) {
+    var gone = 0
+    while gone < self.nexts[kind].len() and gone < self.came[kind].len() {
+      self.nexts[kind][gone].reply.send(self.came[kind][gone])
+      gone += 1
+    }
+    if gone > 0 {
+      self.nexts[kind] = self.nexts[kind].slice(gone, self.nexts[kind].len())
+      self.came[kind] = self.came[kind].slice(gone, self.came[kind].len())
+    }
+    if not self.core.is_alive() {
+      for w in self.nexts[kind] {
+        w.reply.send(none)
+      }
+      self.nexts[kind] = []
+    }
+  }
+
+  // ---- messages that may be lost
+
+  private var fn message(self, data: Bytes, wait: Bool, reply: Channel[Int!]) {
+    match self.core.end {
+      some(how) -> {
+        reply.send(ended(how))
+        return
+      }
+      none -> {}
+    }
+    let most = self.core.largest_message()
+    if most <= 0 {
+      reply.send(Unavailable("the other side takes no messages, or isn't known yet"))
+      return
+    }
+    if data.len() > most {
+      reply.send(Invalid("a message of {data.len()} bytes: at most {most} fit into a packet now"))
+      return
+    }
+    if self.core.messages_out.len() >= self.core.settings.max_datagrams {
+      if wait {
+        self.outbox.push(Outbox(data, reply))
+        return
+      }
+      self.core.drop_message()
+    }
+    self.core.messages_out.push(data)
+    reply.send(data.len())
+  }
+
+  private var fn send_outbox(self) {
+    while self.outbox.len() > 0 and self.core.messages_out.len() < self.core.settings.max_datagrams {
+      self.core.messages_out.push(self.outbox[0].data)
+      self.outbox[0].reply.send(self.outbox[0].data.len())
+      self.outbox = self.outbox.slice(1, self.outbox.len())
+    }
+  }
+
+  private var fn give_messages(self) {
+    while self.messages.len() > 0 and self.core.messages_in.len() > 0 {
+      self.messages[0].reply.send(self.core.messages_in[0])
+      self.messages = self.messages.slice(1, self.messages.len())
+      self.core.messages_in = self.core.messages_in.slice(1, self.core.messages_in.len())
+    }
+    if not self.core.is_alive() {
+      for w in self.messages {
+        w.reply.send(none)
+      }
+      self.messages = []
+    }
+  }
+
+  // ---- ways
+
+  private var fn try_way(self, now: Int, socket: Socket, address: Bytes, w: Waiting[Int]) {
+    self.sockets.push(socket)
+    let number = self.sockets.len() - 1
+    let to = address.len() == 0 ? self.core.path.to : address
+    let way = self.core.try_way(now, number, to) catch e {
+      w.reply.send(e)
+      return
+    }
+    spawn listen_too(socket, number, self.inbox, self.fate)
+    self.ways[way] = w
+    self.be_patient(w.until)
+  }
+
+  private var fn use_way(self, now: Int, number: Int) -> Int! {
+    self.core.use_way(now, number)?
+    number
+  }
+
+  // ================================================================ news
+
+  // Tells those who wait what happened.
+  private var fn news(self) {
+    while self.core.events.len() > 0 {
+      let all = self.core.take()
+      for e in all {
+        self.tell(e)
+      }
+    }
+    if self.outbox.len() > 0 {
+      self.send_outbox()
+    }
+  }
+
+  private var fn tell(self, e: Event) {
+    match e {
+      Ready -> self.ready()
+      Early -> if not self.is_ready and self.core.is_server {
+        self.offer()
+      }
+      EarlyRefused -> {}
+      Came(id) -> {
+        let kind = streams.way(id)
+        var came = self.came[kind]
+        came.push(id)
+        self.came[kind] = came
+        self.give_streams(kind)
+      }
+      Readable(id) -> match self.reads[id] {
+        some(r) -> {
+          self.reads.remove(id)
+          self.read(id, r, time.now_ns() / 1_000)
+        }
+        none -> {}
+      }
+      Writable(id) -> match self.writes[id] {
+        some(w) -> {
+          self.writes.remove(id)
+          w.reply.send(0)
+        }
+        none -> {}
+      }
+      Room -> self.give_room()
+      Stopped(id, code) -> self.was_stopped(id, code)
+      Sent(id) -> self.all_arrived(id)
+      Closed(id) -> self.all_arrived(id)
+      Message -> self.give_messages()
+      Learned(what) -> match self.memory {
+        some(m) -> m.keep_ticket(self.server, what)
+        none -> {}
+      }
+      Token(token) -> match self.memory {
+        some(m) -> m.keep_token(self.server, token)
+        none -> {}
+      }
+      NewId(id) -> self.hub.add(id, self.route)
+      OldId(id) -> self.hub.remove(id)
+      NewReset(token) -> self.hub.add_reset(token, self.route)
+      OldReset(token) -> self.hub.remove_reset(token)
+      Moved(_) -> {}
+      Tried(number, works) -> match self.ways[number] {
+        some(w) -> {
+          self.ways.remove(number)
+          if works {
+            w.reply.send(number)
+          } else {
+            w.reply.send(Unavailable("nothing gets through that way"))
+          }
+        }
+        none -> if works and number == self.core.preferred_way {
+          self.core.use_way(time.now_ns() / 1_000, number) catch _ {}
+        }
+      }
+      Ended(how) -> self.over(how)
+    }
+  }
+
+  // The handshake is over.
+  private var fn ready(self) {
+    self.not_shaking()
+    if self.core.is_server and not self.hub.let_in(self.route.number, self.core.path.to) {
+      self.core.close(time.now_ns() / 1_000, CONNECTION_REFUSED, "too many connections from this address", false)
+      return
+    }
+    self.counted = self.core.is_server
+    for w in self.readies {
+      w.reply.send(0)
+    }
+    self.readies = []
+    if self.core.is_server {
+      if not self.is_offered {
+        self.offer()
+      }
+      if self.core.is_alive() {
+        self.core.give_token(self.hub.later_token(self.core.path.to))
+      }
+    }
+    self.is_ready = true
+    self.give_room()
+  }
+
+  // Hands the connection to who accepts them.
+  private var fn offer(self) {
+    self.is_offered = true
+    if self.hub.accepted.send_within(conn_of(self.inbox, self.fate, true), 0) {
+      self.hub.numbers.accepted.add(1)
+    } else {
+      self.core.close(time.now_ns() / 1_000, CONNECTION_REFUSED, "too many wait to be accepted", false)
+    }
+  }
+
+  private fn not_shaking(self) {
+    if self.core.is_server and not self.is_ready {
+      self.hub.shaken(self.route.number)
+    }
+  }
+
+  private var fn was_stopped(self, id: Int, code: Int) {
+    if self.stopped.len() > 1_000 {
+      self.stopped = {}
+    }
+    self.stopped[id] = code
+    match self.writes[id] {
+      some(w) -> {
+        self.writes.remove(id)
+        w.reply.send(cut(id, code))
+      }
+      none -> {}
+    }
+    self.all_arrived(id)
+  }
+
+  private var fn all_arrived(self, id: Int) {
+    match self.arrivals[id] {
+      some(all) -> {
+        self.arrivals.remove(id)
+        for w in all {
+          self.arrival(id, w)
+        }
+      }
+      none -> {}
+    }
+  }
+
+  // Nobody has to wait any more.
+  private var fn over(self, how: End) {
+    if not self.is_ready {
+      self.not_shaking()
+      self.is_ready = true
+    }
+    if self.counted {
+      self.counted = false
+      self.hub.let_out(self.route.number)
+    }
+    if self.first_id.len() > 0 {
+      self.hub.remove(self.first_id)
+    }
+    self.fate.set(how)
+    let e = ended(how)
+    for r in self.reads.values() {
+      r.wait.reply.send(e)
+    }
+    for w in self.writes.values() {
+      w.reply.send(e)
+    }
+    for all in self.arrivals.values() {
+      for w in all {
+        w.reply.send(e)
+      }
+    }
+    for w in self.readies {
+      w.reply.send(e)
+    }
+    for w in self.ways.values() {
+      w.reply.send(e)
+    }
+    for one in self.outbox {
+      one.reply.send(e)
+    }
+    self.reads = {}
+    self.writes = {}
+    self.arrivals = {}
+    self.readies = []
+    self.ways = {}
+    self.outbox = []
+    for kind in 0..2 {
+      for w in self.opens[kind] {
+        w.reply.send(e)
+      }
+      self.opens[kind] = []
+      self.came[kind] = []
+      self.give_streams(kind)
+    }
+    self.give_messages()
+  }
+
+  // Answers those who don't want to wait any longer, and finds the next moment.
+  private var fn give_up(self, now: Int) {
+    self.patience = FAR
+    for id, r in self.reads {
+      if r.wait.is_late(now) {
+        self.reads.remove(id)
+        r.wait.reply.send(too_late("reading from stream {id}"))
+      } else {
+        self.be_patient(r.wait.until)
+      }
+    }
+    for id, w in self.writes {
+      if w.is_late(now) {
+        self.writes.remove(id)
+        w.reply.send(too_late("writing to stream {id}"))
+      } else {
+        self.be_patient(w.until)
+      }
+    }
+    for id, all in self.arrivals {
+      let left = self.still(all, now, "the arrival of stream {id}")
+      self.arrivals[id] = left
+    }
+    for number, w in self.ways {
+      if w.is_late(now) {
+        self.ways.remove(number)
+        self.core.forget_way(number)
+        w.reply.send(too_late("trying another way"))
+      } else {
+        self.be_patient(w.until)
+      }
+    }
+    for kind in 0..2 {
+      let opens = self.still(self.opens[kind], now, "opening a stream")
+      self.opens[kind] = opens
+      let nexts = self.still(self.nexts[kind], now, "waiting for a stream")
+      self.nexts[kind] = nexts
+    }
+    let messages = self.still(self.messages, now, "waiting for a message")
+    self.messages = messages
+    let readies = self.still(self.readies, now, "the handshake")
+    self.readies = readies
+  }
+
+  // Those who go on waiting.
+  private var fn still[T](self, all: List[Waiting[T]], now: Int, what: String) -> List[Waiting[T]] {
+    var out: List[Waiting[T]] = []
+    for w in all {
+      if w.is_late(now) {
+        w.reply.send(too_late(what))
+      } else {
+        out.push(w)
+        self.be_patient(w.until)
+      }
+    }
+    out
+  }
+
+  // ================================================================ how it's doing
+
+  private fn report(self) -> Report {
+    let c = self.core
+    let p = c.path
+    Report(
+      stage: c.stage,
+      version: c.version,
+      address: address_text(p.to),
+      protocol: c.tls.protocol,
+      name: c.tls.name,
+      suite: "{c.tls.suite}",
+      group: "{c.tls.group}",
+      resumed: c.tls.resumed,
+      early: c.early_taken,
+      certificates: c.tls.chain,
+      counters: c.counters,
+      latest_rtt: p.latest,
+      rtt: p.smoothed,
+      rtt_variance: p.variance,
+      min_rtt: p.least,
+      window: p.congestion.window(),
+      in_flight: p.in_flight,
+      mtu: p.mtu,
+      max_message: c.largest_message(),
+      keeps_parts: c.peer.reset_at,
+      ecn: p.marks,
+    )
+  }
+}
+
+// A message that waits for room.
+private type Outbox {
+  data: Bytes
+  reply: Channel[Int!]
+}
+
+// Reads another socket of the same connection, for as long as it lasts.
+private fn listen_too(socket: Socket, number: Int, inbox: Channel[Mail], fate: Fate) {
+  let waiter = socket.waiter() catch _ { return }
+  spawn close_later(socket, waiter, fate)
+  while waiter.readable() {
+    match socket.receive() {
+      some(records) -> {
+        let _ = inbox.send_within(mail.Arrived(number, records), 0)
+      }
+      none -> {}
+    }
+  }
+}
+
+private fn close_later(socket: Socket, waiter: os.Descriptor, fate: Fate) {
+  let _ = fate.wait()
+  waiter.close()
+
+  // Nobody sends through it any more by then.
+  time.sleep(5_000)
+  socket.close()
+}

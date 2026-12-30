@@ -1,0 +1,336 @@
+/*
+  endpoint/endpoint.bx: a UDP port that connections go out from and come in to.
+*/
+
+import crypto
+import endpoint.client.{Client}
+import endpoint.conn.{Conn}
+import endpoint.hub.{Hub, Service, Stray, Totals}
+import endpoint.server.{Server}
+import endpoint.socket.{Place, look_up, pair_of}
+import tls.handshake
+import tls.identity.{system_roots}
+import tls.tickets.{Remembered}
+import transport.connection
+import time
+import wire.packets.{Version}
+import wire.parameters.{Preferred}
+import wire.reading.{nothing}
+import x509
+
+// Tokens and early tickets that are remembered, so that none is used twice.
+let MOST_USED = 100_000
+
+type Endpoint {
+  private hub: Hub
+  port: Int
+
+  // ================================================================ a server
+
+  // Lets clients in from now on. One server for each port.
+  fn serve(self, s: Server) -> ! {
+    self.hub.serve(service(s)?)?
+  }
+
+  // The next connection, `none` once the endpoint is closed. Its handshake is over, unless
+  // the server takes early data and there is some.
+  fn accept(self) -> Conn? {
+    self.hub.accepted.receive()
+  }
+
+  // The same, `none` also when nobody came in `ms` milliseconds.
+  fn accept_within(self, ms: Int) -> Conn? {
+    match self.hub.accepted.receive_within(ms) {
+      Message(c) -> c
+      _ -> none
+    }
+  }
+
+  // Runs `handle` for each connection, in a process of its own, until the endpoint is
+  // closed.
+  fn each(self, handle: fn(Conn)) {
+    while true {
+      match self.accept() {
+        some(c) -> {
+          spawn handle(c)
+        }
+        none -> return
+      }
+    }
+  }
+
+  // ================================================================ a client
+
+  // Connects from this port. Waits until both sides know each other; with early data, only
+  // until something can be sent.
+  fn connect(self, host: String, port: Int, c: Client) -> Conn! {
+    let to = look_up(host, port)?
+    let name = c.name == "" ? host : c.name
+    let roots = c.roots.len() > 0 ? c.roots : system_roots()?
+    if c.versions.len() == 0 {
+      return Invalid("a client without any version of QUIC")
+    }
+    var version = c.versions[0]
+    var again = false
+    while true {
+      let server = "{name}:{port}"
+      let known = ticket_of(c, server)
+      let tls = client_tls(c, name, roots, known)
+      let conn = start(self.hub, to, server, tls, c, version, again)?
+      if tls.early {
+        return conn
+      }
+      conn.ready() catch e {
+        let how = conn.wait_closed()
+        let next = other_version(c.versions, how.versions)
+        match next {
+          some(v) -> if how.cause == connection.NoVersion and not again {
+            version = v
+            again = true
+            continue
+          }
+          none -> {}
+        }
+        return e
+      }
+      return conn
+    }
+  }
+
+  // ================================================================ the rest
+
+  // How many connections there are, and what was counted.
+  fn totals(self) -> Totals {
+    self.hub.totals()
+  }
+
+  // Something that came to this port and isn't QUIC: another protocol may share it.
+  // `none` once the endpoint is closed.
+  fn receive_other(self) -> Stray? {
+    self.hub.strays.receive()
+  }
+
+  // Sends something that isn't QUIC: its first byte is below 64, so that both sides can
+  // tell.
+  fn send_other(self, host: String, port: Int, data: Bytes) -> ! {
+    if data.len() == 0 or data.byte(0) > 63 {
+      return Invalid("what isn't QUIC has a first byte below 64")
+    }
+    let _ = self.hub.socket.send(look_up(host, port)?, data, data.len(), 0)
+  }
+
+  // Lets nobody new in. The connections that are open go on, and the port is free once the
+  // last one is over.
+  fn stop(self) {
+    self.hub.stop()
+  }
+
+  // Ends every connection too, with a code and a reason of your own.
+  fn close(self, code: Int, why: String) {
+    self.hub.stop()
+    self.hub.close_all(code, why)
+  }
+
+  // After `stop` or `close`: waits until the last connection is over, at most `ms`
+  // milliseconds, and says whether it is.
+  fn wait_closed(self, ms: Int) -> Bool {
+    self.hub.wait_closed(ms)
+  }
+}
+
+// A port of this computer, for clients and for a server.
+fn endpoint(place: Place) -> Endpoint! {
+  open(place, false, 1)
+}
+
+/*
+  A server at a port, on all of this computer's addresses:
+
+    let server = quic.listen(4433, quic.Server(
+      protocols: ["cafe"],
+      identities: [quic.identity_files("cert.pem", "key.pem")],
+    ))
+    server.each(serve)
+*/
+fn listen(port: Int, s: Server) -> Endpoint! {
+  listen_at(Place(port: port), s)
+}
+
+// A server at one address, or with other settings for the port.
+fn listen_at(place: Place, s: Server) -> Endpoint! {
+  let e = open(place, true, s.max_waiting)?
+  e.serve(s) catch why {
+    e.stop()
+    return why
+  }
+  e
+}
+
+/*
+  A connection to a server, from a port of its own:
+
+    let shop = quic.connect("shop.example", 4433, quic.Client(protocols: ["cafe"]))
+    let answer = shop.open()
+    answer.write_last("a latte, please".to_bytes())
+    print(answer.read_all(100_000).to_string_lossy())
+    shop.close(0, "")
+*/
+fn connect(host: String, port: Int, c: Client) -> Conn! {
+  let to = look_up(host, port)?
+  let six = socket.remote(to).len() == 18
+  let e = open(Place(address: six ? "::" : "0.0.0.0"), false, 1)?
+  let conn = e.connect(host, port, c) catch why {
+    e.stop()
+    return why
+  }
+
+  // The port goes with the connection.
+  e.stop()
+  conn
+}
+
+private fn open(place: Place, local: Bool, waiting: Int) -> Endpoint! {
+  if place.id_size < 4 or place.id_size > 20 {
+    return Invalid("ids have 4 to 20 bytes, not {place.id_size}")
+  }
+  if place.reset_key.len() != 0 and place.reset_key.len() != 32 {
+    return Invalid("a key for resets has 32 bytes, and this one {place.reset_key.len()}")
+  }
+  let s = socket.open(place, local)?
+  let h = hub.hub(s, place.id_size, place.reset_key, waiting) catch e {
+    s.close()
+    return e
+  }
+  Endpoint(h, s.port)
+}
+
+// The best of ours that the other side speaks too.
+private fn other_version(ours: List[Version], theirs: List[Int]) -> Version? {
+  for v in ours {
+    if theirs.contains(v.number()) {
+      return v
+    }
+  }
+  none
+}
+
+// What a server needs once for all its connections.
+private fn service(s: Server) -> Service! {
+  if s.identities.len() == 0 {
+    return Invalid("a server needs a certificate: `identities: [quic.identity_files(\"cert.pem\", \"key.pem\")]`")
+  }
+  if s.protocols.len() == 0 {
+    return Invalid("a server needs the name of what it speaks: `protocols: [\"cafe\"]`")
+  }
+  if s.clients != handshake.Anybody and s.roots.len() == 0 {
+    return Invalid("which authorities may the clients' certificates come from? They go into `roots`")
+  }
+  let sealer = tickets.sealer(s.ticket_key, tickets.DAY)?
+  let t = s.settings
+  Service(
+    settings: s,
+    tls: handshake.Settings(
+      protocols: s.protocols,
+      suites: s.suites,
+      groups: s.groups,
+      identities: s.identities,
+      roots: s.roots,
+      check: s.check,
+      early: s.early,
+      most: t.max_handshake,
+      clients: s.clients,
+      sealer: sealer,
+      once: tickets.once(s.early_window, MOST_USED),
+      tickets: s.tickets,
+      limits: [t.window, t.stream_window, t.max_streams, t.max_one_way_streams],
+      key_log: s.key_log,
+    ),
+    sealer: sealer,
+    used: tickets.once(s.early_window, MOST_USED),
+    preferred: preferred(s.preferred)?,
+  )
+}
+
+private fn preferred(places: List[String]) -> Preferred?! {
+  if places.len() == 0 {
+    return none
+  }
+  var p = Preferred(v4: nothing(), v4_port: 0, v6: nothing(), v6_port: 0, id: nothing(), token: nothing())
+  for text in places {
+    let at = pair_of(text)?
+    let host = at.slice(2, at.len())
+    if host.len() == 4 {
+      p.v4 = host
+      p.v4_port = socket.port_of(at)
+    } else {
+      p.v6 = host
+      p.v6_port = socket.port_of(at)
+    }
+  }
+  p
+}
+
+// ================================================================ a client's beginning
+
+// What is remembered about the server, once.
+private fn ticket_of(c: Client, server: String) -> Remembered? {
+  match c.memory {
+    some(m) -> m.take_ticket(server, c.protocols, time.now_ms())
+    none -> none
+  }
+}
+
+private fn token_of(c: Client, server: String) -> Bytes {
+  match c.memory {
+    some(m) -> m.take_token(server)
+    none -> nothing()
+  }
+}
+
+private fn client_tls(c: Client, name: String, roots: List[x509.Certificate], known: Remembered?) -> handshake.Settings {
+  let early = match known {
+    some(k) -> c.early and k.early
+    none -> false
+  }
+  handshake.Settings(
+    protocols: c.protocols,
+    suites: c.suites,
+    groups: c.groups,
+    identities: c.identities,
+    roots: roots,
+    check: c.check,
+    early: early,
+    most: c.settings.max_handshake,
+    name: name,
+    known: known,
+    key_log: c.key_log,
+  )
+}
+
+private fn start(h: Hub, to: Bytes, server: String, t: handshake.Settings, c: Client, version: Version, again: Bool) -> Conn! {
+  let first = crypto.random_bytes(8)
+  var tls = t
+  tls.version = version.number()
+  h.start(
+    connection.Start(
+      settings: c.settings,
+      tls: tls,
+      is_server: false,
+      version: version,
+      socket: 0,
+      to: to,
+      proven: true,
+      first: first,
+      original: first,
+      theirs: first,
+      token: token_of(c, server),
+      make_id: fn() => h.make_id(),
+      versions: c.versions,
+      chosen_again: again,
+      luck: crypto.random_bytes(4).uint32_be(0),
+    ),
+    c.memory,
+    server,
+    nothing(),
+  )
+}

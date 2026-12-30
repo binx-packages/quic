@@ -1,0 +1,118 @@
+/*
+  endpoint/mail.bx: what is sent to the process that keeps a connection: datagrams that
+  came, and what the program wants from it.
+*/
+
+import transport.connection.{Counters, End, Stage}
+import endpoint.socket.{Socket}
+import wire.packets.{Version}
+import x509
+
+// Bytes of a stream, `none` at its end.
+type Piece {
+  data: Bytes?
+  // Whether any of them came as early data.
+  early: Bool = false
+}
+
+// How a connection is doing.
+type Report {
+  stage: Stage
+  version: Version
+  // The other side's address, as text.
+  address: String
+  // What was agreed on, and the name that the client asked for.
+  protocol: String
+  name: String
+  suite: String
+  group: String
+  // Whether the two remembered each other, and whether early data was taken.
+  resumed: Bool
+  early: Bool
+  certificates: List[x509.Certificate]
+  counters: Counters
+  // Microseconds: the last round trip, a usual one, how much they vary, the shortest.
+  latest_rtt: Int
+  rtt: Int
+  rtt_variance: Int
+  min_rtt: Int
+  // Bytes: what may be on its way, what is, and the largest packet.
+  window: Int
+  in_flight: Int
+  mtu: Int
+  // The largest message, 0 when the other side takes none.
+  max_message: Int
+  // Whether the other side knows how to keep a part of a stream that is cut.
+  keeps_parts: Bool
+  ecn: Bool
+}
+
+// `until` is a moment in microseconds, 0 for as long as it takes.
+enum Mail {
+  // Records as the socket gives them.
+  Arrived(socket: Int, records: Bytes)
+
+  OpenStream(kind: Int, until: Int, reply: Channel[Int!])
+  // The next stream that the other side opens, `none` at the end of the connection.
+  NextStream(kind: Int, until: Int, reply: Channel[Int?!])
+  Write(id: Int, data: Bytes, last: Bool, until: Int, reply: Channel[Int!])
+  Read(id: Int, most: Int, until: Int, reply: Channel[Piece!])
+  // Whether everything that was written arrived.
+  Arrival(id: Int, until: Int, reply: Channel[Int!])
+  FinishStream(id: Int)
+  ResetStream(id: Int, code: Int, keep: Int)
+  StopStream(id: Int, code: Int)
+  Prioritize(id: Int, urgency: Int, takes_turns: Bool)
+  Release(kind: Int)
+
+  SendMessage(data: Bytes, wait: Bool, reply: Channel[Int!])
+  NextMessage(until: Int, reply: Channel[Bytes?!])
+
+  WhenReady(until: Int, reply: Channel[Int!])
+  Ask(reply: Channel[Report!])
+  Export(label: String, context: Bytes, size: Int, reply: Channel[Bytes!])
+  NewKeys
+  Ping
+  // How much the other side may open or send, from now on.
+  LetIn(streams: Int, one_way: Int)
+  Widen(window: Int)
+
+  // A way through another socket or to another address; then moving there.
+  TryWay(socket: Socket, address: Bytes, until: Int, reply: Channel[Int!])
+  UseWay(number: Int, reply: Channel[Int!])
+
+  Close(code: Int, why: String, by_app: Bool)
+}
+
+// How a connection's end reaches everybody who waits for it: whoever takes it puts it back.
+type Fate {
+  private box: Channel[End]
+
+  fn set(self, how: End) {
+    self.box.send(how)
+  }
+
+  fn wait(self) -> End {
+    let how = self.box.receive() ?? End("closed here")
+    self.box.send(how)
+    how
+  }
+
+  fn wait_within(self, ms: Int) -> End? {
+    match self.box.receive_within(ms) {
+      Message(how) -> {
+        self.box.send(how)
+        how
+      }
+      _ -> none
+    }
+  }
+
+  fn channel(self) -> Channel[End] {
+    self.box
+  }
+}
+
+fn fate() -> Fate {
+  Fate(channel())
+}

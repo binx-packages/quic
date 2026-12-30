@@ -1,0 +1,41 @@
+/*
+  endpoint/client.bx: what a client is made of.
+*/
+
+import endpoint.memory.{Memory}
+import protection.keys.{Suite}
+import tls.exchange.{Group}
+import tls.identity.{Identity}
+import transport.settings.{Settings}
+import wire.packets.{Version}
+import x509
+
+type Client {
+  // The names of what is spoken, the best one first: both sides have to have one in
+  // common (ALPN).
+  protocols: List[String]
+  // The name that the server's certificate has to have; "" is the host's.
+  name: String = ""
+  // The authorities that it may come from; none here: those that this computer trusts.
+  // For a server with a certificate of your own, `x509.parse_bundle(...)` of its
+  // authority.
+  roots: List[x509.Certificate] = []
+  // One more look at its certificates, after they were checked.
+  check: (fn(List[x509.Certificate]) -> !)? = none
+  // This side's certificates with their keys, for a server that asks for one.
+  identities: List[Identity] = []
+
+  // What was learned from earlier connections, to be faster the next time.
+  memory: Memory? = none
+  // With such a memory: gives the connection before the handshake is over, so that the
+  // first question goes with the first packet. Somebody on the way can record that and
+  // send it again: only for what does no harm twice.
+  early: Bool = false
+
+  settings: Settings = Settings()
+  versions: List[Version] = ["1", "2"]
+  suites: List[Suite] = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
+  groups: List[Group] = ["X25519MLKEM768", "X25519", "P-256", "P-384"]
+  // Gets every secret, as lines for Wireshark: never in production.
+  key_log: (fn(String))? = none
+}

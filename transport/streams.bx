@@ -342,6 +342,37 @@ extend Connection {
     Wait
   }
 
+  // How much more the other side may open from now on, beside what is open.
+  var fn let_more(self, two_way: Int, one_way: Int) {
+    for kind, most in [two_way, one_way] {
+      let open = self.open_streams(kind)
+      if self.came[kind] - open >= 0 and self.came[kind] + most - open > self.let_in[kind] {
+        self.let_in[kind] = self.came[kind] + most - open - 1
+        self.release(kind)
+      }
+    }
+  }
+
+  // How many of the other side's streams aren't over.
+  private fn open_streams(self, kind: Int) -> Int {
+    var count = 0
+    for id in self.streams.keys() {
+      if way(id) == kind and not self.is_mine(id) {
+        count += 1
+      }
+    }
+    count
+  }
+
+  // A larger window for the whole connection.
+  var fn widen_to(self, window: Int, now: Int) {
+    if window > self.in_window {
+      self.in_window = window
+      self.settings.max_window = window > self.settings.max_window ? window : self.settings.max_window
+      self.credit(0, now)
+    }
+  }
+
   // Bytes of a stream were read: the other side may send as many more. While the program
   // reads as fast as the window is told, the window grows.
   private var fn was_read(self, stream: Stream, size: Int, now: Int) {
@@ -519,6 +550,7 @@ extend Connection {
     }
     if s.sending == Going and s.end_arrived and s.out.held() == 0 {
       s.sending = Over
+      self.events.push(connection.Sent(id))
     }
     if s.sending == Cut and s.reset_arrived and s.out.acked_to >= s.keep {
       s.sending = Over
@@ -552,5 +584,24 @@ extend Connection {
       }
       self.keep_stream(s)
     }
+  }
+
+  // ================================================================ messages
+
+  // The largest message that fits into a packet and that the other side takes.
+  fn largest_message(self) -> Int {
+    if self.peer.datagram == 0 or not self.can_send() {
+      return 0
+    }
+    // The head, the number, the seal, and the frame's own three bytes.
+    let fits = self.path.mtu - 1 - self.id_for(self.path.id).len() - 4 - 16 - 3
+    let taken = self.peer.datagram - 3
+    taken < fits ? taken : fits
+  }
+
+  // The oldest one goes, for a newer one.
+  var fn drop_message(self) {
+    self.messages_out.remove_at(0)
+    self.counters.messages_dropped += 1
   }
 }

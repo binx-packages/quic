@@ -1,0 +1,42 @@
+/*
+  endpoint/errors.bx: the failures that a program sees, and what they say about
+  themselves.
+*/
+
+import transport.connection.{End}
+import wire.codes.{code_text}
+
+// The connection is over.
+fn ended(how: End) -> Error {
+  let why = how.why == "" ? "" : ": {how.why}"
+  if how.by_app {
+    return Unavailable("the connection ended, {how.cause} with the code {how.code}{why}", {"app": "{how.code}"})
+  }
+  if how.code == 0 {
+    return Unavailable("the connection ended, {how.cause}{why}", {"quic": "0"})
+  }
+  Unavailable("the connection ended, {how.cause}: {code_text(how.code)}{why}", {"quic": "{how.code}"})
+}
+
+// The other side doesn't go on with a stream.
+fn cut(id: Int, code: Int) -> Error {
+  Unavailable("the other side gave stream {id} up, with the code {code}", {"app": "{code}"})
+}
+
+fn too_late(what: String) -> Error {
+  Unavailable("{what} took too long", {"timeout": "yes"})
+}
+
+// The code that the other side's program gave when it closed a connection or gave up a
+// stream; `none` for any other failure.
+fn app_code(e: Error) -> Int? {
+  match e.fields["app"] {
+    some(text) -> text.to_int()
+    none -> none
+  }
+}
+
+// Whether something wasn't done in the time that it was given.
+fn timed_out(e: Error) -> Bool {
+  e.fields.has("timeout")
+}

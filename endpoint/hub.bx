@@ -1,0 +1,665 @@
+/*
+  endpoint/hub.bx: one UDP socket and all the connections that go through it: a process
+  reads it and gives each datagram to the process of its connection. Strangers are
+  received here, and here they are stopped.
+*/
+
+import crypto
+import endpoint.conn.{Conn, conn_of}
+import endpoint.keeper.{Keeper}
+import endpoint.mail.{Fate, Mail}
+import endpoint.memory.{Memory}
+import endpoint.server.{Decision, Server, Visitor}
+import endpoint.socket.{Came, Socket, address_text, visitor}
+import endpoint.tokens
+import os
+import process
+import shared
+import time
+import protection.keys
+import tls.handshake
+import tls.tickets.{Once, Sealer}
+import transport.connection.{End}
+import transport.ids.{MyId}
+import wire.codes
+import wire.frames
+import wire.packets.{Head, Version, head, negotiation}
+import wire.parameters.{Preferred}
+import wire.reading.{Reader, nothing}
+import wire.writing.{Writer}
+
+// Messages that may wait for a connection's process: what comes on top is lost, as on
+// the way.
+let INBOX = 256
+
+// How many answers to packets of nobody go out in a second.
+let ANSWERS = 100
+
+// What was counted for a whole endpoint.
+type Totals {
+  // Connections that are open, and handshakes that aren't over.
+  connections: Int
+  handshakes: Int
+  accepted: Int
+  refused: Int
+  retried: Int
+  // Datagrams that belonged to no connection, or that no process had time for.
+  strangers: Int
+  dropped: Int
+}
+
+// Where the packets of an id go.
+type Route {
+  inbox: Channel[Mail]
+  // Which connection: they're counted from 1.
+  number: Int
+}
+
+// Something that isn't QUIC, on the same port.
+type Stray {
+  // "203.0.113.7:50123"
+  address: String
+  data: Bytes
+}
+
+// What a server's settings became, once for all connections.
+type Service {
+  settings: Server
+  tls: handshake.Settings
+  sealer: Sealer
+  // Tokens that were used already.
+  used: Once
+  preferred: Preferred?
+}
+
+// A connection whose process ended.
+type Departed {
+  number: Int
+  fate: Fate
+}
+
+type Hub {
+  socket: Socket
+  id_size: Int
+  #[Sensitive]
+  private reset_key: Bytes
+  private routes: shared.Table[String, Route]
+  private resets: shared.Table[String, Route]
+  // Connections of each visitor, and whose place each one takes.
+  private visitors: shared.Table[String, Int]
+  private places: shared.Table[Int, String]
+  // Handshakes that aren't over.
+  private shaking: shared.Table[Int, Bool]
+  // Resets sent in each second.
+  private turns: shared.Table[Int, Int]
+  // The server, once there is one.
+  private services: shared.Table[Int, Service]
+  numbers: Numbers
+  accepted: Channel[Conn]
+  strays: Channel[Stray]
+  private departed: Channel[process.Exited[Departed]]
+  private waiter: Channel[os.Descriptor]
+  private closed: Channel[Bool]
+
+  // ================================================================ the table of ids
+
+  fn make_id(self) -> MyId {
+    let id = crypto.random_bytes(self.id_size)
+    MyId(id, self.reset_token(id))
+  }
+
+  // Whoever has the key can end a connection that it doesn't know any more: after the
+  // program was started again, with the same key.
+  private fn reset_token(self, id: Bytes) -> Bytes {
+    crypto.hmac_sha256(self.reset_key, id).slice(0, 16)
+  }
+
+  fn add(self, id: Bytes, to: Route) {
+    self.routes.put(id.hex(), to)
+  }
+
+  fn remove(self, id: Bytes) {
+    self.routes.forget(id.hex())
+  }
+
+  fn add_reset(self, token: Bytes, to: Route) {
+    self.resets.put(token.hex(), to)
+  }
+
+  fn remove_reset(self, token: Bytes) {
+    self.resets.forget(token.hex())
+  }
+
+  // ================================================================ places
+
+  // Whether one more connection of this visitor is let in. It takes a place then.
+  fn let_in(self, number: Int, address: Bytes) -> Bool {
+    let s = match self.services.get(0) {
+      some(one) -> one.settings
+      none -> return true
+    }
+    let who = visitor(address, s.private_addresses)
+    if who == "" or s.per_visitor == 0 {
+      return true
+    }
+    let count = self.visitors.update(who, fn(n) => (n ?? 0) + 1) ?? 1
+    self.places.put(number, who)
+    if count > s.per_visitor {
+      self.let_out(number)
+      self.numbers.refused.add(1)
+      return false
+    }
+    true
+  }
+
+  // Gives the place back.
+  fn let_out(self, number: Int) {
+    match self.places.pull(number) {
+      some(who) -> {
+        let _ = self.visitors.update(who, fn(n) {
+          let left = (n ?? 1) - 1
+          let rest: Int? = left > 0 ? left : none
+          rest
+        })
+      }
+      none -> {}
+    }
+  }
+
+  fn shaken(self, number: Int) {
+    if self.shaking.forget(number) {
+      self.numbers.shaking.add(-1)
+    }
+  }
+
+  // Proves the client's address the next time; empty when the settings say so.
+  fn later_token(self, address: Bytes) -> Bytes {
+    match self.services.get(0) {
+      some(s) -> s.settings.token_life > 0 ? tokens.later_token(s.sealer, address, time.now_ms()) : nothing()
+      none -> nothing()
+    }
+  }
+
+  // ================================================================ the processes
+
+  // Reads the socket until it's closed.
+  fn read(self, started: Channel[Bool!]) {
+    let waiter = self.socket.waiter() catch e {
+      started.send(e)
+      return
+    }
+    self.waiter.send(waiter)
+    started.send(true)
+    while waiter.readable() {
+      match self.socket.receive() {
+        some(records) -> self.share_out(records)
+        none -> {}
+      }
+    }
+  }
+
+  // Looks after what connections leave behind, also those that crashed, and closes the
+  // socket when the last one is gone.
+  fn sweep(self) {
+    while true {
+      select {
+        one = self.departed.receive() -> match one {
+          some(d) -> {
+            match d.how {
+              Finished -> {}
+              Crashed(why) -> self.clean_up(d.who, why)
+              Stopped(why) -> self.clean_up(d.who, why)
+            }
+            self.numbers.open.add(-1)
+          }
+          none -> return
+        }
+        after 60_000 -> {}
+      }
+      if self.numbers.closing.get() > 0 and self.numbers.open.get() <= 0 {
+        match self.waiter.receive() {
+          some(w) -> w.close()
+          none -> {}
+        }
+        self.strays.close()
+        self.socket.close()
+        self.closed.send(true)
+        return
+      }
+    }
+  }
+
+  // After a crash.
+  private fn clean_up(self, d: Departed, why: String) {
+    d.fate.set(End(cause: "closed here", code: codes.INTERNAL_ERROR, why: why))
+    self.shaken(d.number)
+    self.let_out(d.number)
+    for table in [self.routes, self.resets] {
+      for key in table.keys() {
+        match table.peek(key) {
+          some(r) -> if r.number == d.number {
+            table.forget(key)
+          }
+          none -> {}
+        }
+      }
+    }
+  }
+
+  // Starts the process of a connection.
+  fn start(self, start: connection.Start, memory: Memory?, server: String, first: Bytes) -> Conn! {
+    let core = connection.connection(start, time.now_ns() / 1_000)
+    let number = self.numbers.next.add(1)
+    let inbox: Channel[Mail] = channel(INBOX)
+    let f = mail.fate()
+    let route = Route(inbox, number)
+    self.numbers.open.add(1)
+    if start.is_server {
+      self.shaking.put(number, true)
+      self.numbers.shaking.add(1)
+      self.add(start.first, route)
+    }
+
+    // They have to be there before anything is sent.
+    for one in core.my_ids {
+      self.add(one.id, route)
+    }
+    if first.len() > 0 {
+      inbox.send(mail.Arrived(0, first))
+    }
+    let k = Keeper(core: core, hub: self, route: route, inbox: inbox, fate: f, sockets: [self.socket], memory: memory, server: server, first_id: start.is_server ? start.first : nothing())
+    let p = spawn keep(k)
+    p.watch_as(Departed(number, f), self.departed)
+    conn_of(inbox, f, start.is_server)
+  }
+
+  // ================================================================ what comes in
+
+  // Gives each datagram to its connection: those that follow each other and belong
+  // together, in one message.
+  private fn share_out(self, records: Bytes) {
+    var from = 0
+    var at = 0
+    var id = nothing()
+    while at + 8 < records.len() {
+      let data = at + 8 + records.byte(at + 7)
+      let end = data + records.uint32_be(at)
+      let next = self.id_of(records, data, end)
+      if at > from and next != id {
+        self.hand(records.slice(from, at), id)
+        from = at
+      }
+      id = next
+      at = end
+    }
+    if at > from {
+      self.hand(from == 0 ? records : records.slice(from, at), id)
+    }
+  }
+
+  // The id that a datagram is for.
+  private fn id_of(self, records: Bytes, data: Int, end: Int) -> Bytes {
+    if end <= data {
+      return nothing()
+    }
+    var from = data + 1
+    var size = self.id_size
+    if records.byte(data) >= 128 {
+      if end < data + 7 {
+        return nothing()
+      }
+      from = data + 6
+      size = records.byte(data + 5)
+    }
+    from + size > end ? nothing() : records.slice(from, from + size)
+  }
+
+  private fn hand(self, records: Bytes, id: Bytes) {
+    match self.routes.get(id.hex()) {
+      some(r) -> {
+        if not r.inbox.send_within(mail.Arrived(0, records), 0) {
+          self.numbers.dropped.add(1)
+        }
+        return
+      }
+      none -> {}
+    }
+    var r = Reader(records)
+    while not r.is_done() {
+      let c = r.record() catch _ { return }
+      var at = 0
+      while at < c.data.len() {
+        let end = at + c.size > c.data.len() ? c.data.len() : at + c.size
+        self.stranger(c, c.data.slice(at, end), id)
+        at = end
+      }
+    }
+  }
+
+  // A datagram that belongs to no connection.
+  private fn stranger(self, c: Came, d: Bytes, id: Bytes) {
+    // The one before it may have been the first of a new one.
+    match self.routes.get(id.hex()) {
+      some(r) -> {
+        let _ = r.inbox.send_within(mail.Arrived(0, alone(c, d)), 0)
+        return
+      }
+      none -> {}
+    }
+    self.numbers.strangers.add(1)
+    if d.byte(0) & 0x40 == 0 and d.byte(0) < 128 {
+      let _ = self.strays.send_within(Stray(address_text(c.from), d), 0)
+      return
+    }
+
+    let h = head(d, 0, self.id_size) catch _ { return }
+    match h.kind {
+      OneRtt -> self.unknown(c, d, h)
+      Foreign -> self.speaks_other(c, d, h)
+      Initial -> self.newcomer(c, d, h)
+      _ -> {}
+    }
+  }
+
+  // A packet of a connection that nobody here knows. Maybe the other side has forgotten
+  // it, and this says so to a client; maybe the program was started again, and then the
+  // other side is told.
+  private fn unknown(self, c: Came, d: Bytes, h: Head) {
+    if d.len() < 21 {
+      return
+    }
+    match self.resets.get(d.slice(d.len() - 16, d.len()).hex()) {
+      some(r) -> {
+        let _ = r.inbox.send_within(mail.Arrived(0, alone(c, d)), 0)
+        return
+      }
+      none -> {}
+    }
+
+    // Shorter than what came, so that two of them can't answer each other for ever; and
+    // only so many a second.
+    if self.services.has(0) and d.len() > 42 and self.may_answer() {
+      let size = d.len() - 17 > 60 ? 60 : d.len() - 17
+      var out = crypto.random_bytes(size - 16).to_list()
+      out[0] = 0x40 | (out[0] & 0x3F)
+      let answer = out.to_bytes() + self.reset_token(h.to)
+      let _ = self.socket.send(c.from, answer, answer.len(), 0)
+    }
+  }
+
+  private fn may_answer(self) -> Bool {
+    let second = time.now_ms() / 1_000
+    self.turns.forget(second - 2)
+    self.turns.forget(second - 1)
+    (self.turns.update(second, fn(n) => (n ?? 0) + 1) ?? 0) <= ANSWERS
+  }
+
+  // A version that isn't spoken here: the answer names those that are.
+  private fn speaks_other(self, c: Came, d: Bytes, h: Head) {
+    match self.services.get(0) {
+      some(s) -> if d.len() >= 1_200 and self.may_answer() {
+        let answer = negotiation(h.from, h.to, s.settings.versions, crypto.random_bytes(4).uint32_be(0))
+        let _ = self.socket.send(c.from, answer, answer.len(), 0)
+      }
+      none -> {}
+    }
+  }
+
+  // The first packet of somebody new.
+  private fn newcomer(self, c: Came, d: Bytes, h: Head) {
+    let s = match self.services.get(0) {
+      some(one) -> one
+      none -> return
+    }
+    let version = Version.of(h.version) ?? packets.Version1
+    if d.len() < 1_200 or h.to.len() < 8 or self.numbers.closing.get() > 0 {
+      return
+    }
+    if not s.settings.versions.contains(version) {
+      self.speaks_other(c, d, h)
+      return
+    }
+
+    let now = time.now_ms()
+    var proven = false
+    var retried: tokens.Proof? = none
+    if h.token.len() > 0 {
+      if h.token.byte(0) == tokens.RETRY {
+        retried = tokens.open_retry(s.sealer, h.token, c.from, now, s.settings.retry_life)
+        match retried {
+          some(p) -> if p.source != h.to {
+            self.refuse(c, h, version, codes.INVALID_TOKEN)
+            return
+          }
+          none -> {
+            self.refuse(c, h, version, codes.INVALID_TOKEN)
+            return
+          }
+        }
+        proven = true
+      } else {
+        proven = tokens.is_good_later(s.sealer, h.token, c.from, now, s.settings.token_life) and s.used.first(h.token, now, s.settings.token_life)
+      }
+    }
+
+    let who = Visitor(address_text(c.from), proven, version, h.to, self.numbers.open.get(), self.numbers.shaking.get())
+    match self.decision(s.settings, who) {
+      Accept -> {}
+      Retry -> {
+        self.ask_for_proof(c, h, version, s.sealer, now)
+        return
+      }
+      Refuse -> {
+        self.refuse(c, h, version, codes.CONNECTION_REFUSED)
+        return
+      }
+      Ignore -> {
+        self.numbers.refused.add(1)
+        return
+      }
+    }
+
+    let settings = match s.settings.settings_for {
+      some(f) -> f(who)
+      none -> s.settings.settings
+    }
+    var tls = s.tls
+    tls.version = h.version
+    let hub = self
+    let preferred: (fn(MyId) -> Preferred)? = match s.preferred {
+      some(p) -> fn(id: MyId) -> Preferred {
+        var one = p
+        one.id = id.id
+        one.token = id.token
+        one
+      }
+      none -> none
+    }
+    let start = connection.Start(
+      settings: settings,
+      tls: tls,
+      is_server: true,
+      version: version,
+      socket: 0,
+      to: c.from,
+      proven: proven,
+      first: h.to,
+      original: match retried {
+        some(p) -> p.original
+        none -> h.to
+      },
+      retry_source: match retried {
+        some(p) -> p.source
+        none -> none
+      },
+      theirs: h.from,
+      make_id: fn() => hub.make_id(),
+      preferred: preferred,
+      versions: s.settings.versions,
+      luck: crypto.random_bytes(4).uint32_be(0),
+    )
+    let _ = self.start(start, none, "", alone(c, d)) catch _ {
+      self.numbers.refused.add(1)
+      return
+    }
+  }
+
+  // The limits first, then what the program thinks.
+  private fn decision(self, s: Server, who: Visitor) -> Decision {
+    if who.connections >= s.max_connections or who.handshakes >= s.max_handshakes {
+      return server.Refuse
+    }
+    if not who.proven and who.handshakes >= s.retry_after {
+      return server.Retry
+    }
+    match s.decide {
+      some(f) -> {
+        let d = f(who)
+        d == server.Retry and who.proven ? server.Accept : d
+      }
+      none -> server.Accept
+    }
+  }
+
+  private fn ask_for_proof(self, c: Came, h: Head, version: Version, s: Sealer, now: Int) {
+    let source = crypto.random_bytes(self.id_size)
+    let token = tokens.retry_token(s, c.from, tokens.Proof(h.to, source), now)
+    let packet = packets.retry(version, h.from, source, token)
+    self.numbers.retried.add(1)
+    let whole = packet + keys.retry_seal(version, h.to, packet)
+    let _ = self.socket.send(c.from, whole, whole.len(), 0)
+  }
+
+  // Says no, in a packet that everybody can read.
+  private fn refuse(self, c: Came, h: Head, version: Version, code: Int) {
+    self.numbers.refused.add(1)
+    var plain = Writer()
+    plain.frame(frames.ConnectionClose(false, code, nothing()))
+    let pair = keys.first_keys(version, h.to)
+    let from = crypto.random_bytes(self.id_size)
+    let top = packets.long_head(packets.Initial, version, h.from, from, nothing(), 0, 1, 1 + plain.len() + keys.SEAL)
+    var w = Writer()
+    w.seal(pair.server, 0, 1, top.done(), plain.done())
+    let whole = w.done()
+    let _ = self.socket.send(c.from, whole, whole.len(), 0)
+  }
+
+  // ================================================================ from outside
+
+  fn serve(self, s: Service) -> ! {
+    if not self.services.add(0, s) {
+      return Conflict("there is a server on this port already")
+    }
+  }
+
+  fn totals(self) -> Totals {
+    let n = self.numbers
+    Totals(n.open.get(), n.shaking.get(), n.accepted.get(), n.refused.get(), n.retried.get(), n.strangers.get(), n.dropped.get())
+  }
+
+  // No new connections.
+  fn stop(self) {
+    self.numbers.closing.add(1)
+    self.accepted.close()
+    // The process that sweeps looks at once.
+    self.numbers.open.add(1)
+    self.departed.send(process.Exited(Departed(0, mail.fate()), process.Finished))
+  }
+
+  // Tells every connection to end.
+  fn close_all(self, code: Int, why: String) {
+    var told: Map[Int, Bool] = {}
+    for key in self.routes.keys() {
+      match self.routes.peek(key) {
+        some(r) -> if not told.has(r.number) {
+          told[r.number] = true
+          let _ = r.inbox.send_within(mail.Close(code, why, true), 100)
+        }
+        none -> {}
+      }
+    }
+  }
+
+  // Waits until every connection is gone, at most `ms`.
+  fn wait_closed(self, ms: Int) -> Bool {
+    match self.closed.receive_within(ms) {
+      Message(_) -> {
+        self.closed.send(true)
+        true
+      }
+      _ -> false
+    }
+  }
+}
+
+type Numbers {
+  open: shared.Number
+  shaking: shared.Number
+  next: shared.Number
+  accepted: shared.Number
+  refused: shared.Number
+  retried: shared.Number
+  strangers: shared.Number
+  dropped: shared.Number
+  // Above 0 when no more connections come in.
+  closing: shared.Number
+}
+
+fn hub(socket: Socket, id_size: Int, reset_key: Bytes, waiting: Int) -> Hub! {
+  let routes: shared.Table[String, Route] = shared.table()
+  let resets: shared.Table[String, Route] = shared.table()
+  let visitors: shared.Table[String, Int] = shared.table()
+  let places: shared.Table[Int, String] = shared.table()
+  let shaking: shared.Table[Int, Bool] = shared.table()
+  let turns: shared.Table[Int, Int] = shared.table()
+  let services: shared.Table[Int, Service] = shared.table()
+  let h = Hub(
+    socket: socket,
+    id_size: id_size,
+    reset_key: reset_key.len() == 0 ? crypto.random_bytes(32) : reset_key,
+    routes: routes,
+    resets: resets,
+    visitors: visitors,
+    places: places,
+    shaking: shaking,
+    turns: turns,
+    services: services,
+    numbers: Numbers(
+      open: shared.number(0),
+      shaking: shared.number(0),
+      next: shared.number(0),
+      accepted: shared.number(0),
+      refused: shared.number(0),
+      retried: shared.number(0),
+      strangers: shared.number(0),
+      dropped: shared.number(0),
+      closing: shared.number(0),
+    ),
+    accepted: channel(waiting),
+    strays: channel(64),
+    departed: channel(),
+    waiter: channel(1),
+    closed: channel(1),
+  )
+  let started: Channel[Bool!] = channel()
+  spawn h.read(started)
+  let _ = started.receive() ?? false
+  spawn h.sweep()
+  h
+}
+
+// One datagram of a record, as a record of its own.
+private fn alone(c: Came, d: Bytes) -> Bytes {
+  var w = Writer()
+  w.number(d.len(), 4)
+  w.number(0, 2)
+  w.byte(c.mark)
+  w.vector(1, c.from)
+  w.raw(d)
+  w.done()
+}
+
+private fn keep(k: Keeper) {
+  var mine = k
+  mine.run()
+}

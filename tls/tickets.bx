@@ -200,23 +200,28 @@ type Once {
       return false
     }
 
-    // Too many to remember: nobody's early data is taken, rather than somebody's twice.
-    let turn = now / self.window
+    self.first(ticket, now, self.window * 3)
+  }
+
+  // Whether these bytes come for the first time in `life` milliseconds. False also when
+  // there are too many to remember: rather nobody's than somebody's twice.
+  fn first(self, data: Bytes, now: Int, life: Int) -> Bool {
+    let turn = now / life
     self.counts.forget(turn - 2)
-    if (self.counts.update(turn, fn(n) => (n ?? 0) + 1) ?? 0) > self.most / 4 {
+    if (self.counts.update(turn, fn(n) => (n ?? 0) + 1) ?? 0) > self.most / 2 {
       return false
     }
 
-    let name = crypto.sha256(ticket).hex()
+    let name = crypto.sha256(data).hex()
     if not self.seen.add(name, true) {
       return false
     }
-    self.seen.put_for(name, true, self.window * 3)
+    self.seen.put_for(name, true, life)
     true
   }
 }
 
-// Remembers at most `most` tickets at a time, each for three windows.
+// Remembers at most `most` of them at a time.
 fn once(window: Int, most: Int) -> Once {
   let seen: shared.Table[String, Bool] = shared.table()
   let counts: shared.Table[Int, Int] = shared.table()

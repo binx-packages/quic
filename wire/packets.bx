@@ -147,6 +147,17 @@ fn long_head(kind: Kind, version: Version, to: Bytes, from: Bytes, token: Bytes,
   w
 }
 
+// A Retry without the 16 bytes that prove it.
+fn retry(version: Version, to: Bytes, from: Bytes, token: Bytes) -> Bytes {
+  var w = Writer()
+  w.byte(0xC0 | (bits_of(Retry, version) << 4))
+  w.number(version.number(), 4)
+  w.vector(1, to)
+  w.vector(1, from)
+  w.raw(token)
+  w.done()
+}
+
 // How many bytes `long_head` writes.
 fn long_size(kind: Kind, to: Bytes, from: Bytes, token: Bytes, number_size: Int) -> Int {
   var size = 7 + to.len() + from.len() + 2 + number_size

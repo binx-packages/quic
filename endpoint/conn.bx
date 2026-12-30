@@ -1,0 +1,411 @@
+/*
+  endpoint/conn.bx: a connection and its streams, as a program holds them. They can be
+  given to other processes: everything goes through the process that keeps the connection.
+*/
+
+import endpoint.errors.{ended, too_late}
+import endpoint.mail.{Fate, Mail, Piece, Report}
+import endpoint.socket.{Place, look_up}
+import time
+import transport.connection.{End}
+import wire.reading.{nothing}
+
+// Bytes that one read brings at most, and that one write hands over at a time.
+let MOST = 262_144
+
+type Conn {
+  private inbox: Channel[Mail]
+  private fate: Fate
+  is_server: Bool
+
+  // ================================================================ streams
+
+  // Opens a stream with two directions. Waits while the other side takes no more of them.
+  // It's told about it with the first bytes that are written.
+  fn open(self) -> Stream! {
+    self.open_kind(0, 0)
+  }
+
+  // Opens a stream that only brings bytes there.
+  fn open_one_way(self) -> Stream! {
+    self.open_kind(1, 0)
+  }
+
+  // The same, waiting at most `ms` milliseconds.
+  fn open_within(self, ms: Int) -> Stream! {
+    self.open_kind(0, ms)
+  }
+
+  fn open_one_way_within(self, ms: Int) -> Stream! {
+    self.open_kind(1, ms)
+  }
+
+  private fn open_kind(self, kind: Int, ms: Int) -> Stream! {
+    let reply: Channel[Int!] = channel(1)
+    Stream(self, ask(self, mail.OpenStream(kind, moment(ms), reply), reply)?)
+  }
+
+  // The next stream with two directions that the other side opened, `none` once the
+  // connection is over.
+  fn accept(self) -> Stream? {
+    self.next(0, 0) catch _ { none }
+  }
+
+  // The next one that only brings bytes here.
+  fn accept_one_way(self) -> Stream? {
+    self.next(1, 0) catch _ { none }
+  }
+
+  fn accept_within(self, ms: Int) -> Stream?! {
+    self.next(0, ms)
+  }
+
+  fn accept_one_way_within(self, ms: Int) -> Stream?! {
+    self.next(1, ms)
+  }
+
+  private fn next(self, kind: Int, ms: Int) -> Stream?! {
+    let reply: Channel[Int?!] = channel(1)
+    match ask(self, mail.NextStream(kind, moment(ms), reply), reply)? {
+      some(id) -> Stream(self, id)
+      none -> none
+    }
+  }
+
+  // ================================================================ messages
+
+  // Sends a message that may get lost, and that fits into one packet (see
+  // `max_message`). When too many wait to leave, the oldest goes.
+  fn send_message(self, data: Bytes) -> ! {
+    let reply: Channel[Int!] = channel(1)
+    let _ = ask(self, mail.SendMessage(data, false, reply), reply)?
+  }
+
+  // The same, but waits until there's room.
+  fn send_message_wait(self, data: Bytes) -> ! {
+    let reply: Channel[Int!] = channel(1)
+    let _ = ask(self, mail.SendMessage(data, true, reply), reply)?
+  }
+
+  // The next message, `none` once the connection is over.
+  fn receive_message(self) -> Bytes? {
+    self.message(0) catch _ { none }
+  }
+
+  fn receive_message_within(self, ms: Int) -> Bytes?! {
+    self.message(ms)
+  }
+
+  private fn message(self, ms: Int) -> Bytes?! {
+    let reply: Channel[Bytes?!] = channel(1)
+    ask(self, mail.NextMessage(moment(ms), reply), reply)
+  }
+
+  // The largest message that fits now, 0 when the other side takes none.
+  fn max_message(self) -> Int! {
+    self.report()?.max_message
+  }
+
+  // ================================================================ the connection itself
+
+  // Waits until the handshake is over: a connection with early data is given before that.
+  fn ready(self) -> ! {
+    self.ready_within(0)?
+  }
+
+  fn ready_within(self, ms: Int) -> ! {
+    let reply: Channel[Int!] = channel(1)
+    let _ = ask(self, mail.WhenReady(moment(ms), reply), reply)?
+  }
+
+  // Everything about it at this moment.
+  fn report(self) -> Report! {
+    let reply: Channel[Report!] = channel(1)
+    ask(self, mail.Ask(reply), reply)
+  }
+
+  // `size` bytes that only the two sides of this connection have (RFC 8446, 7.5), for a
+  // protocol of your own: `label` says what for.
+  fn exported(self, label: String, context: Bytes, size: Int) -> Bytes! {
+    let reply: Channel[Bytes!] = channel(1)
+    ask(self, mail.Export(label, context, size, reply), reply)
+  }
+
+  // Changes the keys. They also change by themselves.
+  fn new_keys(self) -> ! {
+    tell(self, mail.NewKeys)?
+  }
+
+  // Sends something that the other side answers, to see that it's still there.
+  fn ping(self) -> ! {
+    tell(self, mail.Ping)?
+  }
+
+  // How many streams the other side may have open at once, from now on.
+  fn let_in(self, streams: Int, one_way: Int) -> ! {
+    tell(self, mail.LetIn(streams, one_way))?
+  }
+
+  // How many bytes may wait here to be read, from now on: only ever more.
+  fn widen(self, window: Int) -> ! {
+    tell(self, mail.Widen(window))?
+  }
+
+  // Lets the other side open one more stream, when the setting `release_streams` is off.
+  fn release(self, one_way: Bool) -> ! {
+    tell(self, mail.Release(one_way ? 1 : 0))?
+  }
+
+  /*
+    A client's: tries another way to the server, through another network card for
+    example, while everything goes on as before. Gives its number once it's proven;
+    `use_way` moves there.
+  */
+  fn try_way(self, from: Place) -> Int! {
+    self.try_way_to(from, "", 0)
+  }
+
+  fn try_way_to(self, from: Place, host: String, port: Int) -> Int! {
+    let to = host == "" ? nothing() : look_up(host, port)?
+    let one = socket.open(from, false)?
+    let reply: Channel[Int!] = channel(1)
+    ask(self, mail.TryWay(one, to, moment(10_000), reply), reply)
+  }
+
+  fn use_way(self, number: Int) -> ! {
+    let reply: Channel[Int!] = channel(1)
+    let _ = ask(self, mail.UseWay(number, reply), reply)?
+  }
+
+  // Ends the connection at once, with a code and a reason of your own. What was written
+  // and didn't arrive is lost: `arrived` of a stream waits for it.
+  fn close(self, code: Int, why: String) {
+    tell(self, mail.Close(code, why, true)) catch _ {}
+  }
+
+  // The same with one of QUIC's or HTTP/3's own codes for something that is wrong.
+  fn fail(self, code: Int, why: String) {
+    tell(self, mail.Close(code, why, false)) catch _ {}
+  }
+
+  // Waits for the end, and says how it came.
+  fn wait_closed(self) -> End {
+    self.fate.wait()
+  }
+
+  fn wait_closed_within(self, ms: Int) -> End? {
+    self.fate.wait_within(ms)
+  }
+
+  // How it ended, `none` while it's open.
+  fn ended(self) -> End? {
+    self.fate.wait_within(0)
+  }
+}
+
+fn conn_of(inbox: Channel[Mail], fate: Fate, is_server: Bool) -> Conn {
+  Conn(inbox, fate, is_server)
+}
+
+// ================================================================ talking to its process
+
+// Hands a message over, and waits for the answer.
+private fn ask[T](c: Conn, m: Mail, reply: Channel[T!]) -> T! {
+  tell(c, m)?
+  let over = c.fate.channel()
+  select {
+    answer = reply.receive() -> match answer {
+      some(a) -> a
+      none -> Unavailable("no answer")
+    }
+    how = over.receive() -> {
+      let one = how ?? End("closed here")
+      c.fate.set(one)
+
+      // The answer may have come in the same moment.
+      match reply.receive_within(0) {
+        Message(a) -> a
+        _ -> ended(one)
+      }
+    }
+  }
+}
+
+private fn tell(c: Conn, m: Mail) -> ! {
+  while not c.inbox.send_within(m, 1_000) {
+    match c.fate.wait_within(0) {
+      some(how) -> return ended(how)
+      none -> {}
+    }
+  }
+}
+
+private fn read(c: Conn, id: Int, most: Int, ms: Int) -> Piece! {
+  let reply: Channel[Piece!] = channel(1)
+  ask(c, mail.Read(id, most, moment(ms), reply), reply)
+}
+
+private fn write(c: Conn, id: Int, data: Bytes, last: Bool, ms: Int) -> ! {
+  let until = moment(ms)
+  var at = 0
+  while true {
+    let end = at + MOST > data.len() ? data.len() : at + MOST
+    let reply: Channel[Int!] = channel(1)
+    let piece = at == 0 and end == data.len() ? data : data.slice(at, end)
+    let _ = ask(c, mail.Write(id, piece, last and end == data.len(), until, reply), reply)?
+    at = end
+    if at >= data.len() {
+      return
+    }
+  }
+}
+
+// A moment in microseconds, `ms` milliseconds from now; 0 for never.
+private fn moment(ms: Int) -> Int {
+  ms <= 0 ? 0 : time.now_ns() / 1_000 + ms * 1_000
+}
+
+/*
+  Bytes in order, in one direction or in both, that don't wait for those of other streams.
+  Opening one costs nothing: use one for each question, not one for all.
+*/
+type Stream {
+  private conn: Conn
+  // Even ones were opened by the client, odd ones by the server.
+  id: Int
+
+  // Whether the other side opened it.
+  fn is_theirs(self) -> Bool {
+    (self.id & 1 == 1) != self.conn.is_server
+  }
+
+  fn is_one_way(self) -> Bool {
+    self.id & 2 == 2
+  }
+
+  // The connection that it's a part of.
+  fn connection(self) -> Conn {
+    self.conn
+  }
+
+  // ================================================================ writing
+
+  // Hands bytes over. Waits while too many wait to leave (the setting `send_buffer`), and
+  // fails when the other side doesn't want them any more.
+  fn write(self, data: Bytes) -> ! {
+    write(self.conn, self.id, data, false, 0)?
+  }
+
+  fn write_text(self, text: String) -> ! {
+    write(self.conn, self.id, text.to_bytes(), false, 0)?
+  }
+
+  fn write_within(self, data: Bytes, ms: Int) -> ! {
+    write(self.conn, self.id, data, false, ms)?
+  }
+
+  // The last bytes: the same as `write` and `finish`, in fewer packets.
+  fn write_last(self, data: Bytes) -> ! {
+    write(self.conn, self.id, data, true, 0)?
+  }
+
+  // Nothing more will be written: the other side's reads end after what there is.
+  fn finish(self) -> ! {
+    tell(self.conn, mail.FinishStream(self.id))?
+  }
+
+  // Waits until everything that was written, and its end, arrived.
+  fn arrived(self) -> ! {
+    self.arrived_within(0)?
+  }
+
+  fn arrived_within(self, ms: Int) -> ! {
+    let reply: Channel[Int!] = channel(1)
+    let _ = ask(self.conn, mail.Arrival(self.id, moment(ms), reply), reply)?
+  }
+
+  // Gives it up: what didn't leave yet never does. `code` says why to the other side.
+  fn reset(self, code: Int) -> ! {
+    tell(self.conn, mail.ResetStream(self.id, code, 0))?
+  }
+
+  // The same, but the first `keep` bytes arrive, when the other side knows how to do that
+  // (`report().keeps_parts`).
+  fn reset_after(self, code: Int, keep: Int) -> ! {
+    tell(self.conn, mail.ResetStream(self.id, code, keep))?
+  }
+
+  // Which streams go first when not everything fits: 0 is the most urgent, 7 the least,
+  // 3 the usual. Those that are as urgent take turns, or are finished one after another.
+  fn prioritize(self, urgency: Int, takes_turns: Bool) -> ! {
+    let u = urgency < 0 ? 0 : urgency > 7 ? 7 : urgency
+    tell(self.conn, mail.Prioritize(self.id, u, takes_turns))?
+  }
+
+  // ================================================================ reading
+
+  // The next bytes, `none` at the end. Fails when the other side gave the stream up, or
+  // when the connection ended.
+  fn read(self) -> Bytes?! {
+    read(self.conn, self.id, MOST, 0)?.data
+  }
+
+  // At most `most` bytes.
+  fn read_most(self, most: Int) -> Bytes?! {
+    read(self.conn, self.id, most, 0)?.data
+  }
+
+  fn read_within(self, ms: Int) -> Bytes?! {
+    read(self.conn, self.id, MOST, ms)?.data
+  }
+
+  // The next bytes, and whether they may be early data that somebody sent again.
+  fn read_piece(self, most: Int, ms: Int) -> Piece! {
+    read(self.conn, self.id, most, ms)
+  }
+
+  // Exactly so many bytes: fails when the stream ends before.
+  fn read_exact(self, size: Int) -> Bytes! {
+    var out: List[Byte] = []
+    while out.len() < size {
+      match self.read_most(size - out.len())? {
+        some(data) -> out.append(data)
+        none -> return Invalid("the stream ended after {out.len()} of {size} bytes")
+      }
+    }
+    out.to_bytes()
+  }
+
+  // Everything until the end, which has to come before `limit` bytes: whoever sends more
+  // is refused, instead of filling this side's memory.
+  fn read_all(self, limit: Int) -> Bytes! {
+    self.read_all_within(limit, 0)
+  }
+
+  fn read_all_within(self, limit: Int, ms: Int) -> Bytes! {
+    let until = moment(ms)
+    var out: List[Byte] = []
+    while true {
+      let left = until == 0 ? 0 : (until - time.now_ns() / 1_000) / 1_000
+      if until > 0 and left <= 0 {
+        return too_late("reading from stream {self.id}")
+      }
+      match read(self.conn, self.id, MOST, left)?.data {
+        some(data) -> {
+          if out.len() + data.len() > limit {
+            self.stop(0)?
+            return Invalid("more than {limit} bytes")
+          }
+          out.append(data)
+        }
+        none -> break
+      }
+    }
+    out.to_bytes()
+  }
+
+  // The rest isn't wanted: the other side is told, with a code that says why.
+  fn stop(self, code: Int) -> ! {
+    tell(self.conn, mail.StopStream(self.id, code))?
+  }
+}

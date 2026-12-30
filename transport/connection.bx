@@ -61,12 +61,16 @@ type End {
   by_app: Bool = false
   code: Int = 0
   why: String = ""
+  // What the server speaks, by number, when that was the cause.
+  versions: List[Int] = []
 }
 
 // What happened.
 enum Event {
   // The handshake is over, and the other side is who it says.
   Ready
+  // Data can be sent or read before the handshake is over.
+  Early
   // Early data was refused: it was sent again as normal data.
   EarlyRefused
   // The other side opened a stream.
@@ -77,7 +81,9 @@ enum Event {
   Room
   // The other side doesn't want what is written, or a stream was cut.
   Stopped(id: Int, code: Int)
-  // Everything of a stream arrived, or it's over in another way.
+  // All that was written to a stream arrived.
+  Sent(id: Int)
+  // A stream is over in both directions.
   Closed(id: Int)
   Message
   // For the next connection.
@@ -86,6 +92,10 @@ enum Event {
   // An id that packets for this connection may carry now, and one that they don't.
   NewId(id: Bytes)
   OldId(id: Bytes)
+  // The bytes that say that the other side has forgotten the connection, for one of its
+  // ids, and those that don't any more.
+  NewReset(token: Bytes)
+  OldReset(token: Bytes)
   // The other side goes on from another address.
   Moved(to: Bytes)
   // Whether a way that was tried works.
@@ -167,8 +177,10 @@ type Connection {
   token_from_retry: Bool = false
   // Whether the server's own id is known.
   heard_id: Bool = false
-  // The versions that a server named which doesn't speak this one.
-  other_versions: List[Int] = []
+  // The versions that this side speaks, and whether the server's list made it choose
+  // again.
+  versions: List[Version] = []
+  chosen_again: Bool = false
 
   // ---- ways
   path: Path
@@ -286,6 +298,10 @@ type Start {
   // Another address for clients to go to, for the id given.
   preferred: (fn(MyId) -> Preferred)? = none
   luck: Int
+  // The versions that this side speaks, the best one first, and whether a client is here
+  // because the server said that it doesn't speak another one.
+  versions: List[Version] = ["1", "2"]
+  chosen_again: Bool = false
 }
 
 // What this side says about itself.
@@ -308,7 +324,7 @@ private fn my_parameters(s: Start, mine: MyId, other: MyId?) -> Parameters {
     least_ack_delay: 1_000,
     source: mine.id,
     version: s.version.number(),
-    versions: numbers([packets.Version1, packets.Version2]),
+    versions: numbers(s.versions),
   )
   if s.is_server {
     p.original = s.original
@@ -364,6 +380,8 @@ fn connection(s: Start, now: Int) -> Connection! {
     make_id: s.make_id,
     their_ids: [TheirId(number: 0, id: s.theirs, path: 0)],
     token: s.token,
+    versions: s.versions,
+    chosen_again: s.chosen_again,
     path: path.path(0, s.socket, s.to, s.proven, t, 65_527),
     let_in: [t.max_streams, t.max_one_way_streams],
     in_most: t.window,
@@ -388,6 +406,7 @@ fn connection(s: Start, now: Int) -> Connection! {
     some(k) -> if s.tls.early and k.early {
       c.peer = parameters(k.parameters, false)?
       c.use_limits()
+      c.events.push(Early)
     }
     none -> {}
   }

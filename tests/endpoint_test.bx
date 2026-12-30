@@ -1,0 +1,52 @@
+/*
+  tests/endpoint_test.bx: clients and servers over real UDP, on 127.0.0.1.
+*/
+
+import quic
+import tests.kit
+
+private fn cafe(p: kit.Papers) -> quic.Server! {
+  quic.Server(protocols: ["cafe"], identities: [p.server(["shop.example"])?])
+}
+
+private fn visitor(p: kit.Papers) -> quic.Client {
+  quic.Client(protocols: ["cafe"], roots: [p.root], name: "shop.example")
+}
+
+// Answers each stream with what it says, twice.
+fn echo(c: quic.Conn) {
+  while true {
+    match c.accept() {
+      some(s) -> {
+        spawn answer(s)
+      }
+      none -> return
+    }
+  }
+}
+
+private fn answer(s: quic.Stream) {
+  let said = s.read_all(10_000_000) catch _ { return }
+  s.write(said) catch _ {}
+  s.write_last(said) catch _ {}
+}
+
+fn test_a_question_and_its_answer() -> ! {
+  let p = kit.papers()
+  let server = quic.listen(21_000, cafe(p)?)
+  spawn server.each(echo)
+
+  let shop = quic.connect("127.0.0.1", 21_000, visitor(p))
+  let s = shop.open()
+  s.write_last("latte ".to_bytes())
+  assert_eq(s.read_all(1_000).to_string() ?? "", "latte latte ")
+  let r = shop.report()
+  assert_eq(r.protocol, "cafe")
+  assert_eq(r.group, "X25519MLKEM768")
+
+  shop.close(7, "done")
+  let how = shop.wait_closed()
+  assert_eq(how.code, 7)
+  server.stop()
+  assert(server.wait_closed(5_000))
+}

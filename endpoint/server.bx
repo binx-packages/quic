@@ -1,0 +1,98 @@
+/*
+  endpoint/server.bx: what a server is made of, and who gets in.
+*/
+
+import protection.keys.{Suite}
+import tls.exchange.{Group}
+import tls.handshake.{Clients}
+import tls.identity.{Identity}
+import transport.settings.{Settings}
+import wire.packets.{Version}
+import x509
+
+// Somebody who wants to connect.
+type Visitor {
+  // "203.0.113.7:50123". Until it's `proven`, somebody else may have written it there.
+  address: String
+  proven: Bool
+  version: Version
+  // The id that the client chose for its first packet.
+  id: Bytes
+  // How many connections are open, and how many handshakes aren't over.
+  connections: Int
+  handshakes: Int
+}
+
+enum Decision {
+  Accept = "accept"
+  // First a proof of the address; a proven one is accepted.
+  Retry = "retry"
+  // Says no.
+  Refuse = "refuse"
+  // Says nothing.
+  Ignore = "ignore"
+}
+
+type Server {
+  // The names of what is spoken, the best one first: both sides have to have one in
+  // common (ALPN).
+  protocols: List[String]
+  // Certificates with their keys: `quic.identity_files("cert.pem", "key.pem")`. The one
+  // for the name that the client asks for is shown.
+  identities: List[Identity]
+
+  // ---- the clients
+  // Whether they have to show a certificate, and which authorities it may come from.
+  clients: Clients = "anybody"
+  roots: List[x509.Certificate] = []
+  // One more look at their certificates, after they were checked.
+  check: (fn(List[x509.Certificate]) -> !)? = none
+
+  // ---- who gets in
+  // Connections at once, in all.
+  max_connections: Int = 10_000
+  // Handshakes at once that aren't over. From `retry_after` of them on, everybody has to
+  // prove its address first, which costs a round trip and stops made-up addresses; 0
+  // always asks for it.
+  max_handshakes: Int = 1_000
+  retry_after: Int = 100
+  // Connections at once from one address (an IPv6 customer's /64 counts as one), and
+  // whether that also counts for private networks. 0 is any number.
+  per_visitor: Int = 100
+  private_addresses: Bool = false
+  // Connections that may wait for `accept`.
+  max_waiting: Int = 128
+  // Decides about each visitor, after those limits.
+  decide: (fn(Visitor) -> Decision)? = none
+  // Other settings for some of them.
+  settings_for: (fn(Visitor) -> Settings)? = none
+
+  // ---- coming back
+  // Tickets that each client gets to come back faster; 0 is none.
+  tickets: Int = 2
+  // Whether what a returning client sends with its first packet is taken. Somebody on the
+  // way can record that and send it again, so only turn it on when that does no harm.
+  // Within `early_window` milliseconds a ticket is taken once by this program; another
+  // server with the same keys doesn't know that.
+  early: Bool = false
+  early_window: Int = 10_000
+  max_early: Int = 100_000
+  // 32 bytes that seal tickets and tokens. Empty: made here, and new ones every day.
+  // Several servers behind one address need the same.
+  #[Sensitive]
+  ticket_key: Bytes = "".to_bytes()
+  // Milliseconds that the proof of an address holds: of a Retry, and for a later
+  // connection. 0: such proofs aren't given.
+  retry_life: Int = 15_000
+  token_life: Int = 86_400_000
+
+  // ---- how it's done
+  settings: Settings = Settings()
+  versions: List[Version] = ["1", "2"]
+  suites: List[Suite] = ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"]
+  groups: List[Group] = ["X25519MLKEM768", "X25519", "P-256", "P-384"]
+  // Another address of this server that clients should go on to: "203.0.113.7:4433".
+  preferred: List[String] = []
+  // Gets every secret, as lines for Wireshark: never in production.
+  key_log: (fn(String))? = none
+}

@@ -1,0 +1,173 @@
+/*
+  endpoint/socket.bx: a UDP socket, what it gets, and the addresses that belong to it.
+*/
+
+import net
+import os
+import transport.ways.{pack}
+import wire.reading.{Reader, nothing}
+import x509
+
+extern fn quic_udp_open(host: Bytes, port: Int, local: Bool, buffer: Int, share: Bool) -> Int
+extern fn quic_udp_port(fd: Int) -> Int
+extern fn quic_udp_close(fd: Int)
+extern fn quic_udp_receive(fd: Int, local: Bool, fast: Bool) -> Bytes?
+extern fn quic_udp_send(fd: Int, to: Bytes, data: Bytes, size: Int, mark: Int, fast: Bool) -> Int
+
+// What a socket is opened with.
+type Place {
+  // One of this computer's addresses; "" is all of them.
+  address: String = ""
+  // 0 takes any free one.
+  port: Int = 0
+  // Bytes that the system keeps for it, in each direction: what comes while the program
+  // has no time is lost when they're full. The system may give less.
+  buffer: Int = 4_194_304
+  // Several programs, or several sockets of one, share the port.
+  share: Bool = false
+  // On a Mac: many datagrams in one call, by a way that Apple keeps for itself. Faster,
+  // and not for programs of the App Store.
+  fast: Bool = false
+  // How many bytes the ids of its connections have, 4 to 20: with 8, nobody guesses one.
+  id_size: Int = 8
+  // 32 bytes that let a program that was started again tell the other sides at once that
+  // it has forgotten them, instead of leaving them to wait. Empty: made here, and then
+  // they do wait.
+  #[Sensitive]
+  reset_key: Bytes = "".to_bytes()
+}
+
+type Socket {
+  private fd: Int
+  port: Int
+  // Whether it's told which of this computer's addresses a datagram came to: an answer
+  // has to come from the same one.
+  local: Bool
+  fast: Bool
+
+  // The datagrams that wait, or `none` when there are none.
+  fn receive(self) -> Bytes? {
+    quic_udp_receive(self.fd, self.local, self.fast)
+  }
+
+  // Sends datagrams of `size` bytes to one address. How many bytes left: fewer when the
+  // system has no room at this moment.
+  fn send(self, to: Bytes, data: Bytes, size: Int, mark: Int) -> Int {
+    quic_udp_send(self.fd, to, data, size, mark, self.fast)
+  }
+
+  // For waiting until something comes.
+  fn waiter(self) -> os.Descriptor! {
+    os.descriptor(self.fd)
+  }
+
+  // Only when nobody uses it any more: the system gives the number to the next one.
+  fn close(self) {
+    quic_udp_close(self.fd)
+  }
+}
+
+fn open(place: Place, local: Bool) -> Socket! {
+  var host = nothing()
+  if place.address != "" {
+    host = match host_of(place.address) {
+      some(bytes) -> bytes
+      none -> return Invalid("\"{place.address}\" isn't an address of this computer")
+    }
+  }
+  let fd = quic_udp_open(host, place.port, local and host.len() == 0, place.buffer, place.share)
+  if fd < 0 {
+    return Unavailable("can't use the UDP port {place.port}{place.address == "" ? "" : " of {place.address}"}: error {-fd} of the system")
+  }
+  Socket(fd, quic_udp_port(fd), local and host.len() == 0, place.fast)
+}
+
+// One datagram, or several of one size, as they came.
+type Came {
+  from: Bytes
+  mark: Int
+  data: Bytes
+  size: Int
+}
+
+extend Reader {
+  // The next record of what `receive` gives.
+  var fn record(self) -> Came! {
+    let len = self.number(4)
+    let size = self.number(2)
+    let mark = self.byte()
+    let address = self.byte()
+    let from = self.take(address)
+    let data = self.take(len)
+    Came(from, mark, data, size == 0 ? len : size)
+  }
+}
+
+// ================================================================ addresses: two bytes of port, then the host
+
+// The bytes of an address from its text, 4 or 16.
+fn host_of(text: String) -> Bytes? {
+  x509.parse_ip(text)
+}
+
+// The other side's part of an address, without this side's behind it.
+fn remote(address: Bytes) -> Bytes {
+  let host = address.len() == 18 or address.len() == 34 ? 16 : 4
+  address.slice(0, 2 + host)
+}
+
+fn port_of(address: Bytes) -> Int {
+  address.uint16_be(0)
+}
+
+// "203.0.113.7:4433", "[2001:db8::7]:4433".
+fn address_text(address: Bytes) -> String {
+  let host = x509.ip_text(remote(address).slice(2, remote(address).len()))
+  host.contains(":") ? "[{host}]:{port_of(address)}" : "{host}:{port_of(address)}"
+}
+
+/*
+  Who counts as one visitor: an IPv4 address, and the first half of an IPv6 one, because
+  one customer usually has all of the other half. "" for an address of a private network,
+  when those don't count.
+*/
+fn visitor(address: Bytes, count_private: Bool) -> String {
+  let host = remote(address).slice(2, remote(address).len())
+  if host.len() == 16 {
+    let private_ = host.byte(0) & 0xFE == 0xFC or (host.byte(0) == 0xFE and host.byte(1) & 0xC0 == 0x80) or host == LOOPBACK.to_bytes()
+    return private_ and not count_private ? "" : host.slice(0, 8).hex()
+  }
+  let a = host.byte(0)
+  let b = host.byte(1)
+  let private_ = a == 127 or a == 10 or (a == 192 and b == 168) or (a == 172 and b & 0xF0 == 16) or (a == 169 and b == 254)
+  private_ and not count_private ? "" : host.hex()
+}
+
+let LOOPBACK = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\u{1}"
+
+// Where a name, or an address, leads.
+fn look_up(host: String, port: Int) -> Bytes! {
+  if port < 1 or port > 65_535 {
+    return Invalid("a port is between 1 and 65535, not {port}")
+  }
+  let peer = net.peer(host, port)
+  let text = peer.address().split("%")[0]
+  match host_of(text) {
+    some(bytes) -> pack(port, bytes)
+    none -> return Invalid("{host} leads to {text}, which isn't an address")
+  }
+}
+
+// The bytes of "203.0.113.7:4433" or "[2001:db8::7]:4433".
+fn pair_of(text: String) -> Bytes! {
+  let colon = text.find_last(":") ?? -1
+  let port = text.slice(colon + 1, text.len()).to_int() ?? 0
+  let host = colon < 0 ? "" : text.slice(0, colon).replace("[", "").replace("]", "")
+  match host_of(host) {
+    some(bytes) -> if port > 0 and port < 65_536 {
+      return pack(port, bytes)
+    }
+    none -> {}
+  }
+  Invalid("\"{text}\" isn't an address with a port, as in 203.0.113.7:4433")
+}
