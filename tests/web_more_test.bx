@@ -373,6 +373,43 @@ fn test_https_and_http3_together() -> ! {
   site.stop(0)
 }
 
+// A site says goodbye, and a client leaves without waiting for its answer: what still
+// works on it is waited for, and then nothing of the connection is left.
+fn test_leaving_during_a_goodbye() -> ! {
+  let p = kit.papers()
+  let busy = Busy(shared.number(0), shared.number(0), shared.number(0))
+  let slowly = fn(_r: http.Request) -> http.Response {
+    busy.began.add(1)
+    time.sleep(500)
+    busy.work()
+  }
+  let site = quic.site_at(local(), server(p)?, quic.Site(slowly))
+  let conn = quic.connect("127.0.0.1", site.port, quic.Client(protocols: ["h3"], roots: [p.root], name: "shop.example"))
+  let talk = quic.speak_to(conn, quic.Web())
+  let x = talk.open(quic.Ask("GET", "https://shop.example/menu"))
+  x.finish()
+  while busy.began.get() == 0 {
+    time.sleep(1)
+  }
+  let done: Channel[Bool] = channel(1)
+  spawn stop_it(site, done)
+  time.sleep(30)
+  conn.close(codes.NO_ERROR, "")
+  let _ = done.receive()
+  let until = time.now_ms() + 3_000
+  while (busy.began.get() < 2 or busy.now.get() > 0) and time.now_ms() < until {
+    time.sleep(5)
+  }
+  // The answer is over, and whoever counted it ends too.
+  time.sleep(50)
+  assert_eq(busy.began.get(), 2)
+  assert_eq(busy.now.get(), 0)
+}
+
+private fn stop_it(site: quic.OpenSite, done: Channel[Bool]) {
+  done.send(site.stop(5))
+}
+
 // ================================================================ opened and given up at once
 
 private type Busy {
